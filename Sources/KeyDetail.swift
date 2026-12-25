@@ -98,55 +98,58 @@ private struct SwitchDrawing: View {
     let travel: Double
     var body: some View {
         Canvas { ctx, size in
-            let scale = min(size.width / 102, size.height / 77)
-            ctx.scaleBy(x: scale, y: scale)
-            let dy = 12 * travel
-            func line(_ p: CGPoint, _ b: CGPoint, _ tone: Double, _ width: Double) {
-                var path = Path()
-                path.move(to: p)
-                path.addLine(to: b)
-                ctx.stroke(path, with: .color(gray(tone)), style: StrokeStyle(lineWidth: width, lineCap: .round))
-            }
-            for (i, w) in [84.0, 74.0, 64.0].enumerated() {
-                let y = 76.0 - Double(i) * 2.5
-                line(CGPoint(x: 51 - w / 2, y: y), CGPoint(x: 51 + w / 2, y: y), 85, 1.3)
-            }
-            let y = 45 + dy
-            let bottom = 71.4
-            let half = sqrt(52 * 52 + 26.4 * 26.4 - (bottom - y) * (bottom - y)) / 2
-            let dome = Path(roundedRect: CGRect(x: 43, y: y, width: 16, height: bottom - y), cornerRadius: 5)
-            ctx.fill(dome, with: .color(gray(42)))
-            ctx.stroke(dome, with: .color(gray(88)), lineWidth: 1)
-            for sign in [-1.0, 1.0] {
-                let a = CGPoint(x: 51 - sign * half, y: y)
-                let b = CGPoint(x: 51 + sign * half, y: bottom)
-                line(a, b, 13, 7)
-                line(a, b, sign > 0 ? 125 : 183, 4.2)
-                line(a, b, 48, 2.1)
-            }
-            for p in [
-                CGPoint(x: 51, y: (y + bottom) / 2), CGPoint(x: 51 - half, y: y), CGPoint(x: 51 + half, y: y),
-                CGPoint(x: 51 - half, y: bottom), CGPoint(x: 51 + half, y: bottom),
-            ] {
-                let disk = Path(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6))
-                ctx.fill(disk, with: .color(gray(33)))
-                ctx.stroke(disk, with: .color(gray(141)), lineWidth: 1)
-            }
-            let r = CGRect(x: id == 49 ? 5 : 16, y: 7 + dy, width: id == 49 ? 92 : 70, height: 29)
-            let cap = Path(roundedRect: r, cornerRadius: 4)
-            ctx.fill(
-                cap,
-                with: .linearGradient(
-                    Gradient(colors: [gray(47), gray(35)]), startPoint: .zero, endPoint: CGPoint(x: 0, y: r.maxY)))
-            ctx.stroke(cap, with: .color(gray(194)), lineWidth: 1)
-            let base = Path(
-                roundedRect: CGRect(x: r.minX + 5, y: r.maxY, width: r.width - 10, height: 6), cornerRadius: 2)
-            ctx.stroke(base, with: .color(gray(125)), lineWidth: 1.4)
-            if id != 49 {
-                ctx.draw(
-                    Text(board.glyph(id)).font(.ply(size: 14)).foregroundStyle(gray(226)),
-                    at: CGPoint(x: r.midX, y: r.midY))
-            }
+            draw(&ctx, size)
+        }
+    }
+    nonisolated private func draw(_ ctx: inout GraphicsContext, _ size: CGSize) {
+        let scale = min(size.width / 102, size.height / 77)
+        ctx.scaleBy(x: scale, y: scale)
+        let dy = 12 * travel
+        func line(_ p: CGPoint, _ b: CGPoint, _ tone: Double, _ width: Double) {
+            var path = Path()
+            path.move(to: p)
+            path.addLine(to: b)
+            ctx.stroke(path, with: .color(gray(tone)), style: StrokeStyle(lineWidth: width, lineCap: .round))
+        }
+        for (i, w) in [84.0, 74.0, 64.0].enumerated() {
+            let y = 76.0 - Double(i) * 2.5
+            line(CGPoint(x: 51 - w / 2, y: y), CGPoint(x: 51 + w / 2, y: y), 85, 1.3)
+        }
+        let y = 45 + dy
+        let bottom = 71.4
+        let half = sqrt(52 * 52 + 26.4 * 26.4 - (bottom - y) * (bottom - y)) / 2
+        let dome = Path(roundedRect: CGRect(x: 43, y: y, width: 16, height: bottom - y), cornerRadius: 5)
+        ctx.fill(dome, with: .color(gray(42)))
+        ctx.stroke(dome, with: .color(gray(88)), lineWidth: 1)
+        for sign in [-1.0, 1.0] {
+            let a = CGPoint(x: 51 - sign * half, y: y)
+            let b = CGPoint(x: 51 + sign * half, y: bottom)
+            line(a, b, 13, 7)
+            line(a, b, sign > 0 ? 125 : 183, 4.2)
+            line(a, b, 48, 2.1)
+        }
+        for p in [
+            CGPoint(x: 51, y: (y + bottom) / 2), CGPoint(x: 51 - half, y: y), CGPoint(x: 51 + half, y: y),
+            CGPoint(x: 51 - half, y: bottom), CGPoint(x: 51 + half, y: bottom),
+        ] {
+            let disk = Path(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6))
+            ctx.fill(disk, with: .color(gray(33)))
+            ctx.stroke(disk, with: .color(gray(141)), lineWidth: 1)
+        }
+        let r = CGRect(x: id == 49 ? 5 : 16, y: 7 + dy, width: id == 49 ? 92 : 70, height: 29)
+        let cap = Path(roundedRect: r, cornerRadius: 4)
+        ctx.fill(
+            cap,
+            with: .linearGradient(
+                Gradient(colors: [gray(47), gray(35)]), startPoint: .zero, endPoint: CGPoint(x: 0, y: r.maxY)))
+        ctx.stroke(cap, with: .color(gray(194)), lineWidth: 1)
+        let base = Path(
+            roundedRect: CGRect(x: r.minX + 5, y: r.maxY, width: r.width - 10, height: 6), cornerRadius: 2)
+        ctx.stroke(base, with: .color(gray(125)), lineWidth: 1.4)
+        if id != 49 {
+            ctx.draw(
+                Text(board.glyph(id)).font(.ply(size: 14)).foregroundStyle(gray(226)),
+                at: CGPoint(x: r.midX, y: r.midY))
         }
     }
 }

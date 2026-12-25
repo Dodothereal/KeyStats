@@ -94,108 +94,9 @@ struct Activity: View {
                 Color.clear.keyframeAnimator(initialValue: 1.0, trigger: report.bars) {
                     [plot, peak, oldBars, oldMatrix, brush, hover, reduced, graph] _, stepTime in
                     Canvas { ctx, size in
-                        let w = size.width - 43
-                        let h = size.height - 38
-                        guard w > 0, h > 0, !report.bars.isEmpty else { return }
-                        func label(_ text: String, _ x: Double, _ y: Double, _ anchor: UnitPoint = .center) {
-                            ctx.draw(
-                                Text(text).font(.ply(size: 11)).foregroundStyle(soft), at: CGPoint(x: x, y: y),
-                                anchor: anchor)
-                        }
-                        let matrix = plot.graph == .week
-                        let columns = matrix ? 24 : plot.count
-                        let step = w / Double(columns)
-                        let scale = ceiling(report.bars)
-                        let former = ceiling(oldBars)
-                        let previousCols = oldMatrix ? 24 : max(1, oldBars.count)
-                        let previousStep = w / Double(previousCols)
-                        let previousWidth = max(1, previousStep - min(4, previousStep * 0.27))
-                        let previousMatrixHeight = h / 7
-                        if matrix {
-                            for i in 0..<7 {
-                                label(Plot.weekdays[i], 32, 6 + h * (Double(i) + 0.5) / 7, .trailing)
-                            }
-                        } else {
-                            for i in 0...2 {
-                                let y = 6 + h * Double(2 - i) / 2
-                                var path = Path()
-                                path.move(to: CGPoint(x: 39, y: y))
-                                path.addLine(to: CGPoint(x: w + 39, y: y))
-                                ctx.stroke(
-                                    path, with: .color(gray(49)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-                                if peak > 0 || i == 0 {
-                                    let level = scale * Double(i) / 2
-                                    label(
-                                        metric != .held && level < 1000 && level.rounded() != level
-                                            ? String(format: "%.1f", level)
-                                            : metric.format(Int(level), compact: true), 31, y, .trailing)
-                                }
-                            }
-                        }
-                        for (i, n) in report.bars.enumerated() {
-                            let x = 39 + Double(i % columns) * step
-                            let intense = Double(n) / scale
-                            let selected = brush?.contains(i) ?? true
-                            let color = gray(
-                                hover == i
-                                    ? 255
-                                    : n == 0
-                                        ? (matrix ? 39 : 54)
-                                        : (matrix ? 56 : 99) + (matrix ? 179 : 125)
-                                            * pow(matrix ? Double(n) / Double(max(1, peak)) : intense, 0.53)
-                            ).opacity(selected ? 1 : 0.3)
-                            let bar = max(1, step - min(4, step * 0.27))
-                            var rect =
-                                matrix
-                                ? CGRect(
-                                    x: x + 1, y: 6 + h * Double(i / 24) / 7 + 1, width: step - 2, height: h / 7 - 2
-                                )
-                                : CGRect(
-                                    x: x + (step - bar) / 2, y: 6 + h - max(1.5, h * intense), width: bar,
-                                    height: max(1.5, h * intense))
-                            if !reduced && stepTime < 1 {
-                                let delay = 0.135 * Double(i) / Double(max(1, report.bars.count))
-                                let v = settle((stepTime - delay) / (1 - delay))
-                                let ix = Int(Double(i) * Double(oldBars.count) / Double(max(1, report.bars.count)))
-                                let height = oldBars.indices.contains(ix) ? h * Double(oldBars[ix]) / former : 0
-                                let oldX =
-                                    39 + Double(ix % previousCols) * previousStep + (previousStep - previousWidth)
-                                    / 2
-                                let oldY = oldMatrix ? 7 + Double(ix / 24) * previousMatrixHeight : 6 + h - height
-                                rect = CGRect(
-                                    x: mix(oldX, rect.minX, v), y: mix(oldY, rect.minY, v),
-                                    width: mix(previousWidth, rect.width, v),
-                                    height: mix(oldMatrix ? previousMatrixHeight - 2 : height, rect.height, v))
-                            }
-                            if !matrix && (hover == i || brush?.contains(i) == true) {
-                                ctx.fill(
-                                    Path(CGRect(x: x, y: 6, width: step, height: h)),
-                                    with: .color(.white.opacity(0.09)))
-                            }
-                            if n > 0 || matrix || (peak > 0 && rect.height > 0) {
-                                ctx.fill(
-                                    Path(roundedRect: rect, cornerRadius: matrix ? 3 : min(2, bar / 3)),
-                                    with: .color(color))
-                            }
-                        }
-                        if graph != .activity || plot.days == 1 {
-                            for i in stride(from: 0, to: 24, by: 3) {
-                                label(String(format: "%02d:00", i), 39 + (Double(i) + 0.5) * step, h + 23)
-                            }
-                        } else {
-                            let every = plot.days <= 7 ? 24 : max(1, (columns + 6) / 7)
-                            for i in stride(from: 0, to: columns, by: every) {
-                                let x = 39 + Double(i) * step
-                                if i > 0 {
-                                    ctx.fill(
-                                        Path(CGRect(x: x, y: 6, width: 0.65, height: h)), with: .color(gray(38)))
-                                }
-                                label(
-                                    Clock.label(
-                                        plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d"),
-                                    min(w + 14, x + Double(every) * step / 2), h + 23)
-                            }
-                        }
+                        draw(
+                            &ctx, size, stepTime: stepTime, plot: plot, peak: peak, oldBars: oldBars,
+                            oldMatrix: oldMatrix, brush: brush, hover: hover, reduced: reduced, graph: graph)
                     }
                 } keyframes: { _ in
                     MoveKeyframe(0)
@@ -234,6 +135,116 @@ struct Activity: View {
         let col = min(n - 1, max(0, Int((p.x - 39) * Double(n) / max(1, size.width - 43))))
         let row = week ? min(6, max(0, Int((p.y - 6) * 7 / max(1, size.height - 38)))) : 0
         return row * n + col
+    }
+    nonisolated private func draw(
+        _ ctx: inout GraphicsContext, _ size: CGSize, stepTime: Double, plot: Plot, peak: Int, oldBars: [Int],
+        oldMatrix: Bool, brush: ClosedRange<Int>?, hover: Int?, reduced: Bool, graph: Graph
+    ) {
+        let w = size.width - 43
+        let h = size.height - 38
+        guard w > 0, h > 0, !report.bars.isEmpty else { return }
+        func label(_ text: String, _ x: Double, _ y: Double, _ anchor: UnitPoint = .center) {
+            ctx.draw(
+                Text(text).font(.ply(size: 11)).foregroundStyle(soft), at: CGPoint(x: x, y: y),
+                anchor: anchor)
+        }
+        let matrix = plot.graph == .week
+        let columns = matrix ? 24 : plot.count
+        let step = w / Double(columns)
+        let scale = ceiling(report.bars)
+        let former = ceiling(oldBars)
+        let previousCols = oldMatrix ? 24 : max(1, oldBars.count)
+        let previousStep = w / Double(previousCols)
+        let previousWidth = max(1, previousStep - min(4, previousStep * 0.27))
+        let previousMatrixHeight = h / 7
+        if matrix {
+            for i in 0..<7 {
+                label(Plot.weekdays[i], 32, 6 + h * (Double(i) + 0.5) / 7, .trailing)
+            }
+        } else {
+            for i in 0...2 {
+                let y = 6 + h * Double(2 - i) / 2
+                var path = Path()
+                path.move(to: CGPoint(x: 39, y: y))
+                path.addLine(to: CGPoint(x: w + 39, y: y))
+                ctx.stroke(
+                    path, with: .color(gray(49)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                if peak > 0 || i == 0 {
+                    let level = scale * Double(i) / 2
+                    let text =
+                        metric != .held && level < 1000 && level.rounded() != level
+                        ? String(format: "%.1f", level)
+                        : metric.format(Int(level), compact: true)
+                    label(text, 31, y, .trailing)
+                }
+            }
+        }
+        for (i, n) in report.bars.enumerated() {
+            let x = 39 + Double(i % columns) * step
+            let intense = Double(n) / scale
+            let selected = brush?.contains(i) ?? true
+            let shade: Double
+            if hover == i {
+                shade = 255
+            } else if n == 0 {
+                shade = matrix ? 39 : 54
+            } else {
+                let base: Double = matrix ? 56 : 99
+                let span: Double = matrix ? 179 : 125
+                let ratio = matrix ? Double(n) / Double(max(1, peak)) : intense
+                shade = base + span * pow(ratio, 0.53)
+            }
+            let color = gray(shade).opacity(selected ? 1 : 0.3)
+            let bar = max(1, step - min(4, step * 0.27))
+            var rect =
+                matrix
+                ? CGRect(
+                    x: x + 1, y: 6 + h * Double(i / 24) / 7 + 1, width: step - 2, height: h / 7 - 2
+                )
+                : CGRect(
+                    x: x + (step - bar) / 2, y: 6 + h - max(1.5, h * intense), width: bar,
+                    height: max(1.5, h * intense))
+            if !reduced && stepTime < 1 {
+                let delay = 0.135 * Double(i) / Double(max(1, report.bars.count))
+                let v = settle((stepTime - delay) / (1 - delay))
+                let ix = Int(Double(i) * Double(oldBars.count) / Double(max(1, report.bars.count)))
+                let height = oldBars.indices.contains(ix) ? h * Double(oldBars[ix]) / former : 0
+                let oldX = 39 + Double(ix % previousCols) * previousStep + (previousStep - previousWidth) / 2
+                let oldY = oldMatrix ? 7 + Double(ix / 24) * previousMatrixHeight : 6 + h - height
+                let oldH = oldMatrix ? previousMatrixHeight - 2 : height
+                rect = CGRect(
+                    x: mix(oldX, rect.minX, v), y: mix(oldY, rect.minY, v),
+                    width: mix(previousWidth, rect.width, v), height: mix(oldH, rect.height, v))
+            }
+            if !matrix && (hover == i || brush?.contains(i) == true) {
+                ctx.fill(
+                    Path(CGRect(x: x, y: 6, width: step, height: h)),
+                    with: .color(.white.opacity(0.09)))
+            }
+            if n > 0 || matrix || (peak > 0 && rect.height > 0) {
+                ctx.fill(
+                    Path(roundedRect: rect, cornerRadius: matrix ? 3 : min(2, bar / 3)),
+                    with: .color(color))
+            }
+        }
+        if graph != .activity || plot.days == 1 {
+            for i in stride(from: 0, to: 24, by: 3) {
+                label(String(format: "%02d:00", i), 39 + (Double(i) + 0.5) * step, h + 23)
+            }
+        } else {
+            let every = plot.days <= 7 ? 24 : max(1, (columns + 6) / 7)
+            for i in stride(from: 0, to: columns, by: every) {
+                let x = 39 + Double(i) * step
+                if i > 0 {
+                    ctx.fill(
+                        Path(CGRect(x: x, y: 6, width: 0.65, height: h)), with: .color(gray(38)))
+                }
+                label(
+                    Clock.label(
+                        plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d"),
+                    min(w + 14, x + Double(every) * step / 2), h + 23)
+            }
+        }
     }
 }
 
