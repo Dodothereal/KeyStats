@@ -1,0 +1,102 @@
+import Foundation
+
+@main enum Tests {
+    static func main() throws {
+        precondition(settle(-1) == 0 && settle(1.5) == 1)
+        precondition(settle(0.25) == 0.26171875 && settle(0.5) == 0.6875 && settle(0.75) == 0.94921875)
+        for t in 0..<520 { precondition(settle(Double(t) / 520) <= settle(Double(t+1) / 520)) }
+        let hour = Clock.hour()
+        var counter = Counter()
+        var data = Hours()
+        counter.input(55, down: true, mask: 8, tick: 0, hour: hour, into: &data)
+        counter.input(8, down: true, mask: 8, tick: 1_000_000, hour: hour, into: &data)
+        counter.input(8, down: true, repeating: true, mask: 8, tick: 10_000_000, hour: hour, into: &data)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("unit.sqlite").path
+        let db = try Store(path: path)
+        try db.save(data, pace: [hour:Pace(active:1,peak:2,presses:2)])
+        data = [:]
+        counter.input(8, down: false, tick: 91_000_000, hour: hour + 1, into: &data)
+        counter.input(55, down: false, tick: 200_000_000, hour: hour + 1, into: &data)
+        counter.input(55, down: false, tick: 300_000_000, hour: hour + 1, into: &data)
+        counter.input(4, down: true, mask: 4, tick: 300_000_000, hour: hour, into: &data)
+        counter.interrupt()
+        counter.input(4, down: false, tick: 500_000_000, hour: hour, into: &data)
+        let pace = Pace(active: 1, peak: 3, presses: 3)
+        try db.save(data, pace: [hour: pace])
+        let reader = try Store(path: path, readOnly: true)
+        let stored = try reader.read()
+        let storedPace = try reader.readPace(from: hour, through: hour)
+        precondition(storedPace[hour] == pace)
+        let d = 20807
+        let sample = demoHours(today: d, through: d * 24 + 21)
+        let report = Report(
+            sample, board: Board(.us), start: d - 6, end: d, metric: .presses, graph: .activity, key: nil,
+            brush: nil)
+        precondition(report.counted.presses == 111805 && report.previous == 108654)
+        precondition(report.shortcuts == 3254 && report.total.average == "116 ms")
+        precondition(report.amounts.count == 76 && report.bucket[49]?.presses == 16194)
+        precondition(report.bucket[14]?.presses == 7654 && report.bucket[1032]?.presses == 552)
+        precondition(report.topStreak == 7 && report.topDay == d - 3 && report.topHour == (d - 3) * 24 + 15)
+        precondition(report.daily.values.reduce(0, +) == report.counted.presses)
+        precondition(share(552, 3254) == "17%" && Metric.presses.format(4250, compact: true) == "4.3k")
+        let b = stored[hour]!
+        precondition(stored.count == 1 && b.count == 4)
+        precondition(b.total(.presses) == Counts(presses: 3, ms: 290, releases: 2, repeats: 1))
+        precondition(b[8] == Counts(presses: 1, ms: 90, releases: 1, repeats: 1))
+        precondition(b.total(.shortcuts).presses == 1 && b[1032]?.presses == 1)
+        precondition(chordKeys(1032) == [55, 8] && chordKeys(12 * 128 + 1) == [56, 55, 1])
+        let sameDate = Date(timeIntervalSince1970: 1_729_990_800)
+        let berlin = TimeZone(identifier: "Europe/Berlin")!
+        precondition(
+            Clock.hour(sameDate, zone: berlin) == Clock.hour(sameDate.addingTimeInterval(-3600), zone: berlin))
+        for legend in Legend.allCases {
+            for pc in [false, true] {
+                let board = Board(legend, pc: pc)
+                precondition(board.caps.count == board.byID.count)
+                for c in board.caps where c.row < 7 { precondition(c.x + c.w <= board.width && c.y + c.h <= 6) }
+                for g in Graph.allCases {
+                    for m in Metric.allCases {
+                        let report = Report(
+                            stored, board: board, start: hour / 24 - 6, end: hour / 24, metric: m, graph: g,
+                            key: nil, brush: nil)
+                        precondition(report.bars.reduce(0, +) == b.total(m).value(m))
+                        precondition(report.fingers.reduce(0, +) == report.total.value(m))
+                        precondition(report.plot.count == (g == .hours ? 24 : 168))
+                    }
+                }
+            }
+        }
+        let json = dir.appendingPathComponent("demo.json")
+        let csv = dir.appendingPathComponent("demo.csv")
+        try Backup.json(stored).write(to: json)
+        let loaded = try Backup.open(json)
+        precondition(loaded == stored)
+        try Backup.csv(b, shortcuts: false, board: Board(.de)).write(to: csv)
+        let imported = try Backup.open(csv)
+        precondition(imported.values.first!.total(.presses) == b.total(.presses))
+        try Data(#"{"format":"ply.keyboard.1","rows":[[300000,[["KeyA",1,500,2,0]],[]]]}"#.utf8).write(to: json)
+        precondition((try? Backup.open(json)) == nil)
+        try db.remember(Run(seconds: 30, count: 105, peak: 8))
+        let runs = try reader.history()
+        precondition(runs.count == 1 && runs[0].rate == 210)
+        try db.clear()
+        let empty = try reader.read()
+        let emptyRuns = try reader.history()
+        let emptyPace = try reader.readPace(from: hour, through: hour)
+        precondition(empty.isEmpty && emptyRuns.isEmpty && emptyPace.isEmpty)
+        let begin = Date()
+        var aggregate = Hours()
+        for i in 0..<500000 {
+            let time = UInt64(i) * 100_000_000
+            counter.input(i % 50, down: true, tick: time, hour: hour, into: &aggregate)
+            counter.input(i % 50, down: false, tick: time + 10_000_000, hour: hour, into: &aggregate)
+        }
+        precondition(aggregate[hour]!.total(.presses).presses == 500000)
+        print(
+            "PASS. 1,000,000 synthetic counter updates in \(Date().timeIntervalSince(begin)) seconds. \(aggregate[hour]!.count) aggregate rows."
+        )
+    }
+}

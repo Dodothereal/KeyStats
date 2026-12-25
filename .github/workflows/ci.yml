@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts
+        run: bash -n build.sh install.sh test.sh update.sh
+
+      - name: Run unit and synthetic tests
+        run: ./test.sh
+
+      - name: Build and verify app bundle (ad-hoc signed)
+        env:
+          KEY_STATS_SIGN_ID: "-"
+        run: |
+          ./build.sh
+          codesign --verify --deep --strict --verbose=2 ".build/Key Stats.app"
+
+      - name: Verify updater helper compiles
+        run: xcrun swiftc -O Tools/Stop.swift -o .build/StopKeyStats

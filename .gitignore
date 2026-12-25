@@ -1,0 +1,27 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+.DS_Store
+._*
+
+*.app/
+*.zip
+*.dmg
+*.pkg
+
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Avoid accidentally committing exported personal keyboard statistics
+Key Stats - *.csv
+Key Stats - *.tsv
+Key Stats - *.json
+
+.env
+.env.*
