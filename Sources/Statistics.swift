@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import SwiftUI
 
 struct QuietButton: ButtonStyle {
@@ -8,36 +10,161 @@ struct QuietButton: ButtonStyle {
         .animation(.easeOut(duration: 0.11), value: configuration.isPressed)
     }
 }
+
+/// Self-pausing 8-bit grayscale live typing rate indicator.
+/// Subscribes directly to `SpeedState` (0 SwiftUI view invalidations on 4 Hz updates) and runs
+/// a single 1-second GCD timer ONLY while presses exist within the last 60 seconds (0 idle wakeups).
 struct LiveRate: View {
-    let speed: [Int: Int]
-    @Environment(\.accessibilityReduceMotion) var reduced
+    let speedState: SpeedState
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { time in
-            let now = Int(time.date.timeIntervalSince1970)
-            let n = speed.reduce(0) { partial, item in
-                partial + (item.key > now - 60 && item.key <= now ? item.value : 0)
-            }
-            HStack(spacing: 7) {
-                Canvas { ctx, size in
-                    for i in 0..<20 {
-                        let t = now - 3 * (19 - i)
-                        let value = (speed[t] ?? 0) + (speed[t - 1] ?? 0) + (speed[t - 2] ?? 0)
-                        let h = max(2, min(19, Double(value)))
-                        ctx.fill(
-                            Path(
-                                roundedRect: CGRect(
-                                    x: Double(i) * 3, y: (size.height - h) / 2, width: 2, height: h),
-                                cornerRadius: 1), with: .color(gray(value == 0 ? 74 : 204)))
-                    }
-                }.frame(width: 59, height: 20)
-                Text("\(n)").font(.ply(size: 14, weight: .medium)).monospacedDigit()
-                    .contentTransition(reduced ? .identity : .numericText()).animation(
-                        reduced ? nil : .easeOut(duration: 0.2), value: n)
-                Text("keys/min").font(.ply(size: 12)).foregroundStyle(soft)
-            }
-        }.help("Physical presses in the last 60 seconds. Auto-repeats are excluded.")
+        LiveRateRepresentable(speedState: speedState)
+            .frame(width: 148, height: 22)
+            .help("Physical presses in the last 60 seconds. Auto-repeats are excluded.")
     }
 }
+
+private struct LiveRateRepresentable: NSViewRepresentable {
+    let speedState: SpeedState
+
+    func makeNSView(context: Context) -> LiveRateNSView {
+        let v = LiveRateNSView()
+        v.attach(speedState: speedState)
+        return v
+    }
+
+    func updateNSView(_ view: LiveRateNSView, context: Context) {
+        view.attach(speedState: speedState)
+    }
+}
+
+final class LiveRateNSView: MonochromeLayerView {
+    private weak var speedState: SpeedState?
+    private var listenerId: Int?
+    private var timer: DispatchSourceTimer?
+    private var lastTotal = -1
+    private var lastHeights = [Int]()
+
+    override var backgroundGray: Double { 19.0 }
+
+    deinit {
+        if let id = listenerId { speedState?.removeListener(id) }
+        stopTimer()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopTimer()
+        } else {
+            syncTimer()
+        }
+    }
+
+    func attach(speedState: SpeedState) {
+        guard self.speedState !== speedState else { return }
+        if let id = listenerId { self.speedState?.removeListener(id) }
+        self.speedState = speedState
+        self.listenerId = speedState.addListener { [weak self] in
+            self?.onSpeedChanged()
+        }
+        onSpeedChanged()
+    }
+
+    private func onSpeedChanged() {
+        redrawIfChanged()
+        syncTimer()
+    }
+
+    private func redrawIfChanged() {
+        let now = Int(Date().timeIntervalSince1970)
+        let state = speedState
+        let total = state?.total(endingAt: now) ?? 0
+        var heights = [Int]()
+        heights.reserveCapacity(20)
+        for i in 0..<20 {
+            let t = now - 3 * (19 - i)
+            let v = (state?.count(at: t) ?? 0) + (state?.count(at: t - 1) ?? 0) + (state?.count(at: t - 2) ?? 0)
+            heights.append(max(2, min(19, v)))
+        }
+        if total != lastTotal || heights != lastHeights {
+            lastTotal = total
+            lastHeights = heights
+            markFullRedraw()
+        }
+    }
+
+    private func syncTimer() {
+        guard window != nil, let speedState else {
+            stopTimer()
+            return
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        if speedState.isActive(at: now) {
+            if timer == nil {
+                let t = DispatchSource.makeTimerSource(queue: .main)
+                t.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(50))
+                t.setEventHandler { [weak self] in
+                    self?.onSecondTick()
+                }
+                t.resume()
+                timer = t
+            }
+        } else {
+            stopTimer()
+        }
+    }
+
+    private func stopTimer() {
+        if let t = timer {
+            t.cancel()
+            timer = nil
+        }
+    }
+
+    private func onSecondTick() {
+        guard let speedState else {
+            stopTimer()
+            return
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        redrawIfChanged()
+        if !speedState.isActive(at: now) {
+            stopTimer()
+        }
+    }
+
+    override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        let now = Int(Date().timeIntervalSince1970)
+        let state = speedState
+        let total = state?.total(endingAt: now) ?? 0
+
+        let dimColor = PlyArt.grayCG(74)
+        let litColor = PlyArt.grayCG(204)
+        let midY = bounds.height * 0.5
+
+        for i in 0..<20 {
+            let t = now - 3 * (19 - i)
+            let value =
+                (state?.count(at: t) ?? 0) + (state?.count(at: t - 1) ?? 0) + (state?.count(at: t - 2) ?? 0)
+            let h = CGFloat(max(2, min(19, value)))
+            let rect = CGRect(x: CGFloat(i * 3), y: midY - h * 0.5, width: 2, height: h)
+            ctx.setFillColor(value == 0 ? dimColor : litColor)
+            ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
+            ctx.fillPath()
+        }
+
+        let numText = "\(total)"
+        let numX: CGFloat = 66
+        let w = PlyArt.drawText(
+            numText, in: ctx, at: CGPoint(x: numX, y: midY), anchor: .leading,
+            size: 14, weight: .medium, color: PlyArt.grayCG(234))
+
+        PlyArt.drawText(
+            "keys/min", in: ctx, at: CGPoint(x: numX + max(10, w) + 7, y: midY + 0.5), anchor: .leading,
+            size: 12, weight: .regular, color: PlyArt.grayCG(167))
+    }
+}
+
 struct Statistics: View {
     let report: Report
     let board: Board
@@ -54,6 +181,7 @@ struct Statistics: View {
     @State private var detail = 0
     @State private var selection: Int?
     @State private var group = "All"
+
     var overall: Counts { report.counted }
     var totals: Pace {
         guard personal else { return Pace() }
@@ -62,7 +190,7 @@ struct Statistics: View {
             if let p = pace[h] {
                 result.presses += p.presses
                 result.active += p.active
-                result.peak = max(result.peak, p.peak)
+                if p.peak > result.peak { result.peak = p.peak }
             }
         }
         return result
@@ -112,8 +240,7 @@ struct Statistics: View {
     private func meter(_ name: String, _ m: Metric, _ n: Int, _ before: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(name).font(.ply(size: 13)).foregroundStyle(soft)
-            RollingValue(value: n, metric: m).font(.ply(size: 30, weight: .medium)).tracking(-1.3).lineLimit(1)
-                .minimumScaleFactor(0.55)
+            RollingValue(value: n, metric: m)
             Text(
                 before > 0
                     ? String(format: "%+.1f%%", 100 * (Double(n) / Double(before) - 1)) + " vs prior period"
@@ -159,9 +286,20 @@ struct Statistics: View {
                 LazyVStack(spacing: 0) {
                     ForEach(list, id: \.self) { d in
                         let n = filtered?[d] ?? (filtered == nil ? report.daily[d]! : 0)
-                        let peak = (0..<24).filter { brush?.contains(chosen.index(d * 24 + $0)) ?? true }.max {
-                            report.byHour[d * 24 + $0, default: 0] < report.byHour[d * 24 + $1, default: 0]
-                        }
+                        let peak: Int? = {
+                            var bestH: Int?
+                            var bestV = -1
+                            for h in 0..<24 {
+                                let absH = d * 24 + h
+                                if let brush, !brush.contains(chosen.index(absH)) { continue }
+                                let v = report.byHour[absH] ?? 0
+                                if v > bestV {
+                                    bestV = v
+                                    bestH = h
+                                }
+                            }
+                            return bestH
+                        }()
                         Button {
                             select(d)
                         } label: {
@@ -179,7 +317,7 @@ struct Statistics: View {
                         }.buttonStyle(QuietButton()).help("Open this day on the keyboard")
                     }
                     if list.isEmpty { Text("No activity in this period").foregroundStyle(soft).padding(25) }
-                }.monospacedDigit().animation(reduced ? nil : .ply(0.32), value: list)
+                }.monospacedDigit()
             }.scrollIndicators(.never)
         }.padding(.bottom, 16)
     }
@@ -203,9 +341,10 @@ struct Statistics: View {
     var readings: some View {
         let p = totals
         let active = report.daily.count
-        let keys = report.pressMap.filter { $0.value > 0 }
         let peak = report.topHour
-        let backspaces = keys[51] ?? 0
+        let backspaces = report.pressMap[51] ?? 0
+        var activeKeyCount = 0
+        for v in report.pressMap.values where v > 0 { activeKeyCount += 1 }
         return ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Typing pace").font(.ply(size: 15, weight: .medium)).padding(.bottom, 4)
@@ -231,17 +370,13 @@ struct Statistics: View {
                     peak.map { Clock.label($0 / 24) + String(format: " · %02d:00", $0 % 24) } ?? "—")
                 row("Hours with activity", String(report.byHour.count))
                 row("Longest streak", "\(report.topStreak) " + (report.topStreak == 1 ? "day" : "days"))
-                row("Keys used", String(keys.count))
+                row("Keys used", String(activeKeyCount))
                 row("Average hold", overall.average)
                 row("Backspace share", share(backspaces, overall.presses))
                 row("Shortcut share", share(report.shortcuts, overall.presses))
-                row("Distinct shortcuts", String(report.bucket.keys.filter { $0 >= 128 }.count))
-                row("Most used key", keys.max(by: { $0.value < $1.value }).map { board.name($0.key) } ?? "—")
-                row(
-                    "Most used shortcut",
-                    report.bucket.filter { $0.key >= 128 }.max(by: { $0.value.presses < $1.value.presses }).map {
-                        board.description($0.key)
-                    } ?? "—")
+                row("Distinct shortcuts", String(report.distinctShortcuts))
+                row("Most used key", report.topPlainKey.map { board.name($0) } ?? "—")
+                row("Most used shortcut", report.topShortcutKey.map { board.description($0) } ?? "—")
             }.padding(.horizontal, 27).padding(.vertical, 24)
         }.scrollIndicators(.automatic)
     }

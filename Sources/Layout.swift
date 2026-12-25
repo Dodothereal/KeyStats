@@ -64,11 +64,55 @@ struct Board {
         for (i, k) in [82, 83, 84, 85, 86, 87, 88, 89, 91, 92].enumerated() { ids[k] = "Numpad\(i)" }
         return ids
     }()
+
+    // O(1) static 128-entry tables for hot-path lookups.
+    static let isPadTable: [Bool] = {
+        var t = [Bool](repeating: false, count: 128)
+        for k in pad where k >= 0 && k < 128 { t[k] = true }
+        return t
+    }()
+    static let groupTable: [String] = {
+        let padSet = Set(pad)
+        let letterSet = Set(letters)
+        let digitSet = Set(digits)
+        let fSet = Set(fKeys)
+        let editSet: Set<Int> = [53, 48, 36, 49, 51, 117]
+        return (0..<128).map { k in
+            if padSet.contains(k) { return "Numpad" }
+            if letterSet.contains(k) { return "Letters" }
+            if digitSet.contains(k) { return "Numbers" }
+            if modifierBit(k) != 0 || k == 57 || k == 63 { return "Modifiers" }
+            if fSet.contains(k) || (72...74).contains(k) { return "Function" }
+            if editSet.contains(k) { return "Editing" }
+            if k >= 114 { return "Navigation" }
+            return "Symbols"
+        }
+    }()
+    static let idTable: [String?] = (0..<128).map { ids[$0] }
+
+    private static var cache = [Int: Board]()
+    static func cached(_ layout: Legend, pc: Bool = false) -> Board {
+        let key: Int
+        switch layout {
+        case .us: key = pc ? 1 : 0
+        case .de: key = pc ? 3 : 2
+        case .fr: key = pc ? 5 : 4
+        case .uk: key = pc ? 7 : 6
+        }
+        if let existing = cache[key] { return existing }
+        let created = Board(layout, pc: pc)
+        cache[key] = created
+        return created
+    }
+
     let layout: Legend, pc: Bool
     var caps = [Cap]()
     var byID = [Int: Cap]()
     var names = [Int: String]()
     var shifted = [Int: String]()
+    private var capsByKey = [Cap?](repeating: nil, count: 128)
+    private var nameTable = [String](repeating: "", count: 128)
+    private var glyphTable = [String](repeating: "", count: 128)
     var width: CGFloat { pc ? 15 : 14.5 }
     init(_ layout: Legend, pc: Bool = false) {
         self.layout = layout
@@ -143,6 +187,7 @@ struct Board {
                     finger: finger, iso: enter)
                 caps.append(cap)
                 byID[id] = cap
+                if id >= 0 && id < 128 { capsByKey[id] = cap }
                 x += w
             }
         }
@@ -168,23 +213,32 @@ struct Board {
         ].enumerated() {
             row(7, keys, [82: 2], x: end + 0.36, y: CGFloat(r))
         }
+        for k in 0..<128 {
+            let n = names[k] ?? "Key \(k)"
+            nameTable[k] = n
+            glyphTable[k] = (pc && (k == 54 || k == 55)) ? "Win" : (Self.glyphs[k] ?? n)
+        }
     }
+    @inline(__always)
+    func cap(_ k: Int) -> Cap? {
+        if (k & ~127) == 0 { return capsByKey[k] }
+        return byID[k]
+    }
+    @inline(__always)
     func name(_ k: Int) -> String {
+        if (k & ~127) == 0 { return nameTable[k] }
         if k >= 128 { return chordKeys(k).map { glyph($0) }.joined(separator: " ") }
         return names[k] ?? "Key \(k)"
     }
+    @inline(__always)
     func glyph(_ k: Int) -> String {
+        if (k & ~127) == 0 { return glyphTable[k] }
         if pc && (k == 54 || k == 55) { return "Win" }
         return Self.glyphs[k] ?? name(k)
     }
+    @inline(__always)
     func group(_ k: Int) -> String {
-        if Self.pad.contains(k) { return "Numpad" }
-        if Self.letters.contains(k) { return "Letters" }
-        if Self.digits.contains(k) { return "Numbers" }
-        if modifiers[k] != nil || k == 57 || k == 63 { return "Modifiers" }
-        if Self.fKeys.contains(k) || (72...74).contains(k) { return "Function" }
-        if [53, 48, 36, 49, 51, 117].contains(k) { return "Editing" }
-        if k >= 114 { return "Navigation" }
+        if (k & ~127) == 0 { return Self.groupTable[k] }
         return "Symbols"
     }
 }

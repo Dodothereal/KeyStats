@@ -1,6 +1,6 @@
 # Key Stats
 
-A native SwiftUI menu-bar keyboard counter and dashboard for Apple Silicon Macs on macOS 15 or later. Each Mac keeps a separate local SQLite history. There is no network client, sync service, browser runtime, or third-party dependency.
+A native menu-bar keyboard counter and dashboard for Apple Silicon Macs on macOS 15 or later. Each Mac keeps a separate local SQLite history. There is no network client, sync service, browser runtime, or third-party dependency.
 
 ![Key Stats keyboard heatmap, hourly activity chart, top keys ranking, and hand balance](docs/heatmap.png)
 
@@ -49,7 +49,7 @@ The menu-bar process uses a listen-only Core Graphics event tap for key down, ke
 
 The database is `~/Library/Application Support/Key Stats/Stats.sqlite` inside a user-only (`0700`) directory. Local wall-clock hours group counts, summed hold milliseconds, measured releases, and auto-repeats by key, plus shortcut counts and three pace totals for each hour. A rolling 60-second count uses one aggregate per second in memory only. The two repeated hours at the end of daylight saving time share a bucket. No typed strings, event sequence, or app identity are recorded. Hourly frequencies and shortcut usage are personal data; exported files should be treated as private.
 
-Pending counts are written together after about 10 seconds of activity and flushed on sleep, pause, dashboard close, and ordinary quit. A force quit or power loss can lose the current batch. The menu process owns the writer. It connects a temporary SwiftUI dashboard through anonymous pipes and emits aggregated updates at most four times a second during typing. Closing the dashboard releases its views, charts, and history. The tracker needs no recurring idle refresh.
+Pending counts are written together after about 10 seconds of activity and flushed on sleep, pause, dashboard close, and ordinary quit. A force quit or power loss can lose the current batch. The menu process owns the writer. It connects a temporary dashboard helper through compact binary anonymous pipes and emits aggregated updates at most four times a second during typing. Closing the dashboard releases its views, charts, and history. The tracker needs no recurring idle refresh.
 
 ## Building, installing, and updating
 
@@ -73,4 +73,4 @@ Saved statistics in `~/Library/Application Support/Key Stats/Stats.sqlite` remai
 
 - Key Stats is released under the [MIT License](LICENSE).
 - The dashboard bundles [Geist](https://github.com/vercel/geist-font) under the SIL Open Font License 1.1 ([`Resources/Geist-OFL.txt`](Resources/Geist-OFL.txt)).
-- The interface, motion curves, and vector keyboard legend paths are adapted from [Ply Designs](https://github.com/Dodothereal/ply-designs). SwiftUI `Canvas` renders the keyboard, charts, and motion, and the app icon is a SwiftUI vector drawing in [`Tools/Icon.swift`](Tools/Icon.swift).
+- The interface, motion curves, and vector keyboard legend paths are adapted from [Ply Designs](https://github.com/Dodothereal/ply-designs). CoreGraphics renders the keyboard, charts, and motion into 8-bit grayscale layers, and the app icon is a SwiftUI vector drawing in [`Tools/Icon.swift`](Tools/Icon.swift).

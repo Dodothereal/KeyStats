@@ -95,6 +95,83 @@ import Foundation
             counter.input(i % 50, down: false, tick: time + 10_000_000, hour: hour, into: &aggregate)
         }
         precondition(aggregate[hour]!.total(.presses).presses == 500000)
+
+        // Verify fast gmtime_r Clock.label equivalence across all 6 patterns and leap/boundary dates.
+        let patterns = ["MMM d", "d", "EEE d", "EEE, MMM d", "MMM d, yyyy", "yyyy-MM"]
+        let testDays = [10957, 19781, 19782, 19783, 20088, 20089, 20453, 20454, 20807]
+        for pattern in patterns {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = pattern
+            for day in testDays {
+                let expected = df.string(from: Date(timeIntervalSince1970: Double(day) * 86400))
+                precondition(
+                    Clock.label(day, pattern) == expected,
+                    "Clock.label mismatch for day \(day) pattern \(pattern): \(Clock.label(day, pattern)) != \(expected)")
+            }
+        }
+
+        // Verify zero-alloc integer/duration/share formatting edge cases.
+        precondition(formatGroupedInt(0) == "0" && formatGroupedInt(999) == "999")
+        precondition(formatGroupedInt(1000) == "1,000" && formatGroupedInt(1_234_567) == "1,234,567")
+        precondition(formatGroupedInt(-42) == "-42" && formatGroupedInt(-1_000_000) == "-1,000,000")
+        precondition(Metric.presses.format(999, compact: true) == "999")
+        precondition(Metric.presses.format(1000, compact: true) == "1.0k")
+        precondition(Metric.presses.format(12_400, compact: true) == "12k")
+        precondition(Metric.presses.format(1_250_000, compact: true) == "1.3m")
+        precondition(duration(0) == "0 ms" && duration(999) == "999 ms" && duration(1000) == "1.0 s")
+        precondition(duration(65_000) == "1m 5s" && duration(3_660_000) == "1h 1m")
+        precondition(share(0, 0) == "—" && share(1, 2000) == "<0.1%" && share(1, 2) == "50%" && share(1, 3) == "33.3%")
+
+        // Verify chordContains and forEachChordKey match chordKeys exhaustively.
+        for mask in 1...15 {
+            for k in [0, 8, 49, 55, 59] {
+                let id = (mask << 7) | k
+                let expected = chordKeys(id)
+                var visited = [Int]()
+                forEachChordKey(id) { visited.append($0) }
+                precondition(visited == expected)
+                for probe in [0, 8, 49, 55, 56, 58, 59, 60] {
+                    precondition(chordContains(id, probe) == expected.contains(probe))
+                }
+            }
+        }
+
+        // Verify incremental ReportBase.finalize matches full Report bit-for-bit across metrics/graphs/brushes/keys.
+        let liveH = d * 24 + 21
+        let usBoard = Board.cached(.us)
+        var mutatedSample = sample
+        mutatedSample[liveH, default: [:]][0, default: Counts()] += Counts(presses: 7, ms: 560, releases: 7, repeats: 1)
+        mutatedSample[liveH, default: [:]][1032, default: Counts()] += Counts(presses: 3)
+        for g in Graph.allCases {
+            for m in Metric.allCases {
+                for keyOpt: Int? in [nil, 0, 1032] {
+                    let brushOpt: ClosedRange<Int>? = g == .hours ? (10...22) : nil
+                    let base = ReportBase(
+                        sample, start: d - 6, end: d, metric: m, graph: g, key: keyOpt, brush: brushOpt,
+                        excludingHour: liveH)
+                    let inc = base.finalize(
+                        board: usBoard, metric: m, key: keyOpt, brush: brushOpt,
+                        liveHour: liveH, liveBucket: mutatedSample[liveH])
+                    let full = Report(
+                        mutatedSample, board: usBoard, start: d - 6, end: d, metric: m, graph: g, key: keyOpt,
+                        brush: brushOpt)
+                    precondition(inc.bars == full.bars && inc.bucket == full.bucket && inc.total == full.total)
+                    precondition(inc.previous == full.previous && inc.activeDays == full.activeDays)
+                    precondition(inc.daily == full.daily && inc.byHour == full.byHour)
+                    precondition(inc.priorTotal == full.priorTotal && inc.priorChords == full.priorChords)
+                    precondition(inc.counted == full.counted && inc.shortcuts == full.shortcuts)
+                    precondition(inc.topStreak == full.topStreak && inc.topDay == full.topDay && inc.topHour == full.topHour)
+                    precondition(inc.pressMap == full.pressMap && inc.heat == full.heat && inc.amounts == full.amounts)
+                    precondition(inc.maximum == full.maximum && inc.maxAmount == full.maxAmount)
+                    precondition(inc.distinctShortcuts == full.distinctShortcuts)
+                    precondition(inc.topShortcutKey == full.topShortcutKey && inc.topPlainKey == full.topPlainKey)
+                    precondition(inc.fingers == full.fingers && inc.groups == full.groups && inc.rows == full.rows)
+                }
+            }
+        }
+
         print(
             "PASS. 1,000,000 synthetic counter updates in \(Date().timeIntervalSince(begin)) seconds. \(aggregate[hour]!.count) aggregate rows."
         )

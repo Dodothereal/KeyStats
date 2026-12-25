@@ -1,9 +1,13 @@
+import AppKit
+import CoreGraphics
+import QuartzCore
 import SwiftUI
 
 let soft = gray(167)
 let lineColor = gray(41)
 let paper = gray(17)
 let sidebar = gray(21)
+
 struct IconButton: View {
     var image: String
     var help: String
@@ -25,6 +29,7 @@ struct IconButton: View {
         }.buttonStyle(.plain).onHover { over = $0 }.help(help).accessibilityLabel(help)
     }
 }
+
 struct Drop<Content: View>: View {
     let title: String
     @ViewBuilder let content: () -> Content
@@ -39,23 +44,29 @@ struct Drop<Content: View>: View {
         }
     }
 }
+
 struct Activity: View {
     let report: Report
+    let liveFeed: LiveFeed?
     let metric: Metric
     @Binding var graph: Graph
     @Binding var brush: ClosedRange<Int>?
     @State private var hover: Int?
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var oldBars = [Int]()
-    @State private var oldMatrix = false
-    nonisolated private func ceiling(_ bars: [Int]) -> Double {
-        let n = Double(bars.max() ?? 0)
-        if n < 5 { return max(1, n) }
-        let power = pow(10.0, floor(log10(n)))
-        return ceil(n / power * 4) / 4 * power
+
+    init(
+        report: Report, liveFeed: LiveFeed? = nil, metric: Metric,
+        graph: Binding<Graph>, brush: Binding<ClosedRange<Int>?>
+    ) {
+        self.report = report
+        self.liveFeed = liveFeed
+        self.metric = metric
+        self._graph = graph
+        self._brush = brush
     }
-    private var peak: Int { report.bars.max() ?? 0 }
-    private var plot: Plot { report.plot }
+
+    private var plot: Plot { (liveFeed?.currentReport ?? report).plot }
+
     var body: some View {
         VStack(spacing: 22) {
             HStack(spacing: 3) {
@@ -78,110 +89,437 @@ struct Activity: View {
                     }.buttonStyle(.plain)
                 }
                 Spacer()
-                if let idx = hover ?? report.bars.firstIndex(of: peak), report.bars.indices.contains(idx), peak > 0
-                {
-                    Text(
-                        (hover == nil ? "Peak · " : "") + plot.title(idx) + "  "
-                            + metric.format(report.bars[idx], compact: hover == nil)
-                    )
-                    .monospacedDigit().foregroundStyle(soft).font(.ply(size: 12)).padding(.trailing, 6)
-                }
+                ActivityPeakReadoutRepresentable(
+                    report: report, liveFeed: liveFeed, metric: metric, hover: hover
+                )
+                .frame(width: 240, height: 18)
+                .padding(.trailing, 6)
                 ForEach(Graph.allCases, id: \.self) { g in
                     IconButton(g.icon, g.rawValue, active: graph == g) { graph = g }
                 }
             }.lineLimit(1)
-            GeometryReader { geo in
-                Color.clear.keyframeAnimator(initialValue: 1.0, trigger: report.bars) {
-                    [plot, peak, oldBars, oldMatrix, brush, hover, reduced, graph] _, stepTime in
-                    Canvas { ctx, size in
-                        draw(
-                            &ctx, size, stepTime: stepTime, plot: plot, peak: peak, oldBars: oldBars,
-                            oldMatrix: oldMatrix, brush: brush, hover: hover, reduced: reduced, graph: graph)
-                    }
-                } keyframes: { _ in
-                    MoveKeyframe(0)
-                    LinearKeyframe(1, duration: reduced ? 0.001 : 0.415)
-                }
-                .onChange(of: report.bars) { old, _ in oldBars = old }
-                .onChange(of: report.plot.graph) { old, _ in
-                    oldMatrix = old == .week
-                    hover = nil
-                }
-                .overlay {
-                    if peak == 0 {
-                        Text("No activity in this period").font(.system(size: 13)).foregroundStyle(soft).padding(8)
-                            .background(paper)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    if case .active(let p) = phase { hover = index(p, geo.size) } else { hover = nil }
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 0).onChanged { d in
-                        let a = index(d.startLocation, geo.size)
-                        let b = index(d.location, geo.size)
-                        let range = min(a, b)...max(a, b)
-                        if range != brush { brush = range }
-                    }
-                )
-                .accessibilityLabel("\(graph.rawValue), peak \(metric.format(peak)). Drag to select a period.")
-            }
+
+            ActivityChartRepresentable(
+                report: report,
+                liveFeed: liveFeed,
+                metric: metric,
+                graph: graph,
+                brush: brush,
+                reduced: reduced,
+                onHover: { idx in if hover != idx { hover = idx } },
+                onBrush: { range in if brush != range { brush = range } }
+            )
+            .accessibilityLabel("\(graph.rawValue). Drag to select a period.")
         }.padding(.top, 21).padding(.bottom, 17)
     }
-    func index(_ p: CGPoint, _ size: CGSize) -> Int {
+}
+
+private struct ActivityPeakReadoutRepresentable: NSViewRepresentable {
+    let report: Report
+    let liveFeed: LiveFeed?
+    let metric: Metric
+    let hover: Int?
+
+    func makeNSView(context: Context) -> ActivityPeakReadoutNSView {
+        let v = ActivityPeakReadoutNSView()
+        v.configure(report: report, liveFeed: liveFeed, metric: metric, hover: hover)
+        return v
+    }
+
+    func updateNSView(_ view: ActivityPeakReadoutNSView, context: Context) {
+        view.configure(report: report, liveFeed: liveFeed, metric: metric, hover: hover)
+    }
+}
+
+final class ActivityPeakReadoutNSView: MonochromeLayerView {
+    private weak var feed: LiveFeed?
+    private var listenerId: Int?
+    private var metric = Metric.presses
+    private var hover: Int?
+    private var currentText = ""
+
+    override var backgroundGray: Double { 17.0 }
+
+    deinit {
+        if let id = listenerId { feed?.removeReportListener(id) }
+    }
+
+    func configure(report: Report, liveFeed: LiveFeed?, metric: Metric, hover: Int?) {
+        if self.feed !== liveFeed {
+            if let id = listenerId { self.feed?.removeReportListener(id) }
+            self.feed = liveFeed
+            self.listenerId = liveFeed?.addReportListener { [weak self] r, _ in
+                self?.update(report: r)
+            }
+        }
+        self.metric = metric
+        self.hover = hover
+        update(report: liveFeed?.currentReport ?? report)
+    }
+
+    private func update(report: Report) {
+        let peak = report.bars.max() ?? 0
+        let text: String
+        if let idx = hover ?? report.bars.firstIndex(of: peak), report.bars.indices.contains(idx), peak > 0 {
+            text = (hover == nil ? "Peak · " : "") + report.plot.title(idx) + "  "
+                + metric.format(report.bars[idx], compact: hover == nil)
+        } else {
+            text = ""
+        }
+        if text != currentText {
+            currentText = text
+            markFullRedraw()
+        }
+    }
+
+    override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        guard !currentText.isEmpty else { return }
+        PlyArt.drawText(
+            currentText, in: ctx, at: CGPoint(x: bounds.width, y: bounds.height * 0.5),
+            anchor: .trailing, size: 12, color: PlyArt.grayCG(167))
+    }
+}
+
+private struct ActivityChartRepresentable: NSViewRepresentable {
+    let report: Report
+    let liveFeed: LiveFeed?
+    let metric: Metric
+    let graph: Graph
+    let brush: ClosedRange<Int>?
+    let reduced: Bool
+    let onHover: (Int?) -> Void
+    let onBrush: (ClosedRange<Int>?) -> Void
+
+    func makeNSView(context: Context) -> ActivityNSView {
+        let view = ActivityNSView()
+        view.onHover = onHover
+        view.onBrush = onBrush
+        view.configure(
+            report: report, liveFeed: liveFeed, metric: metric, graph: graph,
+            brush: brush, reduced: reduced, initial: true)
+        return view
+    }
+
+    func updateNSView(_ view: ActivityNSView, context: Context) {
+        view.onHover = onHover
+        view.onBrush = onBrush
+        view.configure(
+            report: report, liveFeed: liveFeed, metric: metric, graph: graph,
+            brush: brush, reduced: reduced, initial: false)
+    }
+}
+
+final class ActivityNSView: MonochromeLayerView {
+    var onHover: ((Int?) -> Void)?
+    var onBrush: ((ClosedRange<Int>?) -> Void)?
+
+    private weak var feed: LiveFeed?
+    private var listenerId: Int?
+
+    private var bars = [Int]()
+    private var oldBars = [Int]()
+    private var plot = Plot(graph: .activity, start: 0, days: 1)
+    private var oldMatrix = false
+    private var metric = Metric.presses
+    private var graph = Graph.activity
+    private var peak = 0
+    private var brush: ClosedRange<Int>?
+    private var hover: Int?
+    private var dragStart: Int?
+    private var reduced = false
+
+    private var animating = false
+    private var animStart: CFTimeInterval = 0
+    private var displayLink: CADisplayLink?
+    private var trackingArea: NSTrackingArea?
+
+    override var backgroundGray: Double { 17.0 }
+
+    deinit {
+        if let id = listenerId { feed?.removeReportListener(id) }
+        stopDisplayLink()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopDisplayLink() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func index(at p: CGPoint) -> Int {
         let week = plot.graph == .week
-        let n = week ? 24 : plot.count
-        let col = min(n - 1, max(0, Int((p.x - 39) * Double(n) / max(1, size.width - 43))))
-        let row = week ? min(6, max(0, Int((p.y - 6) * 7 / max(1, size.height - 38)))) : 0
+        let n = week ? 24 : max(1, plot.count)
+        let col = min(n - 1, max(0, Int((p.x - 39) * Double(n) / max(1, bounds.width - 43))))
+        let row = week ? min(6, max(0, Int((p.y - 6) * 7 / max(1, bounds.height - 38)))) : 0
         return row * n + col
     }
-    nonisolated private func draw(
-        _ ctx: inout GraphicsContext, _ size: CGSize, stepTime: Double, plot: Plot, peak: Int, oldBars: [Int],
-        oldMatrix: Bool, brush: ClosedRange<Int>?, hover: Int?, reduced: Bool, graph: Graph
-    ) {
-        let w = Double(size.width) - 43
-        let h = Double(size.height) - 38
-        guard w > 0, h > 0, !report.bars.isEmpty else { return }
-        func label(_ text: String, _ x: Double, _ y: Double, _ anchor: UnitPoint = .center) {
-            ctx.draw(
-                Text(text).font(.ply(size: 11)).foregroundStyle(soft), at: CGPoint(x: x, y: y),
-                anchor: anchor)
+
+    override func mouseMoved(with event: NSEvent) {
+        let idx = index(at: convert(event.locationInWindow, from: nil))
+        if idx != hover {
+            hover = idx
+            onHover?(idx)
+            markFullRedraw()
         }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hover != nil {
+            hover = nil
+            onHover?(nil)
+            markFullRedraw()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let idx = index(at: convert(event.locationInWindow, from: nil))
+        dragStart = idx
+        let range = idx...idx
+        if range != brush {
+            brush = range
+            onBrush?(range)
+            markFullRedraw()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let a = dragStart ?? index(at: convert(event.locationInWindow, from: nil))
+        let b = index(at: convert(event.locationInWindow, from: nil))
+        let range = min(a, b)...max(a, b)
+        if range != brush {
+            brush = range
+            onBrush?(range)
+            markFullRedraw()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+    }
+
+    private func ceiling(_ values: [Int]) -> Double {
+        let n = Double(values.max() ?? 0)
+        if n < 5 { return max(1, n) }
+        let power = pow(10.0, floor(log10(n)))
+        return ceil(n / power * 4) / 4 * power
+    }
+
+    func configure(
+        report: Report, liveFeed: LiveFeed?, metric: Metric, graph: Graph,
+        brush: ClosedRange<Int>?, reduced: Bool, initial: Bool
+    ) {
+        if self.feed !== liveFeed {
+            if let id = listenerId { self.feed?.removeReportListener(id) }
+            self.feed = liveFeed
+            self.listenerId = liveFeed?.addReportListener { [weak self] r, liveTick in
+                guard let self else { return }
+                self.apply(
+                    bars: r.bars, plot: r.plot, metric: self.metric, graph: self.graph,
+                    brush: self.brush, reduced: self.reduced, initial: false, liveTick: liveTick)
+            }
+        }
+        let r = liveFeed?.currentReport ?? report
+        apply(
+            bars: r.bars, plot: r.plot, metric: metric, graph: graph,
+            brush: brush, reduced: reduced, initial: initial, liveTick: false)
+    }
+
+    private func apply(
+        bars: [Int], plot: Plot, metric: Metric, graph: Graph,
+        brush: ClosedRange<Int>?, reduced: Bool, initial: Bool, liveTick: Bool
+    ) {
+        let peak = bars.max() ?? 0
+        let graphChanged = plot.graph != self.plot.graph
+        let barsChanged = bars != self.bars
+        let metaChanged = plot != self.plot || metric != self.metric || graph != self.graph || brush != self.brush
+        self.reduced = reduced
+
+        if initial {
+            self.bars = bars
+            self.oldBars = bars
+            self.plot = plot
+            self.oldMatrix = plot.graph == .week
+            self.metric = metric
+            self.graph = graph
+            self.peak = peak
+            self.brush = brush
+            self.animating = false
+            markFullRedraw()
+            return
+        }
+
+        if graphChanged {
+            hover = nil
+            onHover?(nil)
+        }
+
+        if barsChanged || graphChanged {
+            let prevBars = self.bars
+            let prevMatrix = self.plot.graph == .week
+            let oldCeil = ceiling(prevBars)
+            let newCeil = ceiling(bars)
+            let oldPeak = self.peak
+            self.bars = bars
+            self.plot = plot
+            self.metric = metric
+            self.graph = graph
+            self.peak = peak
+            self.brush = brush
+
+            if liveTick && !graphChanged && !metaChanged && prevBars.count == bars.count {
+                // Live typing tick: skip 60fps CADisplayLink and only redraw if visual bar geometry changed.
+                self.oldBars = bars
+                self.oldMatrix = plot.graph == .week
+                self.animating = false
+                stopDisplayLink()
+
+                let h = max(1.0, Double(bounds.height) - 38)
+                if oldCeil != newCeil || (oldPeak == 0) != (peak == 0) {
+                    markFullRedraw()
+                } else {
+                    let matrix = plot.graph == .week
+                    var changed = false
+                    for i in 0..<bars.count where bars[i] != prevBars[i] {
+                        if matrix {
+                            let s0 = Int((pow(Double(prevBars[i]) / Double(max(1, oldPeak)), 0.53) * 179).rounded())
+                            let s1 = Int((pow(Double(bars[i]) / Double(max(1, peak)), 0.53) * 179).rounded())
+                            if s0 != s1 { changed = true; break }
+                        } else {
+                            let h0 = Int((h * Double(prevBars[i]) / newCeil).rounded())
+                            let h1 = Int((h * Double(bars[i]) / newCeil).rounded())
+                            if h0 != h1 || (prevBars[i] == 0) != (bars[i] == 0) { changed = true; break }
+                        }
+                    }
+                    if changed { markFullRedraw() }
+                }
+                return
+            }
+
+            var maxRatioDelta = (graphChanged || prevBars.count != bars.count || oldCeil != newCeil) ? 1.0 : 0.0
+            if maxRatioDelta == 0 {
+                for i in 0..<bars.count where bars[i] != prevBars[i] {
+                    let d = abs(Double(bars[i] - prevBars[i])) / max(1, newCeil)
+                    if d > maxRatioDelta { maxRatioDelta = d }
+                }
+            }
+
+            if !reduced && maxRatioDelta >= 0.008 {
+                self.oldBars = prevBars
+                self.oldMatrix = prevMatrix
+                self.animStart = CACurrentMediaTime()
+                self.animating = true
+                startDisplayLink()
+            } else {
+                self.oldBars = bars
+                self.oldMatrix = plot.graph == .week
+                self.animating = false
+                stopDisplayLink()
+            }
+            markFullRedraw()
+        } else if metaChanged {
+            self.plot = plot
+            self.metric = metric
+            self.graph = graph
+            self.peak = peak
+            self.brush = brush
+            markFullRedraw()
+        }
+    }
+
+    private func startDisplayLink() {
+        guard window != nil else { return }
+        if displayLink == nil {
+            let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            displayLink?.isPaused = false
+        }
+    }
+
+    private func stopDisplayLink() {
+        if let link = displayLink {
+            link.invalidate()
+            displayLink = nil
+        }
+    }
+
+    @objc private func onDisplayLink(_ link: CADisplayLink) {
+        if CACurrentMediaTime() - animStart >= 0.415 {
+            animating = false
+            oldBars = bars
+            oldMatrix = plot.graph == .week
+            stopDisplayLink()
+        }
+        markFullRedraw()
+        renderNowIfNeeded()
+    }
+
+    override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        let w = Double(bounds.width) - 43
+        let h = Double(bounds.height) - 38
+        guard w > 0, h > 0, !bars.isEmpty else { return }
+
+        let stepTime = (!reduced && animating) ? unit((CACurrentMediaTime() - animStart) / 0.415) : 1.0
+        let softCG = PlyArt.grayCG(167)
         let matrix = plot.graph == .week
         let columns = matrix ? 24 : plot.count
         let step = w / Double(columns)
-        let scale = ceiling(report.bars)
+        let scaleCeil = ceiling(bars)
         let former = ceiling(oldBars)
         let previousCols = oldMatrix ? 24 : max(1, oldBars.count)
         let previousStep = w / Double(previousCols)
         let previousWidth = max(1, previousStep - min(4, previousStep * 0.27))
         let previousMatrixHeight = h / 7
+
         if matrix {
             for i in 0..<7 {
-                label(Plot.weekdays[i], 32, 6 + h * (Double(i) + 0.5) / 7, .trailing)
+                PlyArt.drawText(
+                    Plot.weekdays[i], in: ctx, at: CGPoint(x: 32, y: 6 + h * (Double(i) + 0.5) / 7),
+                    anchor: .trailing, size: 11, color: softCG)
             }
         } else {
+            ctx.saveGState()
+            ctx.setStrokeColor(PlyArt.grayCG(49))
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [2, 3])
             for i in 0...2 {
                 let y = 6 + h * Double(2 - i) / 2
-                var path = Path()
-                path.move(to: CGPoint(x: 39, y: y))
-                path.addLine(to: CGPoint(x: w + 39, y: y))
-                ctx.stroke(
-                    path, with: .color(gray(49)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-                if peak > 0 || i == 0 {
-                    let level = scale * Double(i) / 2
-                    let text =
-                        metric != .held && level < 1000 && level.rounded() != level
-                        ? String(format: "%.1f", level)
-                        : metric.format(Int(level), compact: true)
-                    label(text, 31, y, .trailing)
-                }
+                ctx.move(to: CGPoint(x: 39, y: y))
+                ctx.addLine(to: CGPoint(x: w + 39, y: y))
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            for i in 0...2 where peak > 0 || i == 0 {
+                let y = 6 + h * Double(2 - i) / 2
+                let level = scaleCeil * Double(i) / 2
+                let text =
+                    metric != .held && level < 1000 && level.rounded() != level
+                    ? String(format: "%.1f", level)
+                    : metric.format(Int(level), compact: true)
+                PlyArt.drawText(text, in: ctx, at: CGPoint(x: 31, y: y), anchor: .trailing, size: 11, color: softCG)
             }
         }
-        for (i, n) in report.bars.enumerated() {
+
+        let barCount = bars.count
+        let barWidth = max(1, step - min(4, step * 0.27))
+        let cornerRadius: CGFloat = matrix ? 3 : CGFloat(min(2, barWidth / 3))
+
+        for i in 0..<barCount {
+            let n = bars[i]
             let x = 39 + Double(i % columns) * step
-            let intense = Double(n) / scale
+            let intense = Double(n) / scaleCeil
             let selected = brush?.contains(i) ?? true
             let shade: Double
             if hover == i {
@@ -194,67 +532,80 @@ struct Activity: View {
                 let ratio = matrix ? Double(n) / Double(max(1, peak)) : intense
                 shade = base + span * pow(ratio, 0.53)
             }
-            let color = gray(shade).opacity(selected ? 1 : 0.3)
-            let bar = max(1, step - min(4, step * 0.27))
             var rect =
                 matrix
-                ? CGRect(
-                    x: x + 1, y: 6 + h * Double(i / 24) / 7 + 1, width: step - 2, height: h / 7 - 2
-                )
+                ? CGRect(x: x + 1, y: 6 + h * Double(i / 24) / 7 + 1, width: step - 2, height: h / 7 - 2)
                 : CGRect(
-                    x: x + (step - bar) / 2, y: 6 + h - max(1.5, h * intense), width: bar,
-                    height: max(1.5, h * intense))
-            if !reduced && stepTime < 1 {
-                let delay = 0.135 * Double(i) / Double(max(1, report.bars.count))
+                    x: x + (step - barWidth) / 2, y: 6 + h - max(1.5, h * intense),
+                    width: barWidth, height: max(1.5, h * intense))
+
+            if !reduced && stepTime < 1.0 {
+                let delay = 0.135 * Double(i) / Double(max(1, barCount))
                 let v = settle((stepTime - delay) / (1 - delay))
-                let ix = Int(Double(i) * Double(oldBars.count) / Double(max(1, report.bars.count)))
-                let height = oldBars.indices.contains(ix) ? h * Double(oldBars[ix]) / former : 0
+                let ix = Int(Double(i) * Double(oldBars.count) / Double(max(1, barCount)))
+                let oldValHeight = oldBars.indices.contains(ix) ? h * Double(oldBars[ix]) / former : 0
                 let oldX = 39 + Double(ix % previousCols) * previousStep + (previousStep - previousWidth) / 2
-                let oldY = oldMatrix ? 7 + Double(ix / 24) * previousMatrixHeight : 6 + h - height
-                let oldH = oldMatrix ? previousMatrixHeight - 2 : height
+                let oldY = oldMatrix ? 7 + Double(ix / 24) * previousMatrixHeight : 6 + h - oldValHeight
+                let oldH = oldMatrix ? previousMatrixHeight - 2 : oldValHeight
                 rect = CGRect(
                     x: mix(oldX, Double(rect.minX), v), y: mix(oldY, Double(rect.minY), v),
                     width: mix(previousWidth, Double(rect.width), v), height: mix(oldH, Double(rect.height), v))
             }
+
             if !matrix && (hover == i || brush?.contains(i) == true) {
-                ctx.fill(
-                    Path(CGRect(x: x, y: 6, width: step, height: h)),
-                    with: .color(.white.opacity(0.09)))
+                ctx.setFillColor(PlyArt.grayCG(255, alpha: 0.09))
+                ctx.fill(CGRect(x: x, y: 6, width: step, height: h))
             }
             if n > 0 || matrix || (peak > 0 && rect.height > 0) {
-                ctx.fill(
-                    Path(roundedRect: rect, cornerRadius: matrix ? 3 : min(2, bar / 3)),
-                    with: .color(color))
+                ctx.setFillColor(PlyArt.grayCG(shade, alpha: selected ? 1.0 : 0.3))
+                let r = min(cornerRadius, rect.width * 0.5, rect.height * 0.5)
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil))
+                ctx.fillPath()
             }
         }
+
         if graph != .activity || plot.days == 1 {
             for i in stride(from: 0, to: 24, by: 3) {
-                label(String(format: "%02d:00", i), 39 + (Double(i) + 0.5) * step, h + 23)
+                let label = i < 10 ? "0\(i):00" : "\(i):00"
+                PlyArt.drawText(
+                    label, in: ctx, at: CGPoint(x: 39 + (Double(i) + 0.5) * step, y: h + 23),
+                    size: 11, color: softCG)
             }
         } else {
             let every = plot.days <= 7 ? 24 : max(1, (columns + 6) / 7)
+            let divColor = PlyArt.grayCG(38)
             for i in stride(from: 0, to: columns, by: every) {
                 let x = 39 + Double(i) * step
                 if i > 0 {
-                    ctx.fill(
-                        Path(CGRect(x: x, y: 6, width: 0.65, height: h)), with: .color(gray(38)))
+                    ctx.setFillColor(divColor)
+                    ctx.fill(CGRect(x: x, y: 6, width: 0.65, height: h))
                 }
-                label(
-                    Clock.label(
-                        plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d"),
-                    min(w + 14, x + Double(every) * step / 2), h + 23)
+                let text = Clock.label(plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d")
+                PlyArt.drawText(
+                    text, in: ctx, at: CGPoint(x: min(w + 14, x + Double(every) * step / 2), y: h + 23),
+                    size: 11, color: softCG)
             }
+        }
+
+        if peak == 0 {
+            let msg = "No activity in this period"
+            let box = CGRect(x: bounds.midX - 90, y: bounds.midY - 14, width: 180, height: 28)
+            ctx.setFillColor(PlyArt.grayCG(17))
+            ctx.fill(box)
+            PlyArt.drawText(msg, in: ctx, at: CGPoint(x: bounds.midX, y: bounds.midY), size: 13, color: softCG)
         }
     }
 }
 
-private struct Hands: View {
-    let fingers: [Int]
-    let focus: [Int]
-    @Binding var finger: Int?
-    // Contours from the supplied keyboard panel, reflected around the centre.
-    @Environment(\.accessibilityReduceMotion) var reduced
-    @State private var oldFingers = [Int]()
+// Pre-sampled finger contours for zero-allocation CoreGraphics Hands rendering.
+private enum FingerGeometry {
+    struct Polyline {
+        let points: [CGPoint]
+        let cumLen: [CGFloat]
+        let totalLen: CGFloat
+        let path: CGPath
+    }
+
     static let bones: [[Double]] = [
         [12.5, 58, 22, 100, 25, 128, 48, 150, 49, 174, 10.45],
         [33, 30, 44.5, 90, 47.5, 124, 59, 149, 60, 174, 11.55],
@@ -262,70 +613,425 @@ private struct Hands: View {
         [87.6, 27, 87.7, 92, 88.5, 117, 83.25, 151, 82.35, 174, 11.81],
         [131.4, 94, 117, 122, 109, 140, 95, 155, 94, 174, 12.38],
     ]
-    static func trace(_ i: Int, _ scale: Double) -> Path {
+
+    private static func evalCubic(_ p0: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ p3: CGPoint, _ t: CGFloat) -> CGPoint {
+        let u = 1 - t
+        let uu = u * u
+        let tt = t * t
+        return CGPoint(
+            x: uu * u * p0.x + 3 * uu * t * c1.x + 3 * u * tt * c2.x + tt * t * p3.x,
+            y: uu * u * p0.y + 3 * uu * t * c1.y + 3 * u * tt * c2.y + tt * t * p3.y)
+    }
+
+    private static func buildTrace(_ i: Int, _ scale: Double) -> Polyline {
         let b = bones[i < 5 ? i : 9 - i]
         let angle = atan2(b[3] - b[1], b[2] - b[0])
         let nx = sin(angle)
         let ny = -cos(angle)
         let r = b[10] * scale
         let neck = r * 0.41
-        func p(_ n: Int, _ dx: Double = 0, _ dy: Double = 0) -> CGPoint { CGPoint(x: b[n] + dx, y: b[n + 1] + dy) }
-        var path = Path()
-        path.move(to: p(8, -neck))
-        path.addCurve(to: p(2, -nx * r, -ny * r), control1: p(6, -neck), control2: p(4, -r * 0.75))
-        path.addLine(to: p(0, -nx * r, -ny * r))
-        path.addRelativeArc(
-            center: p(0), radius: r, startAngle: .radians(angle + Double.pi / 2), delta: .radians(.pi))
-        path.addLine(to: p(2, nx * r, ny * r))
-        path.addCurve(to: p(8, neck), control1: p(4, r * 0.75), control2: p(6, neck))
-        return i < 5 ? path : path.applying(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 309, ty: 0))
+        func p(_ n: Int, _ dx: Double = 0, _ dy: Double = 0) -> CGPoint {
+            let x = b[n] + dx
+            let y = b[n + 1] + dy
+            return i < 5 ? CGPoint(x: x, y: y) : CGPoint(x: 309 - x, y: y)
+        }
+
+        let pStart = p(8, -neck)
+        let c1a = p(6, -neck)
+        let c2a = p(4, -r * 0.75)
+        let pMid1 = p(2, -nx * r, -ny * r)
+        let pTop1 = p(0, -nx * r, -ny * r)
+        let pTop2 = p(0, nx * r, ny * r)
+        let pMid2 = p(2, nx * r, ny * r)
+        let c1b = p(4, r * 0.75)
+        let c2b = p(6, neck)
+        let pEnd = p(8, neck)
+
+        var pts = [CGPoint]()
+        pts.reserveCapacity(48)
+        let curveSteps = 12
+        for s in 0...curveSteps {
+            pts.append(evalCubic(pStart, c1a, c2a, pMid1, CGFloat(s) / CGFloat(curveSteps)))
+        }
+        pts.append(pTop1)
+        let arcSteps = 14
+        let startAng = angle + Double.pi / 2
+        for s in 1..<arcSteps {
+            let a = startAng + Double.pi * Double(s) / Double(arcSteps)
+            let rx = b[0] + r * cos(a)
+            let ry = b[1] + r * sin(a)
+            pts.append(i < 5 ? CGPoint(x: rx, y: ry) : CGPoint(x: 309 - rx, y: ry))
+        }
+        pts.append(pTop2)
+        pts.append(pMid2)
+        for s in 1...curveSteps {
+            pts.append(evalCubic(pMid2, c1b, c2b, pEnd, CGFloat(s) / CGFloat(curveSteps)))
+        }
+
+        let cg = CGMutablePath()
+        cg.move(to: pts[0])
+        for k in 1..<pts.count { cg.addLine(to: pts[k]) }
+
+        var cum = [CGFloat](repeating: 0, count: pts.count)
+        var acc: CGFloat = 0
+        for k in 1..<pts.count {
+            acc += hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y)
+            cum[k] = acc
+        }
+        return Polyline(points: pts, cumLen: cum, totalLen: acc, path: cg.copy() ?? cg)
     }
-    static let paths = (0..<10).map { i in [0.88, 0.525, 0.17, 1].map { trace(i, $0) } }
-    var body: some View {
-        GeometryReader { geo in
-            Color.clear.keyframeAnimator(initialValue: 1.0, trigger: fingers) {
-                [oldFingers, reduced, finger, paths = Self.paths] _, tick in
-                Canvas { ctx, size in
-                    let s = min(size.width / 315, size.height / 181)
-                    ctx.translateBy(x: (size.width - 309 * s) / 2, y: (size.height - 174 * s) / 2)
-                    ctx.scaleBy(x: s, y: s)
-                    let high = max(1, fingers.max() ?? 0)
+
+    static let strokes: [[Polyline]] = (0..<10).map { i in [0.88, 0.525, 0.17].map { buildTrace(i, $0) } }
+    static let hitPaths: [CGPath] = (0..<10).map { i in
+        let poly = buildTrace(i, 1.0)
+        let m = CGMutablePath()
+        m.addPath(poly.path)
+        m.closeSubpath()
+        return m.copy() ?? m
+    }
+
+    static func addTrimmed(_ poly: Polyline, from f0: CGFloat, to f1: CGFloat, to ctx: CGContext) {
+        guard f1 > f0, poly.totalLen > 0, poly.points.count >= 2 else { return }
+        let startDist = max(0, f0) * poly.totalLen
+        let endDist = min(1, f1) * poly.totalLen
+        var started = false
+        for i in 1..<poly.points.count {
+            let d0 = poly.cumLen[i - 1]
+            let d1 = poly.cumLen[i]
+            if d1 < startDist { continue }
+            if d0 > endDist { break }
+            let p0 = poly.points[i - 1]
+            let p1 = poly.points[i]
+            let seg = max(0.0001, d1 - d0)
+            if !started {
+                let t = max(0, min(1, (startDist - d0) / seg))
+                ctx.move(to: CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t))
+                started = true
+            }
+            if d1 >= endDist {
+                let t = max(0, min(1, (endDist - d0) / seg))
+                ctx.addLine(to: CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t))
+                break
+            } else {
+                ctx.addLine(to: p1)
+            }
+        }
+    }
+}
+
+/// Complete Hand Balance pane (Left %, 10-finger contours, Right %, hover caption, split bar)
+/// rendered in a single 8-bit grayscale layer subscribed directly to LiveFeed (0 SwiftUI layout on live ticks).
+private struct HandBalanceRepresentable: NSViewRepresentable {
+    let report: Report
+    let liveFeed: LiveFeed?
+    let board: Board
+    let focus: Int?
+    let reduced: Bool
+    let onFilter: (String) -> Void
+
+    func makeNSView(context: Context) -> HandBalanceNSView {
+        let v = HandBalanceNSView()
+        v.onFilter = onFilter
+        v.configure(report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced, initial: true)
+        return v
+    }
+
+    func updateNSView(_ view: HandBalanceNSView, context: Context) {
+        view.onFilter = onFilter
+        view.configure(report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced, initial: false)
+    }
+}
+
+final class HandBalanceNSView: MonochromeLayerView {
+    var onFilter: ((String) -> Void)?
+
+    private weak var feed: LiveFeed?
+    private var listenerId: Int?
+
+    private var fingers = [Int](repeating: 0, count: 10)
+    private var oldFingers = [Int](repeating: 0, count: 10)
+    private var linkedFocus = [Int]()
+    private var hoveredFinger: Int?
+    private var reduced = false
+
+    private var animating = false
+    private var animStart: CFTimeInterval = 0
+    private var displayLink: CADisplayLink?
+    private var trackingArea: NSTrackingArea?
+
+    override var backgroundGray: Double { 21.0 }
+
+    deinit {
+        if let id = listenerId { feed?.removeReportListener(id) }
+        stopDisplayLink()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopDisplayLink() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func handsRect() -> CGRect {
+        let captionH: CGFloat = hoveredFinger != nil ? 18 : 0
+        let topH = max(40, bounds.height - 15 - captionH)
+        let sideW: CGFloat = 58
+        return CGRect(x: sideW + 6, y: 14, width: max(40, bounds.width - sideW * 2 - 12), height: max(20, topH - 28))
+    }
+
+    private func hitFinger(_ p: CGPoint) -> Int? {
+        let hr = handsRect()
+        let s = min(hr.width / 315, hr.height / 181)
+        guard s > 0 else { return nil }
+        let q = CGPoint(x: (p.x - hr.midX) / s + 154.5, y: (p.y - hr.midY) / s + 87)
+        for i in 0..<10 where FingerGeometry.hitPaths[i].contains(q) { return i }
+        return nil
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let f = hitFinger(convert(event.locationInWindow, from: nil))
+        if f != hoveredFinger {
+            hoveredFinger = f
+            markFullRedraw()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredFinger != nil {
+            hoveredFinger = nil
+            markFullRedraw()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let f = hitFinger(p) {
+            onFilter?(fingerNames[f])
+            return
+        }
+        if p.x < 64 && p.y < bounds.height - 12 {
+            onFilter?("Left hand")
+        } else if p.x > bounds.width - 64 && p.y < bounds.height - 12 {
+            onFilter?("Right hand")
+        }
+    }
+
+    func configure(
+        report: Report, liveFeed: LiveFeed?, board: Board, focus: Int?, reduced: Bool, initial: Bool
+    ) {
+        if self.feed !== liveFeed {
+            if let id = listenerId { self.feed?.removeReportListener(id) }
+            self.feed = liveFeed
+            self.listenerId = liveFeed?.addReportListener { [weak self] r, liveTick in
+                self?.applyFingers(r.fingers, initial: false, liveTick: liveTick)
+            }
+        }
+        self.reduced = reduced
+        let linked: [Int] = focus.map {
+            chordKeys($0).flatMap { k -> [Int] in
+                guard let f = board.cap(k)?.finger else { return [] }
+                return f == -1 ? [4, 5] : [f]
+            }
+        } ?? []
+        let focusChanged = linked != self.linkedFocus
+        self.linkedFocus = linked
+        applyFingers(
+            (liveFeed?.currentReport ?? report).fingers, initial: initial,
+            forceRedraw: focusChanged, liveTick: false)
+    }
+
+    private func applyFingers(_ newFingers: [Int], initial: Bool, forceRedraw: Bool = false, liveTick: Bool = false) {
+        guard newFingers.count == 10 else { return }
+        if initial {
+            fingers = newFingers
+            oldFingers = newFingers
+            animating = false
+            markFullRedraw()
+            return
+        }
+        if newFingers != fingers {
+            let prev = fingers
+            let oldMax = Double(max(1, prev.max() ?? 0))
+            let newMax = Double(max(1, newFingers.max() ?? 0))
+            let oldTotal = prev.reduce(0, +)
+            let newTotal = newFingers.reduce(0, +)
+            let oldLeft = prev.prefix(5).reduce(0, +)
+            let newLeft = newFingers.prefix(5).reduce(0, +)
+            fingers = newFingers
+
+            if liveTick && !forceRedraw {
+                // Live typing tick: skip 60fps CADisplayLink and skip redraw if percentages & finger strokes are unchanged.
+                oldFingers = newFingers
+                animating = false
+                stopDisplayLink()
+                var visualChanged = share(oldLeft, oldTotal) != share(newLeft, newTotal)
+                    || share(oldTotal - oldLeft, oldTotal) != share(newTotal - newLeft, newTotal)
+                if !visualChanged {
                     for i in 0..<10 {
-                        let prior =
-                            oldFingers.indices.contains(i)
-                            ? Double(oldFingers[i]) / Double(max(1, oldFingers.max() ?? 0)) : 0
-                        let progress = pow(
-                            mix(prior, Double(fingers[i]) / Double(high), reduced ? 1 : settle(tick)), 0.72)
-                        let part = progress == 0 ? 0 : 0.04 + 0.39 * progress
-                        let lit = finger == i || focus.contains(i)
-                        for path in paths[i].prefix(3) {
-                            ctx.stroke(path, with: .color(gray(lit ? 220 : 56)), lineWidth: 1.96)
-                            ctx.stroke(
-                                path.trimmedPath(from: 0.5 - part, to: 0.5 + part),
-                                with: .color(gray(lit ? 255 : 77 + 163 * progress)), lineWidth: 1.96)
-                        }
+                        let p0 = Int((pow(Double(prev[i]) / oldMax, 0.72) * 80).rounded())
+                        let p1 = Int((pow(Double(newFingers[i]) / newMax, 0.72) * 80).rounded())
+                        if p0 != p1 { visualChanged = true; break }
                     }
                 }
-            } keyframes: { _ in
-                MoveKeyframe(0)
-                LinearKeyframe(1, duration: reduced ? 0.001 : 0.4)
+                if visualChanged { markFullRedraw() }
+                return
             }
-            .onChange(of: fingers) { old, _ in oldFingers = old }
-            .onContinuousHover { phase in
-                guard case .active(let p) = phase else {
-                    finger = nil
-                    return
+
+            var maxDelta = 0.0
+            for i in 0..<10 {
+                let d = abs(Double(newFingers[i]) / newMax - Double(prev[i]) / oldMax)
+                if d > maxDelta { maxDelta = d }
+            }
+            if !reduced && maxDelta >= 0.005 {
+                oldFingers = prev
+                animStart = CACurrentMediaTime()
+                animating = true
+                startDisplayLink()
+            } else {
+                oldFingers = newFingers
+                animating = false
+                stopDisplayLink()
+            }
+            markFullRedraw()
+        } else if forceRedraw {
+            markFullRedraw()
+        }
+    }
+
+    private func startDisplayLink() {
+        guard window != nil else { return }
+        if displayLink == nil {
+            let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            displayLink?.isPaused = false
+        }
+    }
+
+    private func stopDisplayLink() {
+        if let link = displayLink {
+            link.invalidate()
+            displayLink = nil
+        }
+    }
+
+    @objc private func onDisplayLink(_ link: CADisplayLink) {
+        if CACurrentMediaTime() - animStart >= 0.4 {
+            animating = false
+            oldFingers = fingers
+            stopDisplayLink()
+        }
+        markFullRedraw()
+        renderNowIfNeeded()
+    }
+
+    override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        guard fingers.count == 10, bounds.width > 20, bounds.height > 20 else { return }
+        let total = fingers.reduce(0, +)
+        let left = fingers.prefix(5).reduce(0, +)
+        let split = total == 0 ? 0.5 : Double(left) / Double(total)
+
+        let hr = handsRect()
+        let midY = hr.midY
+        let fg = PlyArt.grayCG(234)
+        let softCG = PlyArt.grayCG(167)
+
+        // Left percentage
+        PlyArt.drawText(
+            share(left, total), in: ctx, at: CGPoint(x: 0, y: midY - 8), anchor: .leading,
+            size: 19, weight: .medium, tracking: -0.55, color: fg)
+        PlyArt.drawText(
+            "Left", in: ctx, at: CGPoint(x: 0, y: midY + 11), anchor: .leading,
+            size: 12, color: softCG)
+
+        // Right percentage
+        PlyArt.drawText(
+            share(total - left, total), in: ctx, at: CGPoint(x: bounds.width, y: midY - 8), anchor: .trailing,
+            size: 19, weight: .medium, tracking: -0.55, color: fg)
+        PlyArt.drawText(
+            "Right", in: ctx, at: CGPoint(x: bounds.width, y: midY + 11), anchor: .trailing,
+            size: 12, color: softCG)
+
+        // 10-finger contour drawing
+        let s = min(hr.width / 315, hr.height / 181)
+        if s > 0 {
+            ctx.saveGState()
+            ctx.translateBy(x: hr.midX - 154.5 * s, y: hr.midY - 87 * s)
+            ctx.scaleBy(x: s, y: s)
+            ctx.setLineWidth(1.96)
+            ctx.setLineCap(.butt)
+
+            let tick = (!reduced && animating) ? settle(unit((CACurrentMediaTime() - animStart) / 0.4)) : 1.0
+            let high = Double(max(1, fingers.max() ?? 0))
+            let oldHigh = Double(max(1, oldFingers.max() ?? 0))
+            let dimStroke = PlyArt.grayCG(56)
+            let litBaseStroke = PlyArt.grayCG(220)
+            let litFillStroke = PlyArt.grayCG(255)
+
+            for i in 0..<10 {
+                let prior = oldFingers.indices.contains(i) ? Double(oldFingers[i]) / oldHigh : 0.0
+                let progress = pow(mix(prior, Double(fingers[i]) / high, tick), 0.72)
+                let part = progress == 0 ? 0.0 : 0.04 + 0.39 * progress
+                let lit = hoveredFinger == i || linkedFocus.contains(i)
+                let baseColor = lit ? litBaseStroke : dimStroke
+                let fillColor = lit ? litFillStroke : PlyArt.grayCG(77 + 163 * progress)
+
+                for poly in FingerGeometry.strokes[i] {
+                    ctx.setStrokeColor(baseColor)
+                    ctx.addPath(poly.path)
+                    ctx.strokePath()
+                    if part > 0 {
+                        ctx.setStrokeColor(fillColor)
+                        FingerGeometry.addTrimmed(poly, from: CGFloat(0.5 - part), to: CGFloat(0.5 + part), to: ctx)
+                        ctx.strokePath()
+                    }
                 }
-                let s = min(geo.size.width / 315, geo.size.height / 181)
-                let q = CGPoint(x: (p.x - geo.size.width / 2) / s + 154.5, y: (p.y - geo.size.height / 2) / s + 87)
-                finger = (0..<10).first { Self.paths[$0][3].contains(q) }
             }
+            ctx.restoreGState()
+        }
+
+        // Hover finger caption
+        if let f = hoveredFinger {
+            let caption = fingerNames[f] + " · " + share(fingers[f], total)
+            PlyArt.drawText(
+                caption, in: ctx, at: CGPoint(x: bounds.midX, y: bounds.height - 15),
+                size: 11, color: fg)
+        }
+
+        // Bottom left/right split bar (height 5)
+        let barY = bounds.height - 5
+        let leftW = max(0, (bounds.width - 3) * CGFloat(split))
+        let rightX = leftW + 3
+        let rightW = max(0, bounds.width - rightX)
+        if leftW > 0 {
+            ctx.setFillColor(PlyArt.grayCG(220))
+            let r = min(2.5, leftW * 0.5)
+            ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: barY, width: leftW, height: 5), cornerWidth: r, cornerHeight: r, transform: nil))
+            ctx.fillPath()
+        }
+        if rightW > 0 {
+            ctx.setFillColor(PlyArt.grayCG(111))
+            let r = min(2.5, rightW * 0.5)
+            ctx.addPath(CGPath(roundedRect: CGRect(x: rightX, y: barY, width: rightW, height: 5), cornerWidth: r, cornerHeight: r, transform: nil))
+            ctx.fillPath()
         }
     }
 }
 
 struct Breakdown: View {
     let report: Report
+    let liveFeed: LiveFeed?
     let board: Board
     let metric: Metric
     let focus: Int?
@@ -334,9 +1040,25 @@ struct Breakdown: View {
     @Binding var lens: Int
     let shortcut: (Int) -> Void
     @Environment(\.accessibilityReduceMotion) var reduced
-    @State private var finger: Int?
     @State private var info = false
     let names = ["Hand balance", "Key groups", "Rows", "Finger use"]
+
+    init(
+        report: Report, liveFeed: LiveFeed? = nil, board: Board, metric: Metric, focus: Int?,
+        selection: Binding<Int?>, group: Binding<String>, lens: Binding<Int>,
+        shortcut: @escaping (Int) -> Void
+    ) {
+        self.report = report
+        self.liveFeed = liveFeed
+        self.board = board
+        self.metric = metric
+        self.focus = focus
+        self._selection = selection
+        self._group = group
+        self._lens = lens
+        self.shortcut = shortcut
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 2) {
@@ -364,7 +1086,11 @@ struct Breakdown: View {
                 KeyDetail(id: k, report: report, board: board, metric: metric, shortcut: shortcut).id(k)
                     .transition(.opacity.combined(with: .offset(y: 6)))
             } else if lens == 0 {
-                balance
+                HandBalanceRepresentable(
+                    report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced
+                ) { token in
+                    group = group == token ? "All" : token
+                }
             } else {
                 let data =
                     lens == 1
@@ -402,66 +1128,177 @@ struct Breakdown: View {
             .animation(reduced ? nil : .ply(0.3), value: selection)
             .animation(reduced ? nil : .ply(0.28), value: lens)
     }
-    private var balance: some View {
-        let total = report.fingers.reduce(0, +)
-        let left = report.fingers.prefix(5).reduce(0, +)
-        let split = total == 0 ? 0.5 : Double(left) / Double(total)
-        let linked =
-            focus.map {
-                chordKeys($0).flatMap { k -> [Int] in
-                    guard let finger = board.byID[k]?.finger else { return [] }
-                    return finger == -1 ? [4, 5] : [finger]
-                }
-            } ?? []
-        return VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button {
-                    group = group == "Left hand" ? "All" : "Left hand"
-                } label: {
-                    percent(left, total, "Left", .leading)
-                }.buttonStyle(.plain)
-                Hands(fingers: report.fingers, focus: linked, finger: $finger).onTapGesture {
-                    if let finger {
-                        let name = fingerNames[finger]
-                        group = group == name ? "All" : name
-                    }
-                }.padding(.horizontal, 6).padding(.vertical, 14)
-                Button {
-                    group = group == "Right hand" ? "All" : "Right hand"
-                } label: {
-                    percent(total - left, total, "Right", .trailing)
-                }.buttonStyle(.plain)
-            }.frame(maxHeight: .infinity).padding(.bottom, 10)
-            if let finger {
-                let name = [
-                    "Left pinky", "Left ring", "Left middle", "Left index", "Left thumb", "Right thumb",
-                    "Right index", "Right middle", "Right ring", "Right pinky",
-                ][finger]
-                Text(name + " · " + share(report.fingers[finger], total)).font(.caption).padding(.bottom, 4)
+}
+
+/// Zero-SwiftUI scrollable breakdown bars for Key groups / Rows / Finger use lenses.
+final class BreakdownBarsNSView: MonochromeLayerView {
+    var onFilter: ((String) -> Void)?
+
+    private weak var feed: LiveFeed?
+    private var listenerId: Int?
+    private var lens = 1
+    private var metric = Metric.presses
+    private var rows = [(title: String, value: Int)]()
+    private var total = 0
+    private var maximum = 1
+    private var scrollOffset: CGFloat = 0
+    private var hoverIdx: Int?
+    private var trackingArea: NSTrackingArea?
+    private let rowHeight: CGFloat = 27
+
+    override var backgroundGray: Double { 21.0 }
+
+    deinit {
+        if let id = listenerId { feed?.removeReportListener(id) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    func configure(liveFeed: LiveFeed, lens: Int, metric: Metric) {
+        if self.feed !== liveFeed {
+            if let id = listenerId { self.feed?.removeReportListener(id) }
+            self.feed = liveFeed
+            self.listenerId = liveFeed.addReportListener { [weak self] r, _ in
+                self?.applyReport(r)
             }
-            GeometryReader { geo in
-                HStack(spacing: 3) {
-                    Capsule().fill(gray(220)).frame(width: max(0, geo.size.width - 3) * split)
-                    Capsule().fill(gray(111))
-                }
-            }.frame(height: 5).animation(reduced ? nil : .ply(0.4), value: split)
+        }
+        let resetScroll = lens != self.lens
+        self.lens = lens
+        self.metric = metric
+        if resetScroll { scrollOffset = 0 }
+        applyReport(liveFeed.currentReport)
+    }
+
+    private func applyReport(_ report: Report) {
+        let dict: [String: Int]
+        if lens == 1 {
+            dict = report.groups
+        } else if lens == 2 {
+            dict = report.rows
+        } else {
+            var f = [String: Int]()
+            for (i, n) in report.fingers.enumerated() where n > 0 && i < fingerNames.count {
+                f[fingerNames[i]] = n
+            }
+            dict = f
+        }
+        let nextRows = dict.keys.sorted { (dict[$0] ?? 0) > (dict[$1] ?? 0) }.map { ($0, dict[$0]!) }
+        let nextTotal = report.total.value(metric)
+        let nextMax = max(1, dict.values.max() ?? 1)
+        if nextTotal == total && nextMax == maximum && nextRows.count == rows.count
+            && zip(nextRows, rows).allSatisfy({ $0.0 == $1.0 && $0.1 == $1.1 })
+        {
+            return
+        }
+        rows = nextRows
+        total = nextTotal
+        maximum = nextMax
+        let maxScroll = max(0, CGFloat(rows.count) * rowHeight + 6 - bounds.height)
+        if scrollOffset > maxScroll { scrollOffset = maxScroll }
+        markFullRedraw()
+    }
+
+    private func index(at p: CGPoint) -> Int? {
+        let idx = Int(floor((p.y + scrollOffset - 6) / rowHeight))
+        return (idx >= 0 && idx < rows.count) ? idx : nil
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let idx = index(at: convert(event.locationInWindow, from: nil))
+        if idx != hoverIdx { hoverIdx = idx; markFullRedraw() }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoverIdx != nil { hoverIdx = nil; markFullRedraw() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let idx = index(at: convert(event.locationInWindow, from: nil)) {
+            let title = rows[idx].title
+            onFilter?(lens == 2 ? title + " row" : title)
         }
     }
-    func percent(_ n: Int, _ total: Int, _ side: String, _ alignment: HorizontalAlignment) -> some View {
-        VStack(alignment: alignment, spacing: 2) {
-            Text(share(n, total)).font(.ply(size: 19, weight: .medium)).tracking(-0.55).monospacedDigit()
-            Text(side).font(.ply(size: 12)).foregroundStyle(soft)
-        }.fixedSize()
+
+    override func scrollWheel(with event: NSEvent) {
+        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18
+        let maxScroll = max(0, CGFloat(rows.count) * rowHeight + 6 - bounds.height)
+        let next = max(0, min(maxScroll, scrollOffset - delta))
+        if next != scrollOffset { scrollOffset = next; markFullRedraw() }
+    }
+
+    override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        let fg = PlyArt.grayCG(234)
+        let softCG = PlyArt.grayCG(167)
+        if rows.isEmpty {
+            PlyArt.drawText(
+                "No activity in this period", in: ctx, at: CGPoint(x: bounds.midX, y: 46),
+                size: 13, color: softCG)
+            return
+        }
+        let titleW: CGFloat = 77
+        let valW: CGFloat = 57
+        let shareW: CGFloat = 50
+        let gap: CGFloat = 8
+        let shareX = bounds.width
+        let valX = shareX - shareW - gap
+        let gaugeX = titleW + gap
+        let gaugeW = max(16, valX - valW - gap - gaugeX)
+
+        for (i, item) in rows.enumerated() {
+            let y = 6 + CGFloat(i) * rowHeight - scrollOffset
+            if y + rowHeight < 0 || y > bounds.height { continue }
+            let midY = y + rowHeight * 0.5
+            if hoverIdx == i {
+                ctx.setFillColor(PlyArt.grayCG(33))
+                ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: y + 1, width: bounds.width, height: rowHeight - 2), cornerWidth: 5, cornerHeight: 5, transform: nil))
+                ctx.fillPath()
+            }
+            PlyArt.drawText(item.title, in: ctx, at: CGPoint(x: 2, y: midY), anchor: .leading, size: 12, color: fg)
+
+            let ratio = unit(Double(item.value) / Double(maximum))
+            ctx.setFillColor(PlyArt.grayCG(31))
+            ctx.addPath(CGPath(roundedRect: CGRect(x: gaugeX, y: midY - 2, width: gaugeW, height: 4), cornerWidth: 2, cornerHeight: 2, transform: nil))
+            ctx.fillPath()
+            let fw = max(1, gaugeW * CGFloat(ratio))
+            ctx.setFillColor(PlyArt.grayCG(164 + ratio * 71))
+            ctx.addPath(CGPath(roundedRect: CGRect(x: gaugeX, y: midY - 2, width: fw, height: 4), cornerWidth: min(2, fw * 0.5), cornerHeight: 2, transform: nil))
+            ctx.fillPath()
+
+            PlyArt.drawText(
+                metric.format(item.value, compact: true), in: ctx,
+                at: CGPoint(x: valX, y: midY), anchor: .trailing, size: 12, color: fg)
+            PlyArt.drawText(
+                share(item.value, total), in: ctx,
+                at: CGPoint(x: shareX, y: midY), anchor: .trailing, size: 12, color: softCG)
+        }
     }
 }
+
+/// Zero-GeometryReader gauge bar.
 struct GaugeLine: View {
-    @Environment(\.accessibilityReduceMotion) var reduced
     let value: Double
     var body: some View {
-        GeometryReader { geo in
-            Capsule().fill(gray(31)).overlay(alignment: .leading) {
-                Capsule().fill(gray(164 + value * 71)).frame(width: max(1, geo.size.width * value))
-            }
-        }.frame(height: 4).animation(reduced ? nil : .ply(0.38), value: value)
+        let v = unit(value)
+        GaugeFillShape(ratio: v)
+            .fill(gray(164 + v * 71))
+            .background(Capsule().fill(gray(31)))
+            .frame(height: 4)
+    }
+}
+
+private struct GaugeFillShape: Shape {
+    var ratio: Double
+    func path(in rect: CGRect) -> Path {
+        let w = max(1, rect.width * CGFloat(ratio))
+        return Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: rect.height), cornerRadius: rect.height * 0.5)
     }
 }
