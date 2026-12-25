@@ -140,8 +140,8 @@ struct Activity: View {
         _ ctx: inout GraphicsContext, _ size: CGSize, stepTime: Double, plot: Plot, peak: Int, oldBars: [Int],
         oldMatrix: Bool, brush: ClosedRange<Int>?, hover: Int?, reduced: Bool, graph: Graph
     ) {
-        let w = size.width - 43
-        let h = size.height - 38
+        let w = Double(size.width) - 43
+        let h = Double(size.height) - 38
         guard w > 0, h > 0, !report.bars.isEmpty else { return }
         func label(_ text: String, _ x: Double, _ y: Double, _ anchor: UnitPoint = .center) {
             ctx.draw(
@@ -213,8 +213,8 @@ struct Activity: View {
                 let oldY = oldMatrix ? 7 + Double(ix / 24) * previousMatrixHeight : 6 + h - height
                 let oldH = oldMatrix ? previousMatrixHeight - 2 : height
                 rect = CGRect(
-                    x: mix(oldX, rect.minX, v), y: mix(oldY, rect.minY, v),
-                    width: mix(previousWidth, rect.width, v), height: mix(oldH, rect.height, v))
+                    x: mix(oldX, Double(rect.minX), v), y: mix(oldY, Double(rect.minY), v),
+                    width: mix(previousWidth, Double(rect.width), v), height: mix(oldH, Double(rect.height), v))
             }
             if !matrix && (hover == i || brush?.contains(i) == true) {
                 ctx.fill(
