@@ -4,132 +4,7 @@ import QuartzCore
 import SwiftUI
 
 let soft = gray(167)
-let lineColor = gray(41)
 let paper = gray(17)
-let sidebar = gray(21)
-
-struct IconButton: View {
-    var image: String
-    var help: String
-    var active: Bool
-    var action: () -> Void
-    @State private var over = false
-    init(_ image: String, _ help: String, active: Bool = false, action: @escaping () -> Void) {
-        self.image = image
-        self.help = help
-        self.active = active
-        self.action = action
-    }
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: image).font(.system(size: 14)).frame(width: 29, height: 29)
-                .foregroundStyle(over || active ? gray(238) : soft)
-                .background(active || over ? gray(38) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { over = $0 }.help(help).accessibilityLabel(help)
-    }
-}
-
-struct Drop<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: () -> Content
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(title).lineLimit(1)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(soft)
-        }.fixedSize().overlay {
-            Menu(content: content) { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).contentShape(Rectangle()).accessibilityLabel(
-                    title)
-        }
-    }
-}
-
-struct Activity: View {
-    let report: Report
-    let liveFeed: LiveFeed?
-    let metric: Metric
-    @Binding var graph: Graph
-    @Binding var brush: ClosedRange<Int>?
-    @State private var hover: Int?
-    @Environment(\.accessibilityReduceMotion) private var reduced
-
-    init(
-        report: Report, liveFeed: LiveFeed? = nil, metric: Metric,
-        graph: Binding<Graph>, brush: Binding<ClosedRange<Int>?>
-    ) {
-        self.report = report
-        self.liveFeed = liveFeed
-        self.metric = metric
-        self._graph = graph
-        self._brush = brush
-    }
-
-    private var plot: Plot { (liveFeed?.currentReport ?? report).plot }
-
-    var body: some View {
-        VStack(spacing: 22) {
-            HStack(spacing: 3) {
-                Drop(title: graph.rawValue) {
-                    ForEach(Graph.allCases, id: \.self) { g in Button(g.rawValue) { graph = g } }
-                }
-                .font(.ply(size: 15, weight: .medium)).tracking(-0.3)
-                if let range = brush {
-                    Button {
-                        brush = nil
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(
-                                plot.title(range.lowerBound)
-                                    + (range.lowerBound == range.upperBound
-                                        ? "" : " – " + plot.title(range.upperBound)))
-                            Image(systemName: "xmark.circle.fill")
-                        }.font(.ply(size: 11)).padding(.horizontal, 7).padding(.vertical, 4).background(
-                            gray(40), in: Capsule())
-                    }.buttonStyle(.plain)
-                }
-                Spacer()
-                ActivityPeakReadoutRepresentable(
-                    report: report, liveFeed: liveFeed, metric: metric, hover: hover
-                )
-                .frame(width: 240, height: 18)
-                .padding(.trailing, 6)
-                ForEach(Graph.allCases, id: \.self) { g in
-                    IconButton(g.icon, g.rawValue, active: graph == g) { graph = g }
-                }
-            }.lineLimit(1)
-
-            ActivityChartRepresentable(
-                report: report,
-                liveFeed: liveFeed,
-                metric: metric,
-                graph: graph,
-                brush: brush,
-                reduced: reduced,
-                onHover: { idx in if hover != idx { hover = idx } },
-                onBrush: { range in if brush != range { brush = range } }
-            )
-            .accessibilityLabel("\(graph.rawValue). Drag to select a period.")
-        }.padding(.top, 21).padding(.bottom, 17)
-    }
-}
-
-private struct ActivityPeakReadoutRepresentable: NSViewRepresentable {
-    let report: Report
-    let liveFeed: LiveFeed?
-    let metric: Metric
-    let hover: Int?
-
-    func makeNSView(context: Context) -> ActivityPeakReadoutNSView {
-        let v = ActivityPeakReadoutNSView()
-        v.configure(report: report, liveFeed: liveFeed, metric: metric, hover: hover)
-        return v
-    }
-
-    func updateNSView(_ view: ActivityPeakReadoutNSView, context: Context) {
-        view.configure(report: report, liveFeed: liveFeed, metric: metric, hover: hover)
-    }
-}
 
 final class ActivityPeakReadoutNSView: MonochromeLayerView {
     private weak var feed: LiveFeed?
@@ -183,35 +58,6 @@ final class ActivityPeakReadoutNSView: MonochromeLayerView {
         PlyArt.drawText(
             currentText, in: ctx, at: CGPoint(x: bounds.width, y: bounds.height * 0.5),
             anchor: .trailing, size: 12, color: PlyArt.grayCG(167))
-    }
-}
-
-private struct ActivityChartRepresentable: NSViewRepresentable {
-    let report: Report
-    let liveFeed: LiveFeed?
-    let metric: Metric
-    let graph: Graph
-    let brush: ClosedRange<Int>?
-    let reduced: Bool
-    let onHover: (Int?) -> Void
-    let onBrush: (ClosedRange<Int>?) -> Void
-
-    func makeNSView(context: Context) -> ActivityNSView {
-        let view = ActivityNSView()
-        view.onHover = onHover
-        view.onBrush = onBrush
-        view.configure(
-            report: report, liveFeed: liveFeed, metric: metric, graph: graph,
-            brush: brush, reduced: reduced, initial: true)
-        return view
-    }
-
-    func updateNSView(_ view: ActivityNSView, context: Context) {
-        view.onHover = onHover
-        view.onBrush = onBrush
-        view.configure(
-            report: report, liveFeed: liveFeed, metric: metric, graph: graph,
-            brush: brush, reduced: reduced, initial: false)
     }
 }
 
@@ -747,27 +593,6 @@ private enum FingerGeometry {
 
 /// Complete Hand Balance pane (Left %, 10-finger contours, Right %, hover caption, split bar)
 /// rendered in a single grayscale layer subscribed to LiveFeed.
-private struct HandBalanceRepresentable: NSViewRepresentable {
-    let report: Report
-    let liveFeed: LiveFeed?
-    let board: Board
-    let focus: Int?
-    let reduced: Bool
-    let onFilter: (String) -> Void
-
-    func makeNSView(context: Context) -> HandBalanceNSView {
-        let v = HandBalanceNSView()
-        v.onFilter = onFilter
-        v.configure(report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced, initial: true)
-        return v
-    }
-
-    func updateNSView(_ view: HandBalanceNSView, context: Context) {
-        view.onFilter = onFilter
-        view.configure(report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced, initial: false)
-    }
-}
-
 final class HandBalanceNSView: MonochromeLayerView {
     var onFilter: ((String) -> Void)?
 
@@ -1082,108 +907,6 @@ final class HandBalanceNSView: MonochromeLayerView {
     }
 }
 
-struct Breakdown: View {
-    let report: Report
-    let liveFeed: LiveFeed?
-    let board: Board
-    let metric: Metric
-    let focus: Int?
-    @Binding var selection: Int?
-    @Binding var group: String
-    @Binding var lens: Int
-    let shortcut: (Int) -> Void
-    @Environment(\.accessibilityReduceMotion) var reduced
-    @State private var info = false
-    let names = ["Hand balance", "Key groups", "Rows", "Finger use"]
-
-    init(
-        report: Report, liveFeed: LiveFeed? = nil, board: Board, metric: Metric, focus: Int?,
-        selection: Binding<Int?>, group: Binding<String>, lens: Binding<Int>,
-        shortcut: @escaping (Int) -> Void
-    ) {
-        self.report = report
-        self.liveFeed = liveFeed
-        self.board = board
-        self.metric = metric
-        self.focus = focus
-        self._selection = selection
-        self._group = group
-        self._lens = lens
-        self.shortcut = shortcut
-    }
-
-    var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 2) {
-                if let k = selection {
-                    Text(board.name(k)).font(.ply(size: 15, weight: .medium)).tracking(-0.3)
-                    Spacer()
-                    IconButton("xmark", "Clear selection") { selection = nil }
-                } else {
-                    Drop(title: names[lens]) { ForEach(0..<4, id: \.self) { i in Button(names[i]) { lens = i } } }
-                        .font(.ply(size: 15, weight: .medium)).tracking(-0.3)
-                    if lens == 0 {
-                        IconButton("info.circle", "How hand use is estimated") { info.toggle() }
-                            .popover(isPresented: $info) {
-                                Text(
-                                    "Estimated from standard touch typing positions. Space is shared between thumbs. Shortcuts use the final key."
-                                ).frame(width: 222).padding(16)
-                            }
-                    }
-                    Spacer()
-                    IconButton("chevron.left", "Previous breakdown") { lens = (lens + 3) % 4 }
-                    IconButton("chevron.right", "Next breakdown") { lens = (lens + 1) % 4 }
-                }
-            }
-            if let k = selection {
-                KeyDetail(id: k, report: report, board: board, metric: metric, shortcut: shortcut).id(k)
-                    .transition(.opacity.combined(with: .offset(y: 6)))
-            } else if lens == 0 {
-                HandBalanceRepresentable(
-                    report: report, liveFeed: liveFeed, board: board, focus: focus, reduced: reduced
-                ) { token in
-                    group = group == token ? "All" : token
-                }
-            } else {
-                let data =
-                    lens == 1
-                    ? report.groups
-                    : lens == 2
-                        ? report.rows
-                        : Dictionary(uniqueKeysWithValues: zip(fingerNames, report.fingers)).filter {
-                            $0.value > 0
-                        }
-                let maximum = data.values.max() ?? 1
-                ScrollView {
-                    VStack(spacing: 11) {
-                        ForEach(data.keys.sorted { (data[$0] ?? 0) > (data[$1] ?? 0) }, id: \.self) { title in
-                            let n = data[title]!
-                            Button {
-                                let token = lens == 2 ? title + " row" : title
-                                group = group == token ? "All" : token
-                            } label: {
-                                HStack {
-                                    Text(title).frame(width: 77, alignment: .leading)
-                                    GaugeLine(value: Double(n) / Double(maximum))
-                                    Text(metric.format(n, compact: true)).frame(width: 57, alignment: .trailing)
-                                    Text(share(n, report.total.value(metric))).foregroundStyle(soft).frame(
-                                        width: 50, alignment: .trailing)
-                                }.font(.ply(size: 12)).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }
-                        if data.isEmpty {
-                            Text("No activity in this period").foregroundStyle(soft).padding(.top, 32)
-                        }
-                    }.padding(.top, 6)
-                }
-            }
-        }.padding(.horizontal, 27).padding(.top, 20).padding(.bottom, 10)
-            .animation(reduced ? nil : .ply(0.3), value: selection)
-            .animation(reduced ? nil : .ply(0.28), value: lens)
-    }
-}
-
-/// Zero-SwiftUI scrollable breakdown bars for Key groups / Rows / Finger use lenses.
 final class BreakdownBarsNSView: MonochromeLayerView {
     var onFilter: ((String) -> Void)?
 
@@ -1359,21 +1082,3 @@ final class BreakdownBarsNSView: MonochromeLayerView {
 }
 
 /// Zero-GeometryReader gauge bar.
-struct GaugeLine: View {
-    let value: Double
-    var body: some View {
-        let v = unit(value)
-        GaugeFillShape(ratio: v)
-            .fill(gray(164 + v * 71))
-            .background(Capsule().fill(gray(31)))
-            .frame(height: 4)
-    }
-}
-
-private struct GaugeFillShape: Shape {
-    var ratio: Double
-    func path(in rect: CGRect) -> Path {
-        let w = max(1, rect.width * CGFloat(ratio))
-        return Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: rect.height), cornerRadius: rect.height * 0.5)
-    }
-}

@@ -53,7 +53,9 @@ func testWindows() throws {
     var row: Bucket = [0: Counts(presses: 1200), 8: Counts(presses: 400),
                        49: Counts(presses: 300), 61: Counts(presses: 135),
                        chord: Counts(presses: 100), 128 | 8: Counts(presses: 27)]
-    try store.save([h: row])
+    var seed: Hours = [h: row]
+    for i in 1...90 { seed[h - 24 * i] = [8: Counts(presses: 4000 - i)] }
+    try store.save(seed)
     for i in 1...500 { try store.remember(Run(seconds: 60, count: i, peak: 12)) }
     PracticeScore.history = (1...500).map { PracticeScore(seconds: 30, wpm: $0, accuracy: 99) }
     let tracker = Tracker(store: store)
@@ -62,7 +64,8 @@ func testWindows() throws {
         tracker.apply(Snapshot(listening: true, paused: false, reset: false,
                                fullLiveHours: true, timeChanged: false,
                                speedAnchorSec: Int(Date().timeIntervalSince1970),
-                               speedEntries: [(0, 3)], pace: [:], liveHours: [h: row], problem: nil))
+                               speedEntries: [(0, 3)], pace: [h: Pace(active: 4, peak: 700, presses: presses + 835)],
+                               liveHours: [h: row], problem: nil))
     }
     update(1200)
     let controller = DashboardWindowController(tracker: tracker)
@@ -126,13 +129,65 @@ func testWindows() throws {
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
         requireUI(keyboard.layer?.animation(forKey: "keyboardSize") != nil, "Keyboard restoration animates")
     }
-    controller.toggleStatistics()
-    update(1202)
-    pump(0.1)
-    requireUI(keyboard.isHiddenOrHasHiddenAncestor && keyboard.layer?.contents == nil, "Hidden keyboard releases its backing")
-    controller.toggleStatistics()
-    pump(0.12)
+    weak var released: DailyRecordsNSView?
+    autoreleasepool {
+        controller.toggleStatistics()
+        update(1202)
+        pump(0.1)
+        requireUI(keyboard.isHiddenOrHasHiddenAncestor && keyboard.layer?.contents == nil, "Hidden keyboard releases its backing")
+        let days = descendants(root).compactMap { $0 as? DailyRecordsNSView }.first!
+        released = days
+        let summary = descendants(root).compactMap { $0 as? StatisticsSummaryNSView }.first!
+        let readings = descendants(root).compactMap { $0 as? StatisticsReadingsNSView }.first!
+        let table = descendants(days).compactMap { $0 as? NSTableView }.first!
+        @MainActor func totalLabel() -> String { summary.subviews.first?.accessibilityLabel() ?? "" }
+        requireUI(summary.subviews.count == 4 && totalLabel().contains("2,037"), "All live meters and current value")
+        requireUI(days.activity.pace == Pace(active: 4, peak: 700, presses: 2037), "Live pace uses current replacement")
+        requireUI(descendants(readings).contains { $0.accessibilityLabel() == "Active minutes, 4" }, "Pace readout")
+        requireUI(readings.documentView!.bounds.height > readings.contentSize.height, "Highlights scroll")
+        requireUI(!activity.isHiddenOrHasHiddenAncestor && !hand.isHiddenOrHasHiddenAncestor, "Stats chart and hand visible")
+        let controls = descendants(root).filter {
+            $0.accessibilityLabel() == "Week pattern" && $0.isAccessibilityEnabled() && !$0.isHiddenOrHasHiddenAncestor
+        }
+        let graphButton = controls.first { $0.frame.width == 29 }!
+        requireUI(graphButton.accessibilityPerformPress() && activity.accessibilityChildren()?.count == 168,
+                  "Stats graph changes without closing Statistics")
+        let bars = activity.accessibilityChildren() as! [CanvasAction]
+        let index = Plot(graph: .week, start: h / 24, days: 1).index(h)
+        requireUI(bars[(index + 1) % 168].accessibilityPerformPress(), "Brush an empty hour")
+        pump(0.06)
+        @MainActor func firstDay() -> NSView { table.view(atColumn: 0, row: 0, makeIfNecessary: true)! }
+        requireUI(firstDay().accessibilityLabel()?.contains("0 presses,") == true && totalLabel().contains("2,037"),
+                  "Brush restricts records without reducing overall totals")
+        update(1203)
+        requireUI(totalLabel().contains("2,038") && firstDay().accessibilityLabel()?.contains("0 presses,") == true,
+                  "Live updates retain the independent brush")
+        win.cancelOperation(nil)
+        requireUI(firstDay().accessibilityLabel()?.contains("2038 presses") == true, "Escape clears only the brush")
+        requireUI(button("All").accessibilityPerformPress(), "Select all time")
+        pump(0.08)
+        requireUI(table.numberOfRows == 91 && days.activity.days.first == h / 24 - 1, "List sorted by count")
+        let sort = descendants(days).first { $0.accessibilityLabel() == "Date" }!
+        requireUI(sort.accessibilityPerformPress() && days.activity.days.first == h / 24, "Newest day first")
+        requireUI(sort.accessibilityPerformPress() && days.activity.days.first == h / 24 - 90, "Oldest day first")
+        table.scrollRowToVisible(90)
+        pump(0.08)
+        let cell = table.view(atColumn: 0, row: 90, makeIfNecessary: true)!
+        requireUI(cell.accessibilityLabel()?.contains("2038 presses") == true, "Virtual day row is current after scrolling")
+        requireUI(descendants(table).count < 100, "Daily records only instantiate visible days")
+        requireUI(cell.accessibilityPerformPress(), "Drill into the selected day")
+    }
+    pump(0.42)
+    requireUI(released == nil, "Daily activity releases after drilldown")
     requireUI(!keyboard.isHiddenOrHasHiddenAncestor && keyboard.layer?.contents != nil, "Restored keyboard redraws")
+    requireUI(activity.accessibilityChildren()?.count == 24, "Drilldown restores the keyboard graph")
+    requireUI(descendants(root).contains { $0.accessibilityLabel() == "Today" && $0.isAccessibilitySelected() },
+              "Opening today selects its period control")
+    controller.toggleStatistics()
+    let handFilters = hand.accessibilityChildren() as! [CanvasAction]
+    requireUI(handFilters[0].accessibilityPerformPress() && !keyboard.isHiddenOrHasHiddenAncestor,
+              "Statistics hand filters open the keyboard")
+    print("PASS. Statistics totals, pace, graphs, independent brushing, daily sorting and drilldown.")
     print("PASS. Menu shortcuts, keyboard focus, toggles, ranking actions and hidden view updates.")
 
     for _ in 1...2 {
@@ -188,6 +243,21 @@ func testWindows() throws {
         requireUI(PracticeScore.history.count == 500 && PracticeScore.history.first?.wpm == 1, "Cancel leaves scores intact")
     }
     print("PASS. Repeated date, About, 1,001-row History and Practice presentation and release.")
+    @MainActor func clearResult(_ committed: Bool) {
+        tracker.apply(Snapshot(listening: true, paused: false, reset: committed,
+                               fullLiveHours: committed, timeChanged: false,
+                               speedAnchorSec: Int(Date().timeIntervalSince1970), speedEntries: [], pace: [:],
+                               liveHours: [:], problem: committed ? nil : "Synthetic rollback"))
+    }
+    clearResult(false)
+    pump(0.35)
+    requireUI(win.attachedSheet != nil && PracticeScore.history.count == 500,
+              "A failed clear reports the failure and leaves the scores intact")
+    if let alert = win.attachedSheet { win.endSheet(alert) }
+    pump(0.4)
+    clearResult(true)
+    requireUI(PracticeScore.history.isEmpty, "A committed clear removes practice scores")
+    print("PASS. Practice scores survive a failed clear and reset after an acknowledgement.")
     tracker.visible(false)
     win.delegate = nil
     win.orderOut(nil)

@@ -1,9 +1,7 @@
 import AppKit
 import Foundation
-import SwiftUI
 
-/// Separate lightweight state ONLY for the toolbar LiveRate sparkline so 4 Hz
-/// typing speed updates never invalidate the SwiftUI view hierarchy.
+/// The live rate subscribes independently of report and status changes.
 final class SpeedState {
     private(set) var version = 0
     private(set) var anchorSec: Int = 0
@@ -82,7 +80,7 @@ struct LiveUpdate {
     let pace: [Int: Pace]
 }
 
-final class Tracker: ObservableObject {
+final class Tracker {
     static let shared = Tracker()
     let speedState = SpeedState()
 
@@ -93,10 +91,10 @@ final class Tracker: ObservableObject {
     private var liveHours = Hours()
 
     // Rare state changes only; live typing updates go through `onLiveUpdate` & `speedState`.
-    @Published private(set) var listening = false
-    @Published private(set) var paused = false
-    @Published var problem: String?
-    @Published private(set) var resets = 0
+    private(set) var listening = false
+    private(set) var paused = false
+    var problem: String?
+    private(set) var resets = 0
 
     var onLiveUpdate: ((LiveUpdate) -> Void)?
     var onStateChange: (() -> Void)?

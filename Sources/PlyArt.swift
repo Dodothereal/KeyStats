@@ -390,7 +390,7 @@ enum PlyArt {
     static func drawText(
         _ text: String, in ctx: CGContext, at point: CGPoint, anchor: UnitPoint = .center,
         size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tracking: CGFloat = 0,
-        color: CGColor
+        color: CGColor, maxWidth: CGFloat = .infinity
     ) -> CGFloat {
         guard !text.isEmpty else { return 0 }
         let font = ctFont(size: size, weight: weight, axis: axis)
@@ -406,7 +406,9 @@ enum PlyArt {
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
         var leading: CGFloat = 0
-        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let natural = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let width = min(natural, maxWidth)
+        let scale = natural > width ? width / natural : 1
 
         let x: CGFloat
         if anchor == .leading {
@@ -416,10 +418,10 @@ enum PlyArt {
         } else {
             x = point.x - width * 0.5
         }
-        let baselineY = point.y + (ascent - descent) * 0.5
+        let baselineY = point.y + (ascent - descent) * 0.5 * scale
 
         ctx.saveGState()
-        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textMatrix = CGAffineTransform(scaleX: scale, y: -scale)
         ctx.textPosition = CGPoint(x: x, y: baselineY)
         CTLineDraw(line, ctx)
         ctx.restoreGState()
@@ -834,35 +836,6 @@ enum PlyIcons {
             ctx.move(to: pt(9.8, 9.8)); ctx.addLine(to: pt(13.4, 13.4))
             ctx.strokePath()
         }
-    }
-}
-
-struct PlyEase: CustomAnimation {
-    var duration: Double
-    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
-        guard time < duration else { return nil }
-        return value.scaled(by: settle(time / duration))
-    }
-}
-extension Animation {
-    static func ply(_ seconds: Double) -> Animation { Animation(PlyEase(duration: seconds)) }
-}
-
-struct RollingValue: View {
-    let value: Int
-    let metric: Metric
-    @Environment(\.accessibilityReduceMotion) var reduced
-
-    var body: some View {
-        Text(metric.format(value))
-            .font(.ply(size: 30, axis: 500))
-            .monospacedDigit()
-            .tracking(-1.3)
-            .foregroundStyle(gray(234))
-            .lineLimit(1)
-            .minimumScaleFactor(0.55)
-            .contentTransition(reduced ? .identity : .numericText(value: Double(value)))
-            .animation(reduced ? nil : .timingCurve(0.18, 0.8, 0.29, 1, duration: 0.36), value: value)
     }
 }
 

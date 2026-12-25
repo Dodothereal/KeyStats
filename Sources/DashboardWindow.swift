@@ -23,7 +23,7 @@ private final class SolidView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-private final class PlyClickButton: NSView {
+final class PlyClickButton: NSView {
     var title: String = "" { didSet { if title != oldValue { markRender() } } }
     var glyph: PlyIcons.Glyph? { didSet { if glyph != oldValue { markRender() } } }
     var trailingGlyph: PlyIcons.Glyph? { didSet { if trailingGlyph != oldValue { markRender() } } }
@@ -511,7 +511,10 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     // Dashboard state
-    private var stats = false
+    private var stats: Bool { statistics != nil }
+    private var statistics: (summary: StatisticsSummaryNSView, records: DailyRecordsNSView,
+                             readings: StatisticsReadingsNSView, graph: Graph, lens: Int, expanded: Bool)?
+    private var reportBrush: ClosedRange<Int>? { stats ? nil : brush }
     private var autoSample = false
     private var pace = [Int: Pace]()
     private var lens = 0
@@ -631,7 +634,6 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let breakdownBarsView = BreakdownBarsNSView()
 
     // SwiftUI hosts exist only while the matching view is visible.
-    private var statsHostView: NSHostingView<AnyView>?
     private var keyDetailHostView: NSHostingView<AnyView>?
     private var keyDetailShownID: Int?
     private(set) var activePopover: NSPopover?
@@ -707,7 +709,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         report = Report()
         reportBase = nil
         liveFeed.currentReport = Report()
-        teardownStatsHost()
+        closeStatistics()
         teardownKeyDetailHost()
         NSApp.terminate(nil)
     }
@@ -825,8 +827,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             (.command, "Shortcuts", { [weak self] in self?.showMetric(.shortcuts) }),
             (.timer, "Time held", { [weak self] in self?.showMetric(.held) }),
             (.repeatIcon, "Auto-repeats", { [weak self] in self?.showMetric(.repeats) }),
-            (.clock, "Time of day", { [weak self] in self?.setGraph(.hours) }),
-            (.grid3x3, "Week pattern", { [weak self] in self?.setGraph(.week) }),
+            (.clock, "Time of day", { [weak self] in self?.setGraph(.hours, fromRail: true) }),
+            (.grid3x3, "Week pattern", { [weak self] in self?.setGraph(.week, fromRail: true) }),
             (.hand, "Finger use", { [weak self] in self?.showFingerUse() }),
             (.textCursor, "Typing tests", { [weak self] in self?.showTypingMenu() }),
             (.info, "What gets counted", { [weak self] in self?.showAboutSheet() }),
@@ -1146,20 +1148,16 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         sidebarBg.addSubview(breakdownNextBtn)
         sidebarBg.addSubview(clearSelBtn)
 
-        handBalanceView.onFilter = { [weak self] token in
+        let filter: (String) -> Void = { [weak self] token in
             guard let self else { return }
+            if self.stats { self.showMetric(.presses) }
             self.group = self.group == token ? "All" : token
             self.syncChrome()
             self.syncViews()
             self.layoutAll()
         }
-        breakdownBarsView.onFilter = { [weak self] token in
-            guard let self else { return }
-            self.group = self.group == token ? "All" : token
-            self.syncChrome()
-            self.syncViews()
-            self.layoutAll()
-        }
+        handBalanceView.onFilter = filter
+        breakdownBarsView.onFilter = filter
         sidebarBg.addSubview(handBalanceView)
         sidebarBg.addSubview(breakdownBarsView)
     }
@@ -1281,13 +1279,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let cw = W - cx
         contentContainer.frame = CGRect(x: cx, y: bodyY, width: cw, height: bodyH)
 
-        if let host = statsHostView {
-            host.frame = contentContainer.bounds
-        }
-
-        let side = max(314, min(500, cw * 0.28))
-        let margin = min(64, max(22, (cw + 66) * 0.03))
-        let upper = max(365, min(bodyH * 0.682, bodyH - 208))
+        let side = stats ? max(348, cw * 0.306) : max(314, min(500, cw * 0.28))
+        let margin = stats ? 38 : min(64, max(22, (cw + 66) * 0.03))
+        let upper = stats ? bodyH - max(222, bodyH * 0.32) : max(365, min(bodyH * 0.682, bodyH - 208))
         let leftW = expanded ? cw : (cw - side)
         let compact = leftW < 850
         let padH: CGFloat = compact ? 26 : 41
@@ -1345,7 +1339,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         keyboardView.frame = CGRect(x: padH - 7, y: kbTop, width: innerW + 14, height: max(80, kbBot - kbTop))
 
         // Activity & Sidebar visibility
-        let hideSecondary = expanded || stats
+        let hideSecondary = expanded
         activityRule.isHidden = hideSecondary
         graphDropBtn.isHidden = hideSecondary
         brushChip.isHidden = hideSecondary || brush == nil
@@ -1365,8 +1359,10 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
         // Activity pane
         let actW = leftW - margin * 2
-        activityRule.frame = CGRect(x: margin, y: upper, width: actW, height: 1)
-        let actTop = upper + 22
+        let activityY: CGFloat = stats ? 124 : upper
+        let activityBottom = stats ? activityY + max(205, bodyH * 0.325) : bodyH
+        activityRule.frame = CGRect(x: margin, y: activityY, width: actW, height: 1)
+        let actTop = activityY + 22
         let gdw = max(72, graphDropBtn.preferredWidth() + 4)
         graphDropBtn.frame = CGRect(x: margin, y: actTop, width: gdw, height: 29)
         if brush != nil {
@@ -1380,7 +1376,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
         activityPeakView.frame = CGRect(x: gx - 246, y: actTop + 5.5, width: 240, height: 18)
         let chartTop = actTop + 29 + 18
-        activityView.frame = CGRect(x: margin, y: chartTop, width: actW, height: max(60, bodyH - chartTop - 17))
+        activityView.frame = CGRect(x: margin, y: chartTop, width: actW, height: max(60, activityBottom - chartTop - 17))
 
         // Right Sidebar
         sidebarRule.frame = CGRect(x: leftW, y: 0, width: 1, height: bodyH)
@@ -1390,7 +1386,16 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let sp: CGFloat = 27
         let siw = max(120, sw - sp * 2)
 
+        statistics?.summary.frame = CGRect(x: margin, y: 0, width: actW, height: activityY)
+        statistics?.records.frame = CGRect(x: margin, y: activityBottom, width: actW, height: bodyH - activityBottom)
+        statistics?.readings.frame = CGRect(x: 0, y: 0, width: sw, height: upper)
+
         // Ranking header
+        for v in [groupDropBtn, filterTriggerBtn, sortNameBtn, sortValBtn, shareHeader, rankingListView] as [NSView] {
+            v.isHidden = stats
+        }
+        filterField?.isHidden = stats
+        emptyRankBox.isHidden = stats || !isEmptyRanking
         let grpW = max(80, groupDropBtn.preferredWidth() + 4)
         groupDropBtn.frame = CGRect(x: sp, y: 27, width: grpW, height: 30)
 
@@ -1401,7 +1406,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             filterTriggerBtn.title = ""
             filterTriggerBtn.frame = CGRect(x: sx, y: 31, width: 16, height: 22)
             tf.frame = CGRect(x: sx + 20, y: 33, width: fieldW, height: 18)
-            filterClearBtn.isHidden = query.isEmpty
+            filterClearBtn.isHidden = stats || query.isEmpty
             filterClearBtn.frame = CGRect(x: sx + 20 + fieldW + 2, y: 33, width: 16, height: 16)
         } else {
             filterTriggerBtn.title = "Filter"
@@ -1643,9 +1648,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func syncViews() {
-        syncStatsHostIfVisible()
         if stats {
-            teardownKeyDetailHost()
+            syncActivity()
+            syncBreakdown()
             return
         }
         let side = max(314, min(500, contentContainer.bounds.width * 0.28))
@@ -1661,12 +1666,16 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             pulseEnabled: source == .mine && last == nil && brush == nil, reduced: reduced, initial: false)
         if mode != .chords { heatLegendView.configure(liveFeed: liveFeed, metric: metric, pc: pc) }
         guard !expanded else { return }
+        syncActivity()
+        syncRanking()
+        syncBreakdown()
+    }
+
+    private func syncActivity() {
         activityPeakView.configure(report: report, liveFeed: liveFeed, metric: metric, hover: activityHover)
         activityView.configure(
             report: report, liveFeed: liveFeed, metric: metric, graph: graph,
             brush: brush, reduced: reduced, initial: false)
-        syncRanking()
-        syncBreakdown()
     }
 
     private func syncRanking() {
@@ -1677,7 +1686,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func syncEmptyRanking() {
-        emptyRankBox.isHidden = !isEmptyRanking
+        emptyRankBox.isHidden = stats || !isEmptyRanking
         if isEmptyRanking {
             emptyRankLabel.glyph = query.isEmpty ? .keyboard : .search
             emptyRankLabel.title =
@@ -1738,53 +1747,55 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
-    private func syncStatsHostIfVisible() {
-        guard stats else {
-            teardownStatsHost()
-            return
-        }
-        PlyArt.registerFont()
-        let view = Statistics(
-            report: liveFeed.currentReport, board: board, pace: pace, personal: source == .mine,
-            days: max(1, end - start + 1),
-            filter: { [weak self] token in
-                guard let self else { return }
-                self.showMetric(.presses)
-                self.group = token
-                self.syncChrome()
-                self.syncViews()
-                self.layoutAll()
-            }
-        ) { [weak self] day in
+    private func openStatistics() {
+        let summary = StatisticsSummaryNSView()
+        let records = DailyRecordsNSView()
+        let readings = StatisticsReadingsNSView()
+        statistics = (summary, records, readings, graph, lens, expanded)
+        graph = .activity
+        lens = 0
+        expanded = false
+        activityHover = nil
+        records.select = { [weak self] day in
             guard let self else { return }
-            self.stats = false
-            self.teardownStatsHost()
+            self.closeStatistics()
             self.setSpan(1, until: day)
         }
-        .background(paper).foregroundStyle(gray(234)).tint(.white).preferredColorScheme(.dark).font(.ply(size: 13))
-
-        if let host = statsHostView {
-            host.rootView = AnyView(view)
-        } else {
-            let host = NSHostingView(rootView: AnyView(view))
-            host.frame = contentContainer.bounds
-            contentContainer.addSubview(host)
-            statsHostView = host
-        }
+        contentContainer.addSubview(summary)
+        contentContainer.addSubview(records)
+        sidebarBg.addSubview(readings)
     }
 
-    private func teardownStatsHost() {
-        if let host = statsHostView {
-            host.removeFromSuperview()
-            statsHostView = nil
-            malloc_zone_pressure_relief(nil, 0)
+    private func closeStatistics() {
+        guard let panel = statistics else { return }
+        panel.summary.removeFromSuperview()
+        panel.records.removeFromSuperview()
+        panel.readings.removeFromSuperview()
+        statistics = nil
+        graph = panel.graph
+        lens = panel.lens
+        expanded = panel.expanded
+        brush = nil
+        activityHover = nil
+    }
+
+    private func updateStatistics(replacing hour: Int? = nil) {
+        guard let panel = statistics else { return }
+        if let hour {
+            let count = inputs[hour]?.total(.presses).presses ?? 0
+            panel.records.replaceLive(report, presses: count, pace: pace[hour])
+        } else {
+            panel.records.rebuild(report, pace: source == .mine ? pace : [:],
+                                  liveHour: reportBase?.excludedHour, brush: brush)
         }
+        panel.summary.update(report, reduced: reduced)
+        panel.readings.update(report, board: board, activity: panel.records.activity, personal: source == .mine)
     }
 
     // MARK: - State Mutations & Actions
 
     func toggleStatistics() {
-        stats.toggle()
+        if stats { closeStatistics() } else { openStatistics() }
         resetFilters()
         mode = .heat
         measure = .presses
@@ -1794,7 +1805,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func showMetric(_ m: Metric) {
-        stats = false
+        closeStatistics()
         expanded = false
         resetFilters()
         graph = .activity
@@ -1823,10 +1834,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         layoutAll()
     }
 
-    private func setGraph(_ g: Graph) {
-        stats = false
+    private func setGraph(_ g: Graph, fromRail: Bool = false) {
+        if fromRail { closeStatistics() }
         expanded = false
         graph = g
+        activityHover = nil
         brush = nil
         recalculate()
         syncChrome()
@@ -1834,7 +1846,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func showFingerUse() {
-        stats = false
+        closeStatistics()
         expanded = false
         selection = nil
         lens = 3
@@ -1872,7 +1884,12 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private func setBrush(_ range: ClosedRange<Int>?) {
         guard brush != range else { return }
         brush = range
-        recalculate()
+        if let panel = statistics {
+            panel.records.setBrush(range)
+            syncActivity()
+        } else {
+            recalculate()
+        }
         syncChrome()
         layoutAll()
     }
@@ -1936,11 +1953,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         } else if brush != nil {
             setBrush(nil)
         } else if stats {
-            stats = false
-            teardownStatsHost()
-            syncChrome()
-            layoutAll()
-            syncViews()
+            toggleStatistics()
         } else if expanded {
             expanded = false
             syncChrome()
@@ -2023,16 +2036,17 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         guard touchedCurrentHour || touchedOtherHour else { return }
 
         let nextReport: Report
-        if !touchedOtherHour, let base = reportBase, base.excludedHour == liveHour {
+        let replaceLive = !touchedOtherHour && reportBase?.excludedHour == liveHour
+        if replaceLive, let base = reportBase {
             reportRev &+= 1
             nextReport = base.finalize(
-                board: board, liveBucket: inputs[liveHour], revision: reportRev, includeSeries: stats)
+                board: board, liveBucket: inputs[liveHour], revision: reportRev, includeSeries: false)
         } else {
             reportRev &+= 1
             let s = start
             let e = max(s, end)
             let base = ReportBase(
-                inputs, start: s, end: e, metric: metric, graph: graph, key: selection, brush: brush,
+                inputs, start: s, end: e, metric: metric, graph: graph, key: selection, brush: reportBrush,
                 excludingHour: liveHour)
             reportBase = base
             nextReport = base.finalize(
@@ -2040,12 +2054,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
 
         report = nextReport
-        if stats {
-            liveFeed.currentReport = nextReport
-            syncStatsHostIfVisible()
-        } else {
-            liveFeed.pushReport(nextReport, liveTick: true)
-        }
+        liveFeed.pushReport(nextReport, liveTick: true)
+        updateStatistics(replacing: replaceLive ? liveHour : nil)
         if selection != nil && !expanded && !stats { syncBreakdown() }
     }
 
@@ -2076,7 +2086,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         if source == .mine && e >= Clock.day {
             let liveHour = Clock.hour()
             let base = ReportBase(
-                inputs, start: s, end: e, metric: metric, graph: graph, key: selection, brush: brush,
+                inputs, start: s, end: e, metric: metric, graph: graph, key: selection, brush: reportBrush,
                 excludingHour: liveHour)
             reportBase = base
             built = base.finalize(
@@ -2084,12 +2094,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         } else {
             reportBase = nil
             var r = Report(
-                inputs, board: board, start: s, end: e, metric: metric, graph: graph, key: selection, brush: brush)
+                inputs, board: board, start: s, end: e, metric: metric, graph: graph, key: selection, brush: reportBrush)
             r.revision = reportRev
             built = r
         }
         report = built
         liveFeed.currentReport = built
+        updateStatistics()
         syncViews()
     }
 

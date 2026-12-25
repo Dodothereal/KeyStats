@@ -177,7 +177,74 @@ import Foundation
             }
         }
 
+        checkDailyActivity()
         try integrationTests(directory: URL(fileURLWithPath: CommandLine.arguments[1]))
         print("PASS. Reports and storage. 1,000,000 Swift reference updates in \(elapsed).")
     }
+}
+
+// Compare the retained list to a full history fold through insertions, ties,
+// repeated replacements, descending counts, removal and both date directions.
+private func checkDailyActivity() {
+    let board = Board.cached(.us)
+    let start = 19_000, end = start + 729
+    let h = (end - 17) * 24 + 14
+    var rows = Hours(), pace = [Int: Pace]()
+    for d in start...end where d != h / 24 {
+        for hour in [6, 14, 23] {
+            let time = d * 24 + hour
+            let count = d % 90 + 1
+            rows[time] = [0: Counts(presses: count)]
+            pace[time] = Pace(active: 1, peak: count, presses: count)
+        }
+    }
+
+    for graph in Graph.allCases {
+        let base = ReportBase(rows, start: start, end: end, metric: .presses, graph: graph,
+                              key: nil, brush: nil, excludingHour: h)
+        let initial = base.finalize(board: board, liveBucket: nil)
+        var series = DailyActivity()
+        series.rebuild(initial, pace: pace, liveHour: h)
+        for option in [true, false, false, true] {
+            series.sort(byCount: option)
+            for n in [3, 54, 300, 300, 6, 0] {
+                let current = [0: Counts(presses: n)]
+                let report = base.finalize(board: board, liveBucket: current, includeSeries: false)
+                precondition(report.daily.isEmpty && report.byHour.isEmpty)
+                series.replaceLive(report, presses: n, pace: Pace(active: 1, peak: n, presses: n))
+                var all = rows
+                all[h] = current
+                let full = ReferenceReport(all, board: board, start: start, end: end, metric: .presses,
+                                           graph: graph, key: nil, brush: nil)
+                precondition(full.topDay == report.topDay && full.topHour == report.topHour)
+                precondition(series.hourCount == full.byHour.count && full.topStreak == report.topStreak)
+                precondition(series.pace.active == full.byHour.count && series.pace.presses == full.counted.presses)
+                precondition(series.pace.peak == max(90, n))
+                let sorted = full.daily.keys.sorted { a, b in
+                    let x = option ? full.daily[a]! : 0, y = option ? full.daily[b]! : 0
+                    return series.reversed ? (x, a) < (y, b) : (x, a) > (y, b)
+                }
+                precondition(series.days == sorted)
+                let high = full.daily.values.max()!
+                let i = full.plot.index(h)
+                for index in [0, sorted.count / 2, sorted.count - 1, sorted.firstIndex(of: h / 24) ?? 0] {
+                    let d = sorted[index]
+                    for range: ClosedRange<Int>? in [nil, i...i, 0...5] {
+                        let row = series.row(at: index, brush: range)
+                        let matches = full.byHour.filter {
+                            $0.key / 24 == d && (range?.contains(full.plot.index($0.key)) ?? true)
+                        }
+                        let presses = matches.values.reduce(0, +)
+                        let best = matches.filter { $0.value == matches.values.max() }.keys.min()
+                        precondition(row.day == d && row.presses == presses && row.peakHour == best.map { $0 % 24 })
+                        precondition(row.percentage == share(presses, full.counted.presses))
+                        precondition(row.fraction == Double(presses) / Double(high))
+                    }
+                }
+            }
+        }
+        series.rebuild(initial, pace: [:], liveHour: nil)
+        precondition(series.pace == Pace())
+    }
+    print("PASS. Two years of daily rows, all graphs, live sorting, pace and brushes.")
 }

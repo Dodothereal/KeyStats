@@ -10,7 +10,7 @@ sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 xcrun clang -isysroot "$sdk" -target arm64-apple-macos15.0 -O3 -fobjc-arc -Wall -Wextra \
     Tests/DaemonTests.m -framework AppKit -lsqlite3 -o "$work/daemon-tests"
 xcrun swiftc -sdk "$sdk" -target arm64-apple-macos15.0 -swift-version 5 -parse-as-library -O \
-    -whole-module-optimization Sources/{Motion,Model,Store,Report,Layout,Backup,Tracker,Channel}.swift \
+    -whole-module-optimization Sources/{Motion,Model,Store,Report,DailyActivity,Layout,Backup,Tracker,Channel}.swift \
     Tests/{Reference,Integration,StatsTests}.swift -o "$work/tests"
 "$work/daemon-tests" "$work"
 "$work/tests" "$work"
