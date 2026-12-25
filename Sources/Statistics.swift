@@ -11,32 +11,7 @@ struct QuietButton: ButtonStyle {
     }
 }
 
-/// Self-pausing 8-bit grayscale live typing rate indicator.
-/// Subscribes directly to `SpeedState` (0 SwiftUI view invalidations on 4 Hz updates) and runs
-/// a single 1-second GCD timer ONLY while presses exist within the last 60 seconds (0 idle wakeups).
-struct LiveRate: View {
-    let speedState: SpeedState
-    var body: some View {
-        LiveRateRepresentable(speedState: speedState)
-            .frame(width: 148, height: 22)
-            .help("Physical presses in the last 60 seconds. Auto-repeats are excluded.")
-    }
-}
-
-private struct LiveRateRepresentable: NSViewRepresentable {
-    let speedState: SpeedState
-
-    func makeNSView(context: Context) -> LiveRateNSView {
-        let v = LiveRateNSView()
-        v.attach(speedState: speedState)
-        return v
-    }
-
-    func updateNSView(_ view: LiveRateNSView, context: Context) {
-        view.attach(speedState: speedState)
-    }
-}
-
+/// Update only while the 60-second history is visible and contains presses.
 final class LiveRateNSView: MonochromeLayerView {
     private weak var speedState: SpeedState?
     private var listenerId: Int?
@@ -45,6 +20,20 @@ final class LiveRateNSView: MonochromeLayerView {
     private var lastHeights = [Int]()
 
     override var backgroundGray: Double { 19.0 }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        stopTimer()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        onSpeedChanged()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? { "\(max(0, lastTotal)) physical presses in the last 60 seconds" }
 
     deinit {
         if let id = listenerId { speedState?.removeListener(id) }
@@ -56,7 +45,7 @@ final class LiveRateNSView: MonochromeLayerView {
         if window == nil {
             stopTimer()
         } else {
-            syncTimer()
+            onSpeedChanged()
         }
     }
 
@@ -75,8 +64,8 @@ final class LiveRateNSView: MonochromeLayerView {
         syncTimer()
     }
 
-    private func redrawIfChanged() {
-        let now = Int(Date().timeIntervalSince1970)
+    func redrawIfChanged(endingAt now: Int = Int(Date().timeIntervalSince1970)) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         let state = speedState
         let total = state?.total(endingAt: now) ?? 0
         var heights = [Int]()
@@ -84,7 +73,7 @@ final class LiveRateNSView: MonochromeLayerView {
         for i in 0..<20 {
             let t = now - 3 * (19 - i)
             let v = (state?.count(at: t) ?? 0) + (state?.count(at: t - 1) ?? 0) + (state?.count(at: t - 2) ?? 0)
-            heights.append(max(2, min(19, v)))
+            heights.append(v == 0 ? 0 : max(2, min(19, v)))
         }
         if total != lastTotal || heights != lastHeights {
             lastTotal = total
@@ -94,7 +83,7 @@ final class LiveRateNSView: MonochromeLayerView {
     }
 
     private func syncTimer() {
-        guard window != nil, let speedState else {
+        guard window != nil, !isHiddenOrHasHiddenAncestor, let speedState else {
             stopTimer()
             return
         }
@@ -134,19 +123,14 @@ final class LiveRateNSView: MonochromeLayerView {
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
-        let now = Int(Date().timeIntervalSince1970)
-        let state = speedState
-        let total = state?.total(endingAt: now) ?? 0
-
+        let total = max(0, lastTotal)
         let dimColor = PlyArt.grayCG(74)
         let litColor = PlyArt.grayCG(204)
         let midY = bounds.height * 0.5
 
         for i in 0..<20 {
-            let t = now - 3 * (19 - i)
-            let value =
-                (state?.count(at: t) ?? 0) + (state?.count(at: t - 1) ?? 0) + (state?.count(at: t - 2) ?? 0)
-            let h = CGFloat(max(2, min(19, value)))
+            let value = lastHeights.indices.contains(i) ? lastHeights[i] : 0
+            let h = CGFloat(max(2, value))
             let rect = CGRect(x: CGFloat(i * 3), y: midY - h * 0.5, width: 2, height: h)
             ctx.setFillColor(value == 0 ? dimColor : litColor)
             ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))

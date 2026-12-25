@@ -130,7 +130,9 @@ final class Store {
         releaseMemory()
     }
     func read(from: Int = 0, through: Int = Int.max) throws -> Hours {
-        let s = try cachedStmt(&readSumStmt, "SELECT h, k, n, ms, releases, repeats FROM sums WHERE h BETWEEN ? AND ?")
+        let s = try cachedStmt(
+            &readSumStmt,
+            "SELECT h, k, n, ms, releases, repeats FROM sums WHERE h BETWEEN ? AND ? ORDER BY h, k")
         defer {
             sqlite3_reset(s)
             releaseMemory()

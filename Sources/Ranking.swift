@@ -1,146 +1,8 @@
 import AppKit
 import CoreGraphics
-import SwiftUI
+import QuartzCore
 
-struct Ranking: View {
-    let liveFeed: LiveFeed
-    let metric: Metric
-    let board: Board
-    @Binding var hover: Int?
-    @Binding var selection: Int?
-    @Binding var group: String
-    @State private var query = ""
-    @State private var sortByName = false
-    @State private var descending = true
-    @State private var isEmptyList = false
-    @FocusState private var searching: Bool
-
-    private func header(_ title: String, _ name: Bool) -> some View {
-        Button {
-            if sortByName == name {
-                descending.toggle()
-            } else {
-                sortByName = name
-                descending = !name
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                if name == sortByName {
-                    Image(systemName: descending ? "chevron.down" : "chevron.up").font(.ply(size: 8))
-                }
-            }
-        }.buttonStyle(.plain)
-    }
-
-    var body: some View {
-        let chords = metric == .shortcuts
-        VStack(spacing: 0) {
-            HStack {
-                Drop(title: group == "All" ? (chords ? "Shortcuts" : "Top keys") : group) {
-                    ForEach(
-                        ["All"] + (chords ? ["Command", "Option", "Control", "Shift"] : Board.groups), id: \.self
-                    ) { name in
-                        Button(name) { group = name }
-                    }
-                }.font(.ply(size: 15, weight: .medium)).tracking(-0.3)
-                Spacer()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").onTapGesture { searching = true }
-                    TextField("Filter", text: $query).textFieldStyle(.plain).focused($searching).frame(
-                        width: searching || !query.isEmpty ? 82 : 45)
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                        }.buttonStyle(.plain)
-                    }
-                }.foregroundStyle(soft).font(.ply(size: 12.5)).padding(.vertical, 4)
-            }.frame(height: 30)
-            HStack(spacing: 8) {
-                header(chords ? "Combination" : "Key", true)
-                Spacer()
-                header(metric.heading, false)
-                Text("Share").frame(width: 48, alignment: .trailing).foregroundStyle(soft)
-            }.font(.ply(size: 11.5)).foregroundStyle(gray(219)).padding(.top, 18).padding(.bottom, 10)
-
-            ZStack {
-                RankingListRepresentable(
-                    liveFeed: liveFeed,
-                    metric: metric,
-                    board: board,
-                    group: group,
-                    query: query,
-                    sortByName: sortByName,
-                    descending: descending,
-                    hover: hover,
-                    selection: selection,
-                    onHover: { id in if hover != id { hover = id } },
-                    onSelect: { k in selection = selection == k ? nil : k },
-                    onEmptyChanged: { empty in if isEmptyList != empty { isEmptyList = empty } }
-                )
-                .padding(.bottom, 9)
-
-                if isEmptyList {
-                    VStack(spacing: 8) {
-                        Image(systemName: query.isEmpty ? "keyboard" : "magnifyingglass").font(.ply(size: 21))
-                        Text(
-                            query.isEmpty && group == "All"
-                                ? "No \(metric.rawValue.lowercased()) yet" : "No matching keys")
-                        if group != "All" || !query.isEmpty {
-                            Button("Clear filters") {
-                                group = "All"
-                                query = ""
-                            }
-                        }
-                    }
-                    .font(.ply(size: 13)).foregroundStyle(soft)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(sidebar)
-                }
-            }
-        }.padding(.top, 27).padding(.horizontal, 27)
-    }
-}
-
-private struct RankingListRepresentable: NSViewRepresentable {
-    let liveFeed: LiveFeed
-    let metric: Metric
-    let board: Board
-    let group: String
-    let query: String
-    let sortByName: Bool
-    let descending: Bool
-    let hover: Int?
-    let selection: Int?
-    let onHover: (Int?) -> Void
-    let onSelect: (Int) -> Void
-    let onEmptyChanged: (Bool) -> Void
-
-    func makeNSView(context: Context) -> RankingListNSView {
-        let v = RankingListNSView()
-        v.onHover = onHover
-        v.onSelect = onSelect
-        v.onEmptyChanged = onEmptyChanged
-        v.configure(
-            liveFeed: liveFeed, metric: metric, board: board, group: group, query: query,
-            sortByName: sortByName, descending: descending, hover: hover, selection: selection)
-        return v
-    }
-
-    func updateNSView(_ view: RankingListNSView, context: Context) {
-        view.onHover = onHover
-        view.onSelect = onSelect
-        view.onEmptyChanged = onEmptyChanged
-        view.configure(
-            liveFeed: liveFeed, metric: metric, board: board, group: group, query: query,
-            sortByName: sortByName, descending: descending, hover: hover, selection: selection)
-    }
-}
-
-/// Viewport-sized 8-bit grayscale virtualized ranking list.
-/// Eliminates ~1,500 SwiftUI row views and 100% of SwiftUI layout churn during 4 Hz typing.
+/// Draw only the rows intersecting the viewport.
 final class RankingListNSView: MonochromeLayerView {
     var onHover: ((Int?) -> Void)?
     var onSelect: ((Int) -> Void)?
@@ -150,7 +12,7 @@ final class RankingListNSView: MonochromeLayerView {
         let id: Int
         let value: Int
         let shareStr: String
-        let barW: Int
+        let ratio: Double
     }
 
     private weak var feed: LiveFeed?
@@ -173,10 +35,99 @@ final class RankingListNSView: MonochromeLayerView {
     private var lastEmpty: Bool?
     private var lastVisibleSnapshot = [VisibleRowKey]()
     private var lastFirstIdx = -1
+    private var keyboardRow: Int?
+    private var pointerInside = false
+    private var rowOffsets: [Int: CGFloat] = [:]
+    private var motionStart: CFTimeInterval = 0
+    private var displayLink: CADisplayLink?
 
     override var backgroundGray: Double { 21.0 }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityLabel() -> String? { metric == .shortcuts ? "Shortcut ranking" : "Key ranking" }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityChildren() -> [Any]? {
+        guard !rows.isEmpty, window != nil, bounds.height > 1 else { return [] }
+        let first = max(0, Int(floor(scrollOffset / rowHeight)))
+        let last = min(rows.count - 1, Int(ceil((scrollOffset + bounds.height) / rowHeight)))
+        guard first <= last else { return [] }
+        let metricTotal = report.total.value(metric)
+        var elements = [CanvasAction]()
+        elements.reserveCapacity(last - first + 1)
+        for idx in first...last {
+            let k = rows[idx]
+            let n = report.amounts[k] ?? 0
+            let y = CGFloat(idx) * rowHeight - scrollOffset
+            let localRect = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight).intersection(bounds)
+            guard !localRect.isEmpty else { continue }
+            let label = "\(board.description(k)), \(metric.format(n)), \(share(n, metricTotal))"
+            elements.append(CanvasAction(parent: self, frame: localRect, label: label, selected: selection == k) { [weak self] in
+                self?.onSelect?(k)
+            })
+        }
+        return elements
+    }
+
+    override var acceptsFirstResponder: Bool { !rows.isEmpty && !isHiddenOrHasHiddenAncestor }
+    override var canBecomeKeyView: Bool { acceptsFirstResponder }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        let first = min(rows.count - 1, Int(ceil(scrollOffset / rowHeight)))
+        if rows.indices.contains(first) { keyboardRow = rows[first] }
+        invalidateRows(nil, keyboardRow)
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        invalidateRows(keyboardRow, nil)
+        keyboardRow = nil
+        return super.resignFirstResponder()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let current = keyboardRow.flatMap { rows.firstIndex(of: $0) } ?? lastFirstIdx
+        let page = max(1, Int(bounds.height / rowHeight))
+        let target: Int
+        switch event.keyCode {
+        case 48:
+            if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+            else { window?.selectNextKeyView(self) }
+            return
+        case 36, 49, 76:
+            if let keyboardRow { onSelect?(keyboardRow) }
+            return
+        case 126: target = current - 1
+        case 125: target = current + 1
+        case 116: target = current - page
+        case 121: target = current + page
+        case 115: target = 0
+        case 119: target = rows.count - 1
+        default: super.keyDown(with: event); return
+        }
+        guard !rows.isEmpty else { return }
+        let index = min(rows.count - 1, max(0, target))
+        keyboardRow = rows[index]
+        let top = CGFloat(index) * rowHeight
+        scrollOffset = min(top, max(scrollOffset, top + rowHeight - bounds.height))
+        stopReordering()
+        refreshHoverFromPointer()
+        markFullRedraw()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        pointerInside = false
+        stopReordering()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopReordering() }
+    }
+
     deinit {
+        displayLink?.invalidate()
         if let id = listenerId { feed?.removeReportListener(id) }
     }
 
@@ -198,7 +149,12 @@ final class RankingListNSView: MonochromeLayerView {
         return rows[idx]
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
     override func mouseMoved(with event: NSEvent) {
+        pointerInside = true
         let p = convert(event.locationInWindow, from: nil)
         let k = rowKey(at: p)
         if k != hover {
@@ -210,6 +166,7 @@ final class RankingListNSView: MonochromeLayerView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        pointerInside = false
         if let old = hover {
             hover = nil
             onHover?(nil)
@@ -224,12 +181,37 @@ final class RankingListNSView: MonochromeLayerView {
         }
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        guard newSize != frame.size else { return }
+        stopReordering()
+        super.setFrameSize(newSize)
+        let maxScroll = max(0, CGFloat(rows.count) * rowHeight - newSize.height)
+        if scrollOffset > maxScroll { scrollOffset = maxScroll }
+        refreshHoverFromPointer()
+    }
+
+    private func refreshHoverFromPointer() {
+        guard let win = window, !isHiddenOrHasHiddenAncestor else { return }
+        let p = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+        guard pointerInside || (win.isKeyWindow && bounds.contains(p)) else { return }
+        pointerInside = bounds.contains(p)
+        let k = pointerInside ? rowKey(at: p) : nil
+        if k != hover {
+            let old = hover
+            hover = k
+            onHover?(k)
+            invalidateRows(old, k)
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18
         let maxScroll = max(0, CGFloat(rows.count) * rowHeight - bounds.height)
         let next = max(0, min(maxScroll, scrollOffset - delta))
         if next != scrollOffset {
             scrollOffset = next
+            stopReordering()
+            refreshHoverFromPointer()
             markFullRedraw()
         }
     }
@@ -259,7 +241,7 @@ final class RankingListNSView: MonochromeLayerView {
 
         let groupOrQueryChanged = group != self.group || query != self.query
         let needsRefilter =
-            metric != self.metric || board.layout != self.board.layout || board.pc != self.board.pc
+            self.feed == nil || self.lastFirstIdx == -1 || metric != self.metric || board.layout != self.board.layout || board.pc != self.board.pc
             || groupOrQueryChanged || sortByName != self.sortByName
             || descending != self.descending || liveFeed.currentReport.revision != self.report.revision
         let oldHover = self.hover
@@ -284,10 +266,12 @@ final class RankingListNSView: MonochromeLayerView {
     }
 
     private func applyReport(_ newReport: Report, liveTick: Bool) {
+        if liveTick && isHiddenOrHasHiddenAncestor { return }
         self.report = newReport
         rebuildRows()
         let maxScroll = max(0, CGFloat(rows.count) * rowHeight - bounds.height)
         if scrollOffset > maxScroll { scrollOffset = maxScroll }
+        refreshHoverFromPointer()
         let isEmpty = rows.isEmpty
         if isEmpty != lastEmpty {
             lastEmpty = isEmpty
@@ -306,13 +290,18 @@ final class RankingListNSView: MonochromeLayerView {
                 let n = report.amounts[k] ?? 0
                 vis.append(VisibleRowKey(
                     id: k, value: n, shareStr: share(n, metricTotal),
-                    barW: Int((unit(Double(n) / high) * 120).rounded())))
+                    ratio: unit(Double(n) / high)))
             }
         }
         if liveTick && first == lastFirstIdx && vis == lastVisibleSnapshot {
             return
         }
-        if liveTick && first == lastFirstIdx && vis.count == lastVisibleSnapshot.count {
+        if let keyboardRow, !rows.contains(keyboardRow) { self.keyboardRow = rows.first }
+        if first == lastFirstIdx && !vis.isEmpty && !lastVisibleSnapshot.isEmpty
+            && !vis.elementsEqual(lastVisibleSnapshot, by: { $0.id == $1.id }) {
+            animateReordering(to: vis)
+        }
+        if liveTick && first == lastFirstIdx && vis.count == lastVisibleSnapshot.count && displayLink == nil {
             var dirty = CGRect.null
             for i in 0..<vis.count where vis[i] != lastVisibleSnapshot[i] {
                 let y = CGFloat(first + i) * rowHeight - scrollOffset
@@ -326,6 +315,46 @@ final class RankingListNSView: MonochromeLayerView {
         lastFirstIdx = first
         lastVisibleSnapshot = vis
         markFullRedraw()
+    }
+
+    // Interpolate only the small set of rows actually moving in the viewport.
+    private func animateReordering(to visible: [VisibleRowKey]) {
+        guard window != nil, !isHiddenOrHasHiddenAncestor,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        var offsets: [Int: CGFloat] = [:]
+        let progress = remainingMotion()
+        for (index, row) in visible.enumerated() {
+            if let old = lastVisibleSnapshot.firstIndex(where: { $0.id == row.id }) {
+                let delta = CGFloat(old - index) * rowHeight + (rowOffsets[row.id] ?? 0) * progress
+                if delta != 0 { offsets[row.id] = delta }
+            }
+        }
+        rowOffsets = offsets
+        guard !offsets.isEmpty else { stopReordering(); return }
+        motionStart = CACurrentMediaTime()
+        if displayLink == nil {
+            let link = displayLink(target: self, selector: #selector(reorderFrame))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+    }
+
+    private func remainingMotion() -> CGFloat {
+        1 - settle((CACurrentMediaTime() - motionStart) / 0.22)
+    }
+
+    @objc private func reorderFrame() {
+        if remainingMotion() <= 0 || isHiddenOrHasHiddenAncestor || window == nil {
+            stopReordering()
+            refreshHoverFromPointer()
+        }
+        markFullRedraw()
+    }
+
+    private func stopReordering() {
+        displayLink?.invalidate()
+        displayLink = nil
+        rowOffsets.removeAll()
     }
 
     private func rebuildRows() {
@@ -397,10 +426,11 @@ final class RankingListNSView: MonochromeLayerView {
         let last = min(rows.count - 1, Int(ceil((dirtyRect.maxY + scrollOffset) / rowHeight)))
         guard first <= last else { return }
 
-        let markerW: CGFloat = chords ? 137 : 104
-        let shareW: CGFloat = 48
-        let valW: CGFloat = 60
-        let gap: CGFloat = 8
+        let narrow = bounds.width < 294
+        let shareW: CGFloat = narrow ? 43 : 48
+        let valW: CGFloat = narrow ? 53 : 60
+        let gap: CGFloat = narrow ? 5 : 8
+        let markerW: CGFloat = min(chords ? 138 : 104, max(0, bounds.width - shareW - valW - 3 * gap - 18))
         let shareX = bounds.width
         let valX = shareX - shareW - gap
         let gaugeX = markerW + gap
@@ -416,7 +446,8 @@ final class RankingListNSView: MonochromeLayerView {
         for idx in first...last {
             let k = rows[idx]
             let n = report.amounts[k] ?? 0
-            let y = CGFloat(idx) * rowHeight - scrollOffset
+            let offset = rowOffsets[k].map { $0 * remainingMotion() } ?? 0
+            let y = CGFloat(idx) * rowHeight - scrollOffset + offset
             let midY = y + rowHeight * 0.5
             let rowRect = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight)
 
@@ -426,20 +457,32 @@ final class RankingListNSView: MonochromeLayerView {
                 ctx.fillPath()
             }
 
-            // Keycap badge(s) + label
+            if keyboardRow == k {
+                ctx.setStrokeColor(PlyArt.grayCG(194))
+                ctx.setLineWidth(1)
+                ctx.addPath(CGPath(roundedRect: rowRect.insetBy(dx: 1, dy: 1), cornerWidth: 6, cornerHeight: 6, transform: nil))
+                ctx.strokePath()
+            }
+
+            // Keycap badge(s) + label (fit all 1..5 shortcut components within markerW without clipping the key)
             ctx.saveGState()
             ctx.clip(to: CGRect(x: 0, y: y, width: markerW, height: rowHeight))
             var x: CGFloat = 0
             let parts = chordKeys(k)
-            let capW: CGFloat = k >= 128 ? 23 : 26
             let capH: CGFloat = 24
-            let spacing: CGFloat = k >= 128 ? 5 : 10
+            let count = CGFloat(parts.count)
+            let plusW: CGFloat = count >= 5 ? 4 : count == 4 ? 5 : 6
+            let plusFont: CGFloat = count >= 5 ? 8.5 : 9.5
+            let spacing: CGFloat = count == 1 ? 10 : count >= 5 ? 2 : count == 4 ? 3 : 5
+            let ideal: CGFloat = count == 1 ? 26 : count >= 5 ? 20 : 23
+            let capW = max(1, min(ideal, (markerW - (count - 1) * (plusW + 2 * spacing)) / max(1, count)))
             for (pi, key) in parts.enumerated() {
                 if k >= 128 && pi > 0 {
-                    PlyArt.drawText("+", in: ctx, at: CGPoint(x: x + 3, y: midY), size: 10, color: softCG)
-                    x += 6 + spacing
+                    PlyArt.drawText("+", in: ctx, at: CGPoint(x: x + plusW * 0.5, y: midY), size: plusFont, color: softCG)
+                    x += plusW + spacing
                 }
-                let box = CGRect(x: x, y: midY - capH * 0.5, width: capW, height: capH)
+                let badgeW = capW
+                let box = CGRect(x: x, y: midY - capH * 0.5, width: badgeW, height: capH)
                 let boxPath = CGPath(roundedRect: box, cornerWidth: 5, cornerHeight: 5, transform: nil)
                 ctx.setFillColor(capFill)
                 ctx.addPath(boxPath)
@@ -450,9 +493,10 @@ final class RankingListNSView: MonochromeLayerView {
                 ctx.strokePath()
 
                 let gStr = board.glyph(key)
-                let gSize: CGFloat = gStr.count > 2 ? 8.5 : gStr.count > 1 ? 10 : 12
+                let baseSize: CGFloat = gStr.count > 2 ? 8.0 : gStr.count > 1 ? 9.5 : 12.0
+                let gSize: CGFloat = (k >= 128 && parts.count >= 5) ? min(baseSize, gStr.count > 1 ? 8.0 : 10.5) : baseSize
                 PlyArt.drawText(gStr, in: ctx, at: CGPoint(x: box.midX, y: box.midY), size: gSize, color: fg)
-                x += capW + spacing
+                x += badgeW + spacing
             }
             if k < 128 {
                 let name = board.name(k)

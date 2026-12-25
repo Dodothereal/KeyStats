@@ -6,21 +6,36 @@ sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 swift=(xcrun swiftc -sdk "$sdk" -target arm64-apple-macos15.0 -swift-version 5 -parse-as-library)
 out=".build/Key Stats.app"
 mkdir -p .build/AppIcon.iconset "$out/Contents/MacOS" "$out/Contents/Resources"
-if [[ ! -e .build/AppIcon.icns || Tools/Icon.swift -nt .build/AppIcon.icns ]]; then
+# Rebuild for a different compiler, SDK, flags, source contents or source list.
+# In particular, never reuse the old Swift menu executable after an upgrade.
+build_key() {
+    {
+        printf '%s\n' "$sdk" "$toolchain"
+        shasum -a 256 build.sh "$sdk/SDKSettings.plist" "$@"
+    } | shasum -a 256
+}
+toolchain="$(xcrun swiftc --version 2>&1 && xcrun clang --version)"
+icon_key="$(build_key Tools/Icon.swift)"
+if [[ ! -e .build/AppIcon.icns || "$(cat .build/icon.key 2>/dev/null || true)" != "$icon_key" ]]; then
     "${swift[@]}" Tools/Icon.swift -o .build/icon
     .build/icon .build/AppIcon.iconset
     iconutil -c icns .build/AppIcon.iconset -o .build/AppIcon.icns
+    printf '%s\n' "$icon_key" > .build/icon.key
 fi
-if [[ ! -f .build/KeyStats || Sources/MenuDaemon.m -nt .build/KeyStats ]]; then
+daemon_key="$(build_key Sources/MenuDaemon.m)"
+if [[ ! -x .build/KeyStatsDaemon || "$(cat .build/daemon.key 2>/dev/null || true)" != "$daemon_key" ]]; then
     xcrun clang -isysroot "$sdk" -target arm64-apple-macos15.0 -O3 -fobjc-arc -Wall -Wextra \
-        Sources/MenuDaemon.m -framework AppKit -lsqlite3 -o .build/KeyStats
+        Sources/MenuDaemon.m -framework AppKit -lsqlite3 -o .build/KeyStatsDaemon
+    printf '%s\n' "$daemon_key" > .build/daemon.key
 fi
-if [[ ! -f .build/KeyStatsDashboard || -n "$(find Sources -name '*.swift' -newer .build/KeyStatsDashboard -print -quit)" ]]; then
+dashboard_key="$(build_key Sources/*.swift)"
+if [[ ! -x .build/KeyStatsDashboard || "$(cat .build/dashboard.key 2>/dev/null || true)" != "$dashboard_key" ]]; then
     "${swift[@]}" -whole-module-optimization -O Sources/*.swift -o .build/KeyStatsDashboard
+    printf '%s\n' "$dashboard_key" > .build/dashboard.key
 fi
 cp .build/AppIcon.icns "$out/Contents/Resources/"
 cp Info.plist "$out/Contents/"
-cp .build/KeyStats "$out/Contents/MacOS/"
+cp .build/KeyStatsDaemon "$out/Contents/MacOS/KeyStats"
 strip -x "$out/Contents/MacOS/KeyStats"
 identity="${KEY_STATS_SIGN_ID:-$((security find-identity -v -p codesigning 2>/dev/null || true) | awk '/Apple Development:/ && !id {id=$2} END {print id}')}"
 helper="$out/Contents/Helpers/Key Stats Dashboard.app"

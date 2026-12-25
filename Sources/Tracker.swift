@@ -25,7 +25,7 @@ final class SpeedState {
     }
 
     func update(anchorSec: Int, entries: [(offset: Int, count: Int)]) {
-        if entries.isEmpty || anchorSec <= 0 {
+        if entries.isEmpty {
             if !hasData { return }
             self.anchorSec = 0
             for i in 0..<60 { ring[i] = 0 }
@@ -56,7 +56,7 @@ final class SpeedState {
     }
 
     func total(endingAt now: Int) -> Int {
-        guard hasData, now - anchorSec < 60 else { return 0 }
+        guard hasData, now >= anchorSec, now - anchorSec < 60 else { return 0 }
         var sum = 0
         let lo = max(now - 59, anchorSec - 59)
         let hi = min(now, anchorSec)
@@ -70,7 +70,7 @@ final class SpeedState {
     }
 
     func isActive(at now: Int) -> Bool {
-        hasData && (now - anchorSec) < 60
+        hasData && now >= anchorSec && (now - anchorSec) < 60
     }
 }
 
@@ -103,6 +103,8 @@ final class Tracker: ObservableObject {
 
     var status: String { paused ? "Paused" : listening ? "Tracking" : "Input Monitoring needed" }
 
+    init(store: Store) { db = store }
+
     private init() {
         do { db = try Store(readOnly: true) } catch { problem = error.localizedDescription }
         if Channel.isDashboard {
@@ -127,17 +129,13 @@ final class Tracker: ObservableObject {
 
         speedState.update(anchorSec: value.speedAnchorSec, entries: value.speedEntries)
 
+        // A slow reader may receive the reset and fresh activity in one frame.
+        // Install both before notifying the controller, which may reload immediately.
         if value.reset {
-            pace.removeAll(keepingCapacity: false)
-            liveHours.removeAll(keepingCapacity: false)
             resets += 1
-            onStateChange?()
-            onLiveUpdate?(LiveUpdate(full: true, reset: true, timeChanged: value.timeChanged, hours: [:], pace: [:]))
-            return
+            stateChanged = true
         }
-        if stateChanged { onStateChange?() }
-
-        if value.fullLiveHours {
+        if value.reset || value.fullLiveHours {
             liveHours = value.liveHours
             pace = value.pace
         } else {
@@ -152,12 +150,13 @@ final class Tracker: ObservableObject {
             }
         }
 
+        if stateChanged { onStateChange?() }
         if value.timeChanged { scheduleDay() }
-        if !value.liveHours.isEmpty || !value.pace.isEmpty || value.fullLiveHours || value.timeChanged {
+        if value.reset || !value.liveHours.isEmpty || !value.pace.isEmpty || value.fullLiveHours || value.timeChanged {
             onLiveUpdate?(
                 LiveUpdate(
                     full: value.fullLiveHours,
-                    reset: false,
+                    reset: value.reset,
                     timeChanged: value.timeChanged,
                     hours: value.liveHours,
                     pace: value.pace))
@@ -209,14 +208,9 @@ final class Tracker: ObservableObject {
     func read(from: Int = 0, through: Int = Int.max) throws -> Hours {
         guard let db else { throw StatsError("Stats storage unavailable.") }
         var result = try db.read(from: from, through: through)
-        for (h, row) in liveHours where h >= from && h <= through {
-            if var existing = result[h] {
-                for (k, c) in row { existing[k] = c }
-                result[h] = existing
-            } else {
-                result[h] = row
-            }
-        }
+        // Every cached row started from a full combined baseline. Replacing
+        // the entire hour avoids mixing two snapshots when SQLite commits.
+        for (h, row) in liveHours where h >= from && h <= through { result[h] = row }
         return result
     }
 

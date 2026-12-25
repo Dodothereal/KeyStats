@@ -1,6 +1,6 @@
+import AppKit
 import SwiftUI
 
-struct TestLength: Identifiable { let id: Int }
 struct PracticeScore: Codable, Identifiable {
     var id = UUID()
     var date = Date()
@@ -23,8 +23,8 @@ struct PracticeScore: Codable, Identifiable {
 // flags are needed to allow backspace, and only the final score is persisted.
 struct Practice: View {
     let seconds: Int
-    @Environment(\.dismiss) var dismiss
-    @Environment(\.scenePhase) var phase
+    let windowID: ObjectIdentifier
+    let onDismiss: () -> Void
     @FocusState private var focused: Bool
     @State private var started: Date?
     @State private var elapsed = 0.0
@@ -80,7 +80,8 @@ struct Practice: View {
                     soft)
             }
             HStack {
-                Button(finished ? "Done" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(finished ? "Done" : "Cancel", action: onDismiss)
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
                 if finished {
                     Button("Try again") {
@@ -116,7 +117,19 @@ struct Practice: View {
             results.append(correct)
             return .handled
         }
-        .onChange(of: phase) { _, state in if state != .active { started = nil } else { focused = true } }
+        .onExitCommand(perform: onDismiss)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            started = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { event in
+            if let window = event.object as? NSWindow, ObjectIdentifier(window) == windowID { started = nil }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            focused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { event in
+            if let window = event.object as? NSWindow, ObjectIdentifier(window) == windowID { focused = true }
+        }
         .task(id: started) {
             guard let started else { return }
             while !Task.isCancelled && !finished {

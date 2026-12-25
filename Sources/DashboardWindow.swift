@@ -5,7 +5,7 @@ import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Lightweight Pure-AppKit Controls (0 SwiftUI / 0 AttributeGraph / 0 CoreSVG)
+// MARK: - AppKit controls
 
 private final class FlippedView: NSView {
     override var isFlipped: Bool { true }
@@ -40,6 +40,7 @@ private final class PlyClickButton: NSView {
     var activeBgGray: Double? = nil { didSet { if activeBgGray != oldValue { markRender() } } }
     var activeBorderGray: Double? = nil { didSet { if activeBorderGray != oldValue { markRender() } } }
     var surfaceGray: Double = 19 { didSet { if surfaceGray != oldValue { markRender() } } }
+    var opaqueSurface: Bool = true { didSet { if opaqueSurface != oldValue { layer?.isOpaque = opaqueSurface; markRender() } } }
     var cornerRadius: CGFloat = 6 { didSet { if cornerRadius != oldValue { markRender() } } }
     var horizontalPadding: CGFloat = 0 { didSet { if horizontalPadding != oldValue { markRender() } } }
     var spacing: CGFloat = 6 { didSet { if spacing != oldValue { markRender() } } }
@@ -54,13 +55,46 @@ private final class PlyClickButton: NSView {
     private var renderQueued = false
 
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { opaqueSurface }
     override var isHidden: Bool { didSet { if oldValue && !isHidden { markRender() } } }
+    override var canBecomeKeyView: Bool { onClick != nil && isEnabled && !isHiddenOrHasHiddenAncestor }
+    override var acceptsFirstResponder: Bool { canBecomeKeyView }
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        markRender()
+    }
+
+    override func isAccessibilityElement() -> Bool { onClick != nil || !title.isEmpty }
+    override func accessibilityRole() -> NSAccessibility.Role? { onClick != nil ? .button : .staticText }
+    override func accessibilityTitle() -> String? { !title.isEmpty ? title : super.accessibilityLabel() }
+    override func accessibilityLabel() -> String? { super.accessibilityLabel() ?? (!title.isEmpty ? title : toolTip) }
+    override func isAccessibilityEnabled() -> Bool { isEnabled }
+    override func isAccessibilitySelected() -> Bool { isActive }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let onClick else { return false }
+        onClick()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 48: event.modifierFlags.contains(.shift) ? window?.selectPreviousKeyView(self) : window?.selectNextKeyView(self)
+        case 36, 49, 76: _ = accessibilityPerformPress()
+        default: super.keyDown(with: event)
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.isOpaque = true
+        focusRingType = .exterior
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -68,6 +102,11 @@ private final class PlyClickButton: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil { markRender() } else { layer?.contents = nil }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if window != nil { markRender() }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -147,22 +186,31 @@ private final class PlyClickButton: NSView {
 
     private func renderNow() {
         renderQueued = false
-        guard window != nil, !isHidden, bounds.width > 1, bounds.height > 1 else { return }
+        guard window != nil, !isHiddenOrHasHiddenAncestor, bounds.width > 1, bounds.height > 1 else { return }
         let scale = window?.backingScaleFactor ?? 2.0
         let pw = max(1, Int((bounds.width * scale).rounded()))
         let ph = max(1, Int((bounds.height * scale).rounded()))
-        guard let ctx = CGContext(
-            data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw,
-            space: PlyArt.graySpace, bitmapInfo: 0)
-        else { return }
+        let ctxOpt: CGContext?
+        if opaqueSurface {
+            ctxOpt = CGContext(
+                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw,
+                space: PlyArt.graySpace, bitmapInfo: 0)
+        } else {
+            ctxOpt = CGContext(
+                data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        guard let ctx = ctxOpt else { return }
 
         ctx.translateBy(x: 0, y: CGFloat(ph))
         ctx.scaleBy(x: scale, y: -scale)
         ctx.setShouldAntialias(true)
         ctx.setAllowsFontSmoothing(false)
         ctx.setShouldSmoothFonts(false)
-        ctx.setFillColor(PlyArt.grayCG(surfaceGray))
-        ctx.fill(bounds)
+        if opaqueSurface {
+            ctx.setFillColor(PlyArt.grayCG(surfaceGray))
+            ctx.fill(bounds)
+        }
 
         let bg = isActive ? activeBgGray : (hovered ? (hoverBgGray ?? bgGray) : bgGray)
         if let bg {
@@ -229,7 +277,7 @@ private final class PlyClickButton: NSView {
             CATransaction.setDisableActions(true)
             layer?.contents = img
             layer?.contentsScale = scale
-            layer?.isOpaque = true
+            layer?.isOpaque = opaqueSurface
             CATransaction.commit()
         }
     }
@@ -237,21 +285,60 @@ private final class PlyClickButton: NSView {
 
 private final class PillContainerView: NSView {
     override var isFlipped: Bool { true }
-    private let bgGray: Double
-    private let borderGray: Double
-    private let radius: CGFloat
-    init(bg: Double, border: Double, radius: CGFloat) {
-        self.bgGray = bg
-        self.borderGray = border
-        self.radius = radius
+    private let indicator = CALayer()
+    private var hasPositionedIndicator = false
+    private var lastTargetFrame: CGRect?
+
+    init(bg: Double, border: Double, radius: CGFloat, indicatorBg: Double, indicatorRadius: CGFloat) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = PlyArt.grayCG(bg)
         layer?.borderColor = PlyArt.grayCG(border)
         layer?.borderWidth = 1
         layer?.cornerRadius = radius
+        indicator.backgroundColor = PlyArt.grayCG(indicatorBg)
+        indicator.cornerRadius = indicatorRadius
+        indicator.isHidden = true
+        indicator.zPosition = -1
+        layer?.addSublayer(indicator)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    func moveIndicator(to target: CGRect?, animated: Bool) {
+        guard let target else {
+            lastTargetFrame = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            indicator.isHidden = true
+            CATransaction.commit()
+            return
+        }
+        guard lastTargetFrame != target else { return }
+        lastTargetFrame = target
+        let shouldAnimate = animated && hasPositionedIndicator && !indicator.isHidden
+        let start = indicator.presentation() ?? indicator
+        let origin = start.position
+        let bounds = start.bounds
+        hasPositionedIndicator = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        indicator.isHidden = false
+        indicator.frame = target
+        if shouldAnimate {
+            let motion = CABasicAnimation(keyPath: "position")
+            motion.fromValue = origin
+            let resize = CABasicAnimation(keyPath: "bounds")
+            resize.fromValue = bounds
+            for animation in [motion, resize] {
+                animation.duration = 0.27
+                animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                indicator.add(animation, forKey: animation.keyPath)
+            }
+        } else {
+            indicator.removeAllAnimations()
+        }
+        CATransaction.commit()
+    }
 }
 
 private final class MenuActionBox: NSObject {
@@ -284,7 +371,7 @@ private final class DashboardNSWindow: NSWindow {
     }
 }
 
-// MARK: - App Delegate (Pure AppKit Entry Point — 0 SwiftUI at Startup)
+// MARK: - App delegate
 
 final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controller: DashboardWindowController?
@@ -303,17 +390,35 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         true
     }
 
-    private func setupMainMenu() {
+    func setupMainMenu() {
         let mainMenu = NSMenu()
 
         // App menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Key Stats")
+        let aboutItem = NSMenuItem(title: "What Gets Counted", action: #selector(showAbout(_:)), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Key Stats", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(
+            withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(
+            withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Quit Key Stats", action: #selector(quitAll(_:)), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem)
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
+
+        // File menu (Cmd+W Close Window)
+        let fileItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
 
         // Edit menu (so Copy/Paste/Select All work inside Ranking filter field)
         let editItem = NSMenuItem()
@@ -345,6 +450,15 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         trackingMenu = trackMenu
         mainMenu.addItem(trackItem)
 
+        // Window menu (Cmd+M Minimize, Zoom)
+        let winItem = NSMenuItem()
+        let winMenu = NSMenu(title: "Window")
+        winMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        winItem.submenu = winMenu
+        mainMenu.addItem(winItem)
+        NSApp.windowsMenu = winMenu
+
         NSApp.mainMenu = mainMenu
     }
 
@@ -365,6 +479,7 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
+    @objc private func showAbout(_ sender: Any?) { controller?.presentAbout() }
     @objc private func quitAll(_ sender: Any?) { Channel.shared.send(.quit) }
     @objc private func toggleTracking(_ sender: Any?) { Tracker.shared.toggleTracking() }
     @objc private func enableTracking(_ sender: Any?) { Tracker.shared.enable() }
@@ -373,8 +488,8 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
 
 // MARK: - Main Pure-AppKit Dashboard Window Controller
 
-final class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
-    private let tracker = Tracker.shared
+final class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSPopoverDelegate {
+    private let tracker: Tracker
     private let liveFeed = LiveFeed()
 
     // Persisted preferences (exact same UserDefaults keys as SwiftUI @AppStorage)
@@ -404,6 +519,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private var measure = Metric.presses
     private var graph = Graph.activity
     private var expanded = false
+    private var previousLayout: (expanded: Bool, stats: Bool)?
     private var source = DataSource.mine
     private var days = 1
     private var last: Int?
@@ -450,14 +566,14 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let activityRule = SolidView(41)
     private let breakdownRule = SolidView(41)
 
-    // Toolbar controls (zero NSTextField at startup!)
+    // Toolbar controls
     private let brandLabel = PlyClickButton()
     private let tbDiv1 = SolidView(41)
     private let sourceBtn = PlyClickButton()
     private let dateBtn = PlyClickButton()
     private let prevBtn = PlyClickButton()
     private let nextBtn = PlyClickButton()
-    private let spanPill = PillContainerView(bg: 17, border: 41, radius: 10)
+    private let spanPill = PillContainerView(bg: 17, border: 41, radius: 10, indicatorBg: 39, indicatorRadius: 7)
     private let spanButtons: [PlyClickButton] = [PlyClickButton(), PlyClickButton(), PlyClickButton(), PlyClickButton()]
     private let spanValues = [1, 7, 30, 0]
     private let tbDiv2 = SolidView(41)
@@ -475,7 +591,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     // Instrument area
     private let metricDropBtn = PlyClickButton()
     private let overviewStatsView = OverviewStatsNSView()
-    private let modePill = PillContainerView(bg: 24, border: 41, radius: 11)
+    private let modePill = PillContainerView(bg: 24, border: 41, radius: 11, indicatorBg: 49, indicatorRadius: 8)
     private let modeButtons: [PlyClickButton] = [PlyClickButton(), PlyClickButton(), PlyClickButton()]
     private let keyboardView = KeyboardNSView()
     private let layoutDropBtn = PlyClickButton()
@@ -492,7 +608,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let graphBtns: [PlyClickButton] = [PlyClickButton(), PlyClickButton(), PlyClickButton()]
     private let activityView = ActivityNSView()
 
-    // Ranking area (filterField created lazily ONLY when user clicks Filter -> saves ~6 MB at startup!)
+    // The filter text field is created on demand.
     private let groupDropBtn = PlyClickButton()
     private let filterTriggerBtn = PlyClickButton()
     private var filterField: NSTextField?
@@ -514,14 +630,15 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let handBalanceView = HandBalanceNSView()
     private let breakdownBarsView = BreakdownBarsNSView()
 
-    // Lazy SwiftUI hosts (nil until user clicks Statistics / KeyDetail / Typing test!)
+    // SwiftUI hosts exist only while the matching view is visible.
     private var statsHostView: NSHostingView<AnyView>?
     private var keyDetailHostView: NSHostingView<AnyView>?
     private var keyDetailShownID: Int?
-    private var activePopover: NSPopover?
+    private(set) var activePopover: NSPopover?
     private var showingAlert = false
 
-    init() {
+    init(tracker: Tracker = .shared) {
+        self.tracker = tracker
         let win = DashboardNSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1370, height: 860),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -542,6 +659,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         rootView.wantsLayer = true
         rootView.layer?.backgroundColor = PlyArt.grayCG(17)
         win.contentView = rootView
+        win.autorecalculatesKeyViewLoop = true
 
         buildUI()
         layoutAll()
@@ -565,11 +683,22 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func popoverDidClose(_ notification: Notification) {
+        if (notification.object as? NSPopover) === activePopover {
+            activePopover = nil
+        }
+    }
+
+    func presentAbout() {
+        showAboutSheet()
+    }
+
     func windowDidResize(_ notification: Notification) {
         layoutAll()
     }
 
     func windowWillClose(_ notification: Notification) {
+        Channel.shared.send(.closing)
         tracker.onLiveUpdate = nil
         tracker.onStateChange = nil
         tracker.visible(false)
@@ -577,7 +706,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         imported = [:]
         report = Report()
         reportBase = nil
-        liveFeed.pushReport(Report())
+        liveFeed.currentReport = Report()
         teardownStatsHost()
         teardownKeyDetailHost()
         NSApp.terminate(nil)
@@ -590,6 +719,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         rootView.addSubview(toolbarRule)
         rootView.addSubview(railBg)
         rootView.addSubview(railRule)
+        contentContainer.wantsLayer = true
         rootView.addSubview(contentContainer)
 
         buildToolbar()
@@ -644,8 +774,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             b.fgGray = 167
             b.hoverFgGray = 225
             b.activeFgGray = 240
-            b.activeBgGray = 39
-            b.surfaceGray = 17
+            b.opaqueSurface = false
             b.cornerRadius = 7
             b.horizontalPadding = 10
             let val = spanValues[i]
@@ -745,8 +874,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             b.fgGray = 167
             b.hoverFgGray = 230
             b.activeFgGray = 245
-            b.activeBgGray = 49
-            b.surfaceGray = 24
+            b.opaqueSurface = false
             b.cornerRadius = 8
             b.horizontalPadding = 11
             b.spacing = 6
@@ -762,6 +890,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             guard let self else { return }
             if k == -1 {
                 self.numbers.toggle()
+                self.syncChrome()
                 self.syncViews()
             } else {
                 self.setSelection(self.selection == k ? nil : k)
@@ -800,11 +929,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         configureIconBtn(numericBtn, .number, "Show values on keys", surface: 17) { [weak self] in
             guard let self else { return }
             self.numbers.toggle()
+            self.syncChrome()
             self.syncViews()
         }
         configureIconBtn(numpadBtn, .numpad, "Number pad", surface: 17) { [weak self] in
             guard let self else { return }
             self.pad.toggle()
+            self.syncChrome()
             self.syncViews()
         }
         configureIconBtn(expandBtn, .expand, "Expand or restore keyboard", surface: 17) { [weak self] in
@@ -812,6 +943,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             self.expanded.toggle()
             self.syncChrome()
             self.layoutAll()
+            if !self.expanded { self.syncViews() }
         }
         contentContainer.addSubview(numericBtn)
         contentContainer.addSubview(numpadBtn)
@@ -1084,10 +1216,53 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     // MARK: - Responsive Layout (Exact Match to SwiftUI Geometry)
 
+    private func animateLayoutChange(from keyboardFrame: CGRect) {
+        defer { previousLayout = (expanded, stats) }
+        guard let old = previousLayout, window?.isVisible == true, !reduced else { return }
+        let timing = CAMediaTimingFunction(controlPoints: 0.18, 0.8, 0.29, 1)
+        func move(_ view: NSView, dx: CGFloat = 0, dy: CGFloat = 0, duration: Double = 0.345) {
+            let animation = CABasicAnimation(keyPath: "position")
+            animation.isAdditive = true
+            animation.fromValue = CGPoint(x: dx, y: dy)
+            animation.toValue = CGPoint.zero
+            animation.duration = duration
+            animation.timingFunction = timing
+            view.layer?.add(animation, forKey: "layoutPosition")
+        }
+        if old.stats != stats {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.31
+            contentContainer.layer?.add(fade, forKey: "statistics")
+            move(contentContainer, dy: stats ? 10 : -8, duration: fade.duration)
+        } else if old.expanded != expanded && !stats {
+            let frame = keyboardView.frame
+            guard frame.width > 0, frame.height > 0 else { return }
+            let scale = CABasicAnimation(keyPath: "transform")
+            scale.fromValue = CATransform3DMakeScale(keyboardFrame.width / frame.width,
+                                                     keyboardFrame.height / frame.height, 1)
+            scale.toValue = CATransform3DIdentity
+            scale.duration = 0.345
+            scale.timingFunction = timing
+            keyboardView.layer?.add(scale, forKey: "keyboardSize")
+            move(keyboardView, dx: keyboardFrame.midX - frame.midX, dy: keyboardFrame.midY - frame.midY)
+            if !expanded {
+                move(sidebarBg, dx: sidebarBg.bounds.width)
+                move(sidebarRule, dx: sidebarBg.bounds.width)
+                let chartHeight = contentContainer.bounds.height - activityRule.frame.minY
+                for view in [activityRule, activityView, graphDropBtn, brushChip, activityPeakView] + graphBtns {
+                    move(view, dy: chartHeight)
+                }
+            }
+        }
+    }
+
     private func layoutAll() {
         let W = rootView.bounds.width
         let H = rootView.bounds.height
         guard W > 100, H > 100 else { return }
+        let oldFrame = keyboardView.frame
+        defer { animateLayoutChange(from: oldFrame) }
 
         // Toolbar (63px) + 1px rule
         toolbarBg.frame = CGRect(x: 0, y: 0, width: W, height: 63)
@@ -1126,17 +1301,23 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let modePillH: CGFloat = 39
         modePill.frame = CGRect(x: padH + innerW - modePillW, y: 29 + (70 - modePillH) * 0.5, width: modePillW, height: modePillH)
         var mx: CGFloat = 4
+        var activeModeRect: CGRect?
         for i in 0..<3 {
-            modeButtons[i].frame = CGRect(x: mx, y: 4, width: modeWidths[i], height: 31)
+            let f = CGRect(x: mx, y: 4, width: modeWidths[i], height: 31)
+            modeButtons[i].frame = f
+            if modeButtons[i].isActive { activeModeRect = f }
             mx += modeWidths[i] + 2
         }
+        modePill.moveIndicator(to: activeModeRect, animated: !reduced)
 
         let statsW = max(120, innerW - modePillW - (compact ? 14 : 24))
         metricDropBtn.frame = CGRect(x: padH, y: 29, width: max(80, metricDropBtn.preferredWidth() + 4), height: 18)
         overviewStatsView.frame = CGRect(x: padH, y: 47, width: statsW, height: 52)
-        overviewStatsView.configure(
-            liveFeed: liveFeed, board: board, metric: metric, selection: selection,
-            hasBrush: brush != nil, days: days, compact: compact, reduced: reduced, initial: false)
+        if !stats {
+            overviewStatsView.configure(
+                liveFeed: liveFeed, board: board, metric: metric, selection: selection,
+                hasBrush: brush != nil, days: days, compact: compact, reduced: reduced, initial: false)
+        }
 
         // Instrument footer (height 30px, bottom 17px)
         let footY = instH - 17 - 30
@@ -1302,10 +1483,14 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let pillW = sWidths.reduce(0, +) + 3 + 6
         spanPill.frame = CGRect(x: x, y: midY - 16.5, width: pillW, height: 33)
         var sx: CGFloat = 3
+        var activeSpanRect: CGRect?
         for i in 0..<4 {
-            spanButtons[i].frame = CGRect(x: sx, y: 3, width: sWidths[i], height: 27)
+            let f = CGRect(x: sx, y: 3, width: sWidths[i], height: 27)
+            spanButtons[i].frame = f
+            if spanButtons[i].isActive { activeSpanRect = f }
             sx += sWidths[i] + 1
         }
+        spanPill.moveIndicator(to: activeSpanRect, animated: !reduced)
         x = spanPill.frame.maxX + 18
 
         tbDiv2.frame = CGRect(x: x, y: midY - 8.5, width: 1, height: 17)
@@ -1407,6 +1592,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         railBtns[7].isActive = false
 
         // Instrument header & footer
+        keyboardView.setAccessibilityLabel(
+            "Keyboard \(metric.rawValue.lowercased()). Select keys in the ranking for details.")
         metricDropBtn.title = mode == .chords ? "Shortcuts" : metric.rawValue
         metricDropBtn.trailingGlyph = mode == .chords ? nil : .chevronDown
         metricDropBtn.isEnabled = mode != .chords
@@ -1456,6 +1643,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func syncViews() {
+        syncStatsHostIfVisible()
+        if stats {
+            teardownKeyDetailHost()
+            return
+        }
         let side = max(314, min(500, contentContainer.bounds.width * 0.28))
         let leftW = expanded ? contentContainer.bounds.width : (contentContainer.bounds.width - side)
         let compact = leftW < 850
@@ -1467,14 +1659,14 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             liveFeed: liveFeed, board: board, pad: pad, numeric: numbers, metric: metric,
             hover: hover, selected: selection, targetTilt: mode == .relief ? 1 : 0, group: group,
             pulseEnabled: source == .mine && last == nil && brush == nil, reduced: reduced, initial: false)
-        heatLegendView.configure(liveFeed: liveFeed, metric: metric, pc: pc)
+        if mode != .chords { heatLegendView.configure(liveFeed: liveFeed, metric: metric, pc: pc) }
+        guard !expanded else { return }
         activityPeakView.configure(report: report, liveFeed: liveFeed, metric: metric, hover: activityHover)
         activityView.configure(
             report: report, liveFeed: liveFeed, metric: metric, graph: graph,
             brush: brush, reduced: reduced, initial: false)
         syncRanking()
         syncBreakdown()
-        syncStatsHostIfVisible()
     }
 
     private func syncRanking() {
@@ -1502,8 +1694,14 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             breakdownBarsView.isHidden = true
             let view = KeyDetail(id: k, report: liveFeed.currentReport, board: board, metric: metric) { [weak self] id in
                 guard let self else { return }
+                self.group = "All"
+                self.hover = nil
+                self.brush = nil
                 self.mode = .chords
-                self.setSelection(id)
+                self.selection = id
+                self.recalculate()
+                self.syncChrome()
+                self.layoutAll()
             }
             .foregroundStyle(gray(234)).tint(.white).preferredColorScheme(.dark).font(.ply(size: 13))
             if let host = keyDetailHostView, keyDetailShownID == k {
@@ -1612,10 +1810,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func setMode(_ next: Mode) {
-        let metricBefore = metric
-        if mode == .chords || next == .chords { resetFilters() }
+        guard next != mode else { return }
+        let changesMetric = mode == .chords || next == .chords
         mode = next
-        if metric != metricBefore {
+        if changesMetric {
+            resetFilters()
             recalculate()
         } else {
             syncViews()
@@ -1645,12 +1844,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func setHover(_ id: Int?) {
-        guard hover != id else { return }
+        guard !stats, hover != id else { return }
         hover = id
         keyboardView.configure(
             liveFeed: liveFeed, board: board, pad: pad, numeric: numbers, metric: metric,
             hover: hover, selected: selection, targetTilt: mode == .relief ? 1 : 0, group: group,
             pulseEnabled: source == .mine && last == nil && brush == nil, reduced: reduced, initial: false)
+        guard !expanded else { return }
         rankingListView.configure(
             liveFeed: liveFeed, metric: metric, board: board, group: group, query: query,
             sortByName: sortByName, descending: descending, hover: hover, selection: selection)
@@ -1740,10 +1940,12 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             teardownStatsHost()
             syncChrome()
             layoutAll()
+            syncViews()
         } else if expanded {
             expanded = false
             syncChrome()
             layoutAll()
+            syncViews()
         }
     }
 
@@ -1824,8 +2026,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         if !touchedOtherHour, let base = reportBase, base.excludedHour == liveHour {
             reportRev &+= 1
             nextReport = base.finalize(
-                board: board, metric: metric, key: selection, brush: brush,
-                liveHour: liveHour, liveBucket: inputs[liveHour], revision: reportRev)
+                board: board, liveBucket: inputs[liveHour], revision: reportRev, includeSeries: stats)
         } else {
             reportRev &+= 1
             let s = start
@@ -1835,14 +2036,17 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
                 excludingHour: liveHour)
             reportBase = base
             nextReport = base.finalize(
-                board: board, metric: metric, key: selection, brush: brush,
-                liveHour: liveHour, liveBucket: inputs[liveHour], revision: reportRev)
+                board: board, liveBucket: inputs[liveHour], revision: reportRev, includeSeries: stats)
         }
 
         report = nextReport
-        liveFeed.pushReport(nextReport, liveTick: true)
-        if stats { syncStatsHostIfVisible() }
-        if selection != nil { syncBreakdown() }
+        if stats {
+            liveFeed.currentReport = nextReport
+            syncStatsHostIfVisible()
+        } else {
+            liveFeed.pushReport(nextReport, liveTick: true)
+        }
+        if selection != nil && !expanded && !stats { syncBreakdown() }
     }
 
     private func reload() {
@@ -1876,8 +2080,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
                 excludingHour: liveHour)
             reportBase = base
             built = base.finalize(
-                board: board, metric: metric, key: selection, brush: brush,
-                liveHour: liveHour, liveBucket: inputs[liveHour], revision: reportRev)
+                board: board, liveBucket: inputs[liveHour], revision: reportRev, includeSeries: stats)
         } else {
             reportBase = nil
             var r = Report(
@@ -1886,7 +2089,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             built = r
         }
         report = built
-        liveFeed.pushReport(built, liveTick: false)
+        liveFeed.currentReport = built
         syncViews()
     }
 
@@ -2013,20 +2216,21 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         popMenu(m, below: railBtns[8])
     }
 
-    private func showDatePopover() {
+    func showDatePopover() {
         activePopover?.close()
         let pop = NSPopover()
         pop.behavior = .transient
         pop.appearance = NSAppearance(named: .darkAqua)
-        let vc = DateRangePopoverVC(from: Clock.date(start), to: Clock.date(end)) { [weak self] f, t in
+        pop.delegate = self
+        let vc = DateRangePopoverVC(from: Clock.date(start), to: Clock.date(end)) { [weak self, weak pop] f, t in
             guard let self else { return }
             let d = Clock.hour(t) / 24
             self.setSpan(d - Clock.hour(f) / 24 + 1, until: d)
-            pop.close()
+            pop?.close()
         }
         pop.contentViewController = vc
         pop.show(relativeTo: dateBtn.bounds, of: dateBtn, preferredEdge: .maxY)
-        activePopover = pop
+        activePopover = pop.isShown ? pop : nil
     }
 
     private func showHandInfoPopover() {
@@ -2034,6 +2238,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let pop = NSPopover()
         pop.behavior = .transient
         pop.appearance = NSAppearance(named: .darkAqua)
+        pop.delegate = self
         let vc = NSViewController()
         let box = NSView(frame: CGRect(x: 0, y: 0, width: 254, height: 86))
         let lbl = NSTextField(wrappingLabelWithString: "Estimated from standard touch typing positions. Space is shared between thumbs. Shortcuts use the final key.")
@@ -2044,7 +2249,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         vc.view = box
         pop.contentViewController = vc
         pop.show(relativeTo: handInfoBtn.bounds, of: handInfoBtn, preferredEdge: .maxY)
-        activePopover = pop
+        activePopover = pop.isShown ? pop : nil
     }
 
     private func showAboutSheet() {
@@ -2095,7 +2300,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let done = NSButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
-        let dbox = MenuActionBox { win.endSheet(sheet) }
+        let dbox = MenuActionBox { [weak win, weak sheet] in
+            if let win, let sheet { win.endSheet(sheet) }
+        }
         done.target = dbox
         done.action = #selector(MenuActionBox.run(_:))
         objc_setAssociatedObject(done, "box", dbox, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -2105,10 +2312,15 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         sheet.setContentSize(NSSize(width: 465, height: btnY + 52))
         v.frame = NSRect(origin: .zero, size: sheet.contentView!.bounds.size)
         sheet.contentView = v
-        win.beginSheet(sheet, completionHandler: nil)
+        win.beginSheet(sheet) { [weak sheet] _ in
+            sheet?.contentView = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
     }
 
-    private func showHistorySheet() {
+    func showHistorySheet() {
         guard let win = window else { return }
         let runs = tracker.history()
         let scores = PracticeScore.history
@@ -2129,7 +2341,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let done = NSButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
-        let dbox = MenuActionBox { win.endSheet(sheet) }
+        let dbox = MenuActionBox { [weak win, weak sheet] in
+            if let win, let sheet { win.endSheet(sheet) }
+        }
         done.target = dbox
         done.action = #selector(MenuActionBox.run(_:))
         objc_setAssociatedObject(done, "box", dbox, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -2145,80 +2359,37 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             sheet.setContentSize(NSSize(width: 620, height: 118))
             v.frame = NSRect(x: 0, y: 0, width: 620, height: 118)
         } else {
-            let scroll = NSScrollView(frame: CGRect(x: 26, y: 64, width: 568, height: 270))
-            scroll.hasVerticalScroller = true
-            scroll.drawsBackground = false
-            let doc = FlippedView(frame: CGRect(x: 0, y: 0, width: 568, height: 270))
-            let df = DateFormatter()
-            df.dateStyle = .medium
-            df.timeStyle = .short
-            var ry: CGFloat = 0
-
-            func addLine(_ cols: [(String, CGFloat, NSTextAlignment, Double)]) {
-                var cx: CGFloat = 0
-                for (txt, w, al, g) in cols {
-                    let l = NSTextField(labelWithString: txt)
-                    l.font = PlyArt.nsFont(size: 13)
-                    l.textColor = PlyArt.grayNS(g)
-                    l.alignment = al
-                    l.frame = CGRect(x: cx, y: ry, width: w, height: 22)
-                    doc.addSubview(l)
-                    cx += w
-                }
-                ry += 26
-            }
-
-            for sc in scores {
-                addLine([
-                    (df.string(from: sc.date), 200, .left, 234),
-                    ("\(sc.seconds)s test", 110, .left, 234),
-                    ("\(sc.wpm) WPM", 120, .right, 234),
-                    ("\(sc.accuracy)% accuracy", 130, .right, 234),
-                ])
-            }
-            if !scores.isEmpty && !runs.isEmpty {
-                let sep = SolidView(45)
-                sep.frame = CGRect(x: 0, y: ry + 4, width: 560, height: 1)
-                doc.addSubview(sep)
-                ry += 14
-            }
-            if !runs.isEmpty {
-                addLine([
-                    ("Session", 200, .left, 167),
-                    ("Time", 90, .right, 167),
-                    ("Presses", 90, .right, 167),
-                    ("Peak / s", 90, .right, 167),
-                    ("Keys / min", 90, .right, 167),
-                ])
-                for r in runs {
-                    addLine([
-                        (df.string(from: r.date), 200, .left, 234),
-                        (duration(Int(r.seconds * 1000)), 90, .right, 234),
-                        ("\(r.count)", 90, .right, 234),
-                        ("\(r.peak)", 90, .right, 234),
-                        ("\(r.rate)", 90, .right, 234),
-                    ])
-                }
-            }
-            doc.frame = CGRect(x: 0, y: 0, width: 568, height: max(270, ry))
-            scroll.documentView = doc
-            v.addSubview(scroll)
+            let list = HistoryListNSView(scores: scores, runs: runs)
+            list.frame = CGRect(x: 26, y: 64, width: 568, height: 270)
+            v.addSubview(list)
         }
 
         sheet.contentView = v
-        win.beginSheet(sheet, completionHandler: nil)
+        win.beginSheet(sheet) { [weak sheet] _ in
+            sheet?.contentView = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
     }
 
-    private func showPracticeSheet(seconds: Int) {
-        guard let win = window else { return }
+    func showPracticeSheet(seconds: Int) {
+        guard let win = window, win.attachedSheet == nil else { return }
         PlyArt.registerFont()
-        let hc = NSHostingController(
-            rootView: Practice(seconds: seconds)
-                .preferredColorScheme(.dark).foregroundStyle(gray(234)).tint(.white))
-        let sheet = NSWindow(contentViewController: hc)
-        sheet.styleMask = [.titled]
+        let sheet = DashboardNSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 260),
+            styleMask: [.titled], backing: .buffered, defer: false)
         sheet.appearance = NSAppearance(named: .darkAqua)
-        win.beginSheet(sheet) { _ in
+        let dismiss = { [weak win, weak sheet] in
+            if let win, let sheet, sheet.sheetParent === win { win.endSheet(sheet) }
+        }
+        sheet.onEscape = dismiss
+        let hc = NSHostingController(
+            rootView: Practice(seconds: seconds, windowID: ObjectIdentifier(sheet), onDismiss: dismiss)
+            .preferredColorScheme(.dark).foregroundStyle(gray(234)).tint(.white))
+        sheet.contentViewController = hc
+        win.beginSheet(sheet) { [weak sheet] _ in
+            sheet?.contentViewController = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 malloc_zone_pressure_relief(nil, 0)
             }

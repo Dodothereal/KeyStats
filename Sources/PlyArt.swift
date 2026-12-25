@@ -14,10 +14,9 @@ extension Font {
 
 /// Direct callback hub for 4 Hz live updates so custom MonochromeLayerViews repaint
 /// directly without invalidating any outer view tree.
-final class LiveFeed: ObservableObject {
+final class LiveFeed {
     private var nextToken = 1
     private var reportListeners = [Int: (Report, Bool) -> Void]()
-    private var speedListeners = [Int: () -> Void]()
 
     var currentReport = Report()
 
@@ -38,27 +37,33 @@ final class LiveFeed: ObservableObject {
         for fn in reportListeners.values { fn(report, liveTick) }
     }
 
-    @discardableResult
-    func addSpeedListener(_ fn: @escaping () -> Void) -> Int {
-        let id = nextToken
-        nextToken += 1
-        speedListeners[id] = fn
-        return id
+}
+
+/// A virtual control for a drawn item. Constructed only when assistive
+/// technology asks for the visible children, never on a live update.
+final class CanvasAction: NSAccessibilityElement {
+    private let onPress: () -> Void
+
+    init(parent: NSView, frame: CGRect, label: String, selected: Bool = false, onPress: @escaping () -> Void) {
+        self.onPress = onPress
+        super.init()
+        setAccessibilityParent(parent)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(label)
+        setAccessibilitySelected(selected)
+        if let window = parent.window {
+            setAccessibilityFrame(window.convertToScreen(parent.convert(frame.intersection(parent.bounds), to: nil)))
+        }
     }
 
-    func removeSpeedListener(_ id: Int) {
-        speedListeners.removeValue(forKey: id)
-    }
-
-    func pushSpeed() {
-        for fn in speedListeners.values { fn() }
+    override func accessibilityPerformPress() -> Bool {
+        onPress()
+        return true
     }
 }
 
-/// Ultra-lean monochrome (1 byte/pixel L008 IOSurface) layer-backed view.
-/// Draws directly into a single zero-copy 8-bit grayscale IOSurface handed straight to WindowServer's
-/// Metal compositor, eliminating multi-buffered RGBA16F IOSurfaces, CA::CG::AccelRenderer Metal
-/// pipelines, and per-frame CGImage / CA::Render::copy_image memory copies.
+/// Draw into one grayscale IOSurface per visible canvas. Dirty rectangles and
+/// background copies must cover exactly the same complete device pixels.
 class MonochromeLayerView: NSView {
     private var surface: IOSurfaceRef?
     private var surfaceW = 0
@@ -71,15 +76,16 @@ class MonochromeLayerView: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
-    override var isHidden: Bool {
-        didSet {
-            if isHidden {
-                releaseBitmap()
-            } else if oldValue {
-                markFullRedraw()
-            }
-        }
+    override func viewDidHide() {
+        super.viewDidHide()
+        releaseBitmap()
     }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        markFullRedraw()
+    }
+
     var backgroundGray: Double { 17.0 }
 
     override init(frame frameRect: NSRect) {
@@ -99,12 +105,25 @@ class MonochromeLayerView: NSView {
         }
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if window != nil {
+            let newScale = window?.backingScaleFactor ?? 2.0
+            if newScale != surfaceScale {
+                releaseBitmap()
+                markFullRedraw()
+            }
+        }
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
+        guard frame.size != newSize else { return }
         super.setFrameSize(newSize)
         markFullRedraw()
     }
 
     func releaseBitmap() {
+        fullRedrawPending = true
         surface = nil
         surfaceW = 0
         surfaceH = 0
@@ -146,11 +165,15 @@ class MonochromeLayerView: NSView {
     }
 
     private func scheduleRender() {
-        guard !renderScheduled, window != nil else { return }
+        guard !renderScheduled, window != nil, !isHiddenOrHasHiddenAncestor else { return }
         renderScheduled = true
         DispatchQueue.main.async { [weak self] in
             self?.renderNowIfNeeded()
         }
+    }
+
+    func drawingRects(_ aligned: [CGRect], width: Int, height: Int, scale: CGFloat) -> [CGRect] {
+        aligned
     }
 
     /// Optional fast-path background prefill directly in raw IOSurface bytes (returns true if handled).
@@ -162,19 +185,25 @@ class MonochromeLayerView: NSView {
 
     func renderNowIfNeeded() {
         renderScheduled = false
-        guard window != nil, !isHidden, bounds.width > 1, bounds.height > 1 else { return }
-        let scale = window?.backingScaleFactor ?? 2.0
+        guard window != nil, !isHiddenOrHasHiddenAncestor, bounds.width > 1, bounds.height > 1 else {
+            if isHiddenOrHasHiddenAncestor { releaseBitmap() }
+            return
+        }
+        render(at: window?.backingScaleFactor ?? 2.0)
+    }
+
+    func render(at scale: CGFloat) {
         let pw = max(1, Int((bounds.width * scale).rounded()))
         let ph = max(1, Int((bounds.height * scale).rounded()))
-        let bpr = (pw + 63) & ~63
+        let reqBPR = (pw + 63) & ~63
 
-        if surface == nil || pw != surfaceW || ph != surfaceH || bpr != surfaceBPR || scale != surfaceScale {
+        if surface == nil || pw != surfaceW || ph != surfaceH || scale != surfaceScale {
             let props: [CFString: Any] = [
                 kIOSurfaceWidth: pw,
                 kIOSurfaceHeight: ph,
                 kIOSurfaceBytesPerElement: 1,
-                kIOSurfaceBytesPerRow: bpr,
-                kIOSurfaceAllocSize: bpr * ph,
+                kIOSurfaceBytesPerRow: reqBPR,
+                kIOSurfaceAllocSize: reqBPR * ph,
                 kIOSurfacePixelFormat: UInt32(0x4C303038), // 'L008' 1-byte/px grayscale
             ]
             if let s = IOSurfaceCreate(props as CFDictionary) {
@@ -184,7 +213,7 @@ class MonochromeLayerView: NSView {
                 surface = s
                 surfaceW = pw
                 surfaceH = ph
-                surfaceBPR = bpr
+                surfaceBPR = IOSurfaceGetBytesPerRow(s)
                 surfaceScale = scale
                 fullRedrawPending = true
             } else {
@@ -193,44 +222,77 @@ class MonochromeLayerView: NSView {
         }
 
         guard let surf = surface else { return }
-        let rects: [CGRect]
+        let bpr = surfaceBPR > 0 ? surfaceBPR : IOSurfaceGetBytesPerRow(surf)
+        let rawRects: [CGRect]
         if fullRedrawPending {
-            rects = [bounds]
+            rawRects = [bounds]
         } else {
-            rects = dirtyRects.compactMap {
+            rawRects = dirtyRects.compactMap {
                 let c = $0.intersection(bounds)
                 return c.isEmpty ? nil : c
             }
         }
-        fullRedrawPending = false
-        dirtyRects.removeAll(keepingCapacity: true)
-        guard !rects.isEmpty else { return }
+        guard !rawRects.isEmpty else {
+            fullRedrawPending = false
+            dirtyRects.removeAll(keepingCapacity: true)
+            return
+        }
 
-        IOSurfaceLock(surf, [], nil)
+        // Convert dirty rects to outward-aligned device-pixel bounds ONCE so raw byte prefill,
+        // Core Graphics clipping, and foreground culling operate on identical device pixels.
+        var alignedRects = [CGRect]()
+        alignedRects.reserveCapacity(rawRects.count)
+        for r in rawRects {
+            let x0 = max(0, Int(floor(r.minX * scale)))
+            let y0 = max(0, Int(floor(r.minY * scale)))
+            let x1 = min(pw, Int(ceil(r.maxX * scale)))
+            let y1 = min(ph, Int(ceil(r.maxY * scale)))
+            guard x1 > x0, y1 > y0 else { continue }
+            let snapped = CGRect(
+                x: CGFloat(x0) / scale,
+                y: CGFloat(y0) / scale,
+                width: CGFloat(x1 - x0) / scale,
+                height: CGFloat(y1 - y0) / scale)
+            alignedRects.append(snapped)
+        }
+        guard !alignedRects.isEmpty else {
+            fullRedrawPending = false
+            dirtyRects.removeAll(keepingCapacity: true)
+            return
+        }
+
+        guard IOSurfaceLock(surf, [], nil) == kIOReturnSuccess else { return }
         let base = IOSurfaceGetBaseAddress(surf)
-        if let ctx = CGContext(
-            data: base, width: pw, height: ph,
-            bitsPerComponent: 8, bytesPerRow: bpr,
-            space: PlyArt.graySpace, bitmapInfo: 0)
-        {
+        // Each clip gets an independent graphics state, including Core Graphics'
+        // gradient sampling state. Otherwise the result depends on earlier clips.
+        for rect in drawingRects(alignedRects, width: pw, height: ph, scale: scale) {
+            guard let ctx = CGContext(
+                data: base, width: pw, height: ph,
+                bitsPerComponent: 8, bytesPerRow: bpr,
+                space: PlyArt.graySpace, bitmapInfo: 0)
+            else {
+                IOSurfaceUnlock(surf, [], nil)
+                return
+            }
             ctx.translateBy(x: 0, y: CGFloat(ph))
             ctx.scaleBy(x: scale, y: -scale)
             ctx.setShouldAntialias(true)
             ctx.setAllowsFontSmoothing(false)
             ctx.setShouldSmoothFonts(false)
-            for rect in rects {
-                ctx.saveGState()
-                ctx.clip(to: rect)
-                if !prefillSurfaceRect(base: base, bpr: bpr, pw: pw, ph: ph, rect: rect, scale: scale) {
-                    ctx.setFillColor(PlyArt.grayCG(backgroundGray))
-                    ctx.fill(rect)
-                }
-                drawMonochrome(in: ctx, dirtyRect: rect, scale: scale)
-                ctx.restoreGState()
+            ctx.clip(to: rect)
+            if !prefillSurfaceRect(base: base, bpr: bpr, pw: pw, ph: ph, rect: rect, scale: scale) {
+                ctx.setFillColor(PlyArt.grayCG(backgroundGray))
+                ctx.fill(rect)
             }
+            drawMonochrome(in: ctx, dirtyRect: rect, scale: scale)
+            ctx.flush()
         }
-        IOSurfaceUnlock(surf, [], nil)
-
+        guard IOSurfaceUnlock(surf, [], nil) == kIOReturnSuccess else {
+            releaseBitmap()
+            return
+        }
+        fullRedrawPending = false
+        dirtyRects.removeAll(keepingCapacity: true)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.contents = nil
@@ -248,7 +310,7 @@ enum PlyArt {
     static let graySpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2) ?? CGColorSpaceCreateDeviceGray()
     static let graySpacePlist: CFPropertyList? = graySpace.copyPropertyList()
 
-    // Pre-allocated 256-entry opaque grayscale CGColor LUT (zero per-draw allocations & zero ColorSync overhead).
+    // Share opaque grayscale colors across draws.
     static let grayTable: [CGColor] = (0...255).map { i in
         CGColor(colorSpace: graySpace, components: [CGFloat(i) / 255.0, 1.0])!
     }
@@ -259,8 +321,7 @@ enum PlyArt {
         return c
     }()
 
-    // Direct CGFont loaded from Geist.ttf without invoking CTFontManagerRegisterFontsForURL
-    // (saves ~3 MB by avoiding system fontd XPC / FontRegistry catalog materialization at launch).
+    // Load the Core Graphics font directly. Register it only for hosted SwiftUI views.
     private static let geistCGFont: CGFont? = {
         guard let url = Bundle.main.url(forResource: "Geist", withExtension: "ttf"),
             let data = try? Data(contentsOf: url, options: .mappedIfSafe),
@@ -371,7 +432,9 @@ enum PlyArt {
         let minimum: CGFloat
         let alpha: CGFloat
 
-        init(_ data: [Double]) {
+        init?(_ data: [Double]) {
+            guard data.count >= 3, data.allSatisfy({ $0.isFinite && abs($0) <= 1_000_000 }),
+                data[0] >= 0, data[1] >= 0, (0...1).contains(data[2]) else { return nil }
             stroke = CGFloat(data[0])
             minimum = CGFloat(data[1])
             alpha = CGFloat(data[2])
@@ -388,23 +451,21 @@ enum PlyArt {
                 let mode = data[i]
                 i += 1
                 switch mode {
-                case 0:
-                    if i + 1 < count { p.move(to: point()) }
-                case 1:
-                    if i + 1 < count { p.addLine(to: point()) }
+                case 0, 1:
+                    guard i + 1 < count else { return nil }
+                    if mode == 0 { p.move(to: point()) } else { p.addLine(to: point()) }
                 case 2:
-                    if i + 3 < count {
-                        let c = point()
-                        p.addQuadCurve(to: point(), control: c)
-                    }
+                    guard i + 3 < count else { return nil }
+                    let c = point()
+                    p.addQuadCurve(to: point(), control: c)
                 case 3:
-                    if i + 5 < count {
-                        let a = point()
-                        let b = point()
-                        p.addCurve(to: point(), control1: a, control2: b)
-                    }
-                default:
+                    guard i + 5 < count else { return nil }
+                    let a = point()
+                    let b = point()
+                    p.addCurve(to: point(), control1: a, control2: b)
+                case 4:
                     p.closeSubpath()
+                default: return nil
                 }
             }
             path = p.copy() ?? p
@@ -441,186 +502,54 @@ enum PlyArt {
         }
     }
 
-    // Lazily stream ONLY the currently visible (layout, compact) slice from Legends.json
-    // using a zero-Foundation UTF-8 byte scanner (0 NSNumber/NSArray/NSDictionary allocations,
-    // 0 Malloc Small fragmentation, ~1/8th the memory of loading all 8 slices).
+    // JSONDecoder indexes the outer object. Only materialize the plates for
+    // the selected layout and size, plus the old layout during a transition.
     private static var loadedPrefix = ""
     private static var loadedPlates = [String: LegendPlate]()
     private static var transitionPrefix = ""
     private static var transitionPlates = [String: LegendPlate]()
 
     private static func loadSlice(_ prefix: String) -> [String: LegendPlate] {
-        var out = [String: LegendPlate]()
         guard let url = Bundle.main.url(forResource: "Legends", withExtension: "json"),
             let data = try? Data(contentsOf: url, options: .mappedIfSafe)
-        else { return out }
-        out.reserveCapacity(80)
-        let prefixBytes = Array(prefix.utf8)
+        else { return [:] }
+        return parseLegendsSlice(data, prefix: prefix)
+    }
 
-        data.withUnsafeBytes { raw in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let n = raw.count
-            var i = 0
+    private struct PlateRecord: Decodable {
+        let width, height: Double
+        let marks: [[Double]]
+    }
 
-            @inline(__always)
-            func skipWS() {
-                while i < n && (ptr[i] == 32 || ptr[i] == 9 || ptr[i] == 10 || ptr[i] == 13) { i += 1 }
-            }
+    private struct PlateKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
 
-            @inline(__always)
-            func readStringBounds() -> (Int, Int)? {
-                skipWS()
-                guard i < n && ptr[i] == 34 else { return nil } // '"'
-                i += 1
-                let start = i
-                while i < n && ptr[i] != 34 {
-                    if ptr[i] == 92 { i += 2 } else { i += 1 }
-                }
-                let end = i
-                if i < n { i += 1 }
-                return (start, end)
-            }
+    private struct LegendSlice: Decodable {
+        static let prefix = CodingUserInfoKey(rawValue: "layout")!
+        var plates = [String: LegendPlate]()
 
-            func skipObject() {
-                skipWS()
-                guard i < n && ptr[i] == 123 else { return } // '{'
-                var depth = 0
-                while i < n {
-                    let b = ptr[i]
-                    i += 1
-                    if b == 123 { depth += 1 }
-                    else if b == 125 {
-                        depth -= 1
-                        if depth == 0 { return }
-                    } else if b == 34 {
-                        while i < n && ptr[i] != 34 {
-                            if ptr[i] == 92 { i += 2 } else { i += 1 }
-                        }
-                        if i < n { i += 1 }
-                    }
-                }
-            }
-
-            @inline(__always)
-            func readDouble() -> Double {
-                skipWS()
-                var neg = false
-                if i < n && ptr[i] == 45 { neg = true; i += 1 } // '-'
-                var intPart: Double = 0
-                while i < n && ptr[i] >= 48 && ptr[i] <= 57 {
-                    intPart = intPart * 10 + Double(ptr[i] - 48)
-                    i += 1
-                }
-                if i < n && ptr[i] == 46 { // '.'
-                    i += 1
-                    var frac: Double = 0
-                    var div: Double = 1
-                    while i < n && ptr[i] >= 48 && ptr[i] <= 57 {
-                        frac = frac * 10 + Double(ptr[i] - 48)
-                        div *= 10
-                        i += 1
-                    }
-                    intPart += frac / div
-                }
-                if i < n && (ptr[i] == 101 || ptr[i] == 69) { // 'e'/'E'
-                    i += 1
-                    var eneg = false
-                    if i < n && (ptr[i] == 45 || ptr[i] == 43) {
-                        eneg = ptr[i] == 45
-                        i += 1
-                    }
-                    var exp = 0
-                    while i < n && ptr[i] >= 48 && ptr[i] <= 57 {
-                        exp = exp * 10 + Int(ptr[i] - 48)
-                        i += 1
-                    }
-                    intPart *= pow(10.0, Double(eneg ? -exp : exp))
-                }
-                return neg ? -intPart : intPart
-            }
-
-            var scratchNums = [Double]()
-            scratchNums.reserveCapacity(256)
-
-            skipWS()
-            guard i < n && ptr[i] == 123 else { return } // '{'
-            i += 1
-
-            while i < n {
-                skipWS()
-                if i < n && ptr[i] == 125 { break } // '}'
-                if i < n && ptr[i] == 44 { i += 1; continue } // ','
-                guard let (ks, ke) = readStringBounds() else { break }
-                skipWS()
-                if i < n && ptr[i] == 58 { i += 1 } // ':'
-
-                // Check prefix match directly in bytes without allocating a String!
-                let klen = ke - ks
-                var matches = klen >= prefixBytes.count
-                if matches {
-                    for p in 0..<prefixBytes.count {
-                        if ptr[ks + p] != prefixBytes[p] { matches = false; break }
-                    }
-                }
-                if !matches {
-                    skipObject()
-                    continue
-                }
-
-                let code = String(decoding: UnsafeBufferPointer(start: ptr + ks + prefixBytes.count, count: klen - prefixBytes.count), as: UTF8.self)
-                skipWS()
-                guard i < n && ptr[i] == 123 else { break }
-                i += 1
-
-                var w: Double = 874
-                var h: Double = 850
-                var marks = [Mark]()
-
-                while i < n {
-                    skipWS()
-                    if i < n && ptr[i] == 125 { i += 1; break }
-                    if i < n && ptr[i] == 44 { i += 1; continue }
-                    guard let (fs, fe) = readStringBounds() else { break }
-                    skipWS()
-                    if i < n && ptr[i] == 58 { i += 1 }
-                    let flen = fe - fs
-                    if flen == 5 && ptr[fs] == 119 { // "width"
-                        w = readDouble()
-                    } else if flen == 6 && ptr[fs] == 104 { // "height"
-                        h = readDouble()
-                    } else if flen == 5 && ptr[fs] == 109 { // "marks"
-                        skipWS()
-                        if i < n && ptr[i] == 91 { // '['
-                            i += 1
-                            while i < n {
-                                skipWS()
-                                if i < n && ptr[i] == 93 { i += 1; break } // ']'
-                                if i < n && ptr[i] == 44 { i += 1; continue }
-                                if i < n && ptr[i] == 91 {
-                                    i += 1
-                                    scratchNums.removeAll(keepingCapacity: true)
-                                    while i < n {
-                                        skipWS()
-                                        if i < n && ptr[i] == 93 { i += 1; break }
-                                        if i < n && ptr[i] == 44 { i += 1; continue }
-                                        scratchNums.append(readDouble())
-                                    }
-                                    if scratchNums.count >= 3 {
-                                        marks.append(Mark(scratchNums))
-                                    }
-                                } else {
-                                    i += 1
-                                }
-                            }
-                        }
-                    } else {
-                        _ = readDouble()
-                    }
-                }
-                out[code] = LegendPlate(width: CGFloat(w), height: CGFloat(h), marks: marks)
+        init(from decoder: Decoder) throws {
+            let entries = try decoder.container(keyedBy: PlateKey.self)
+            guard let prefix = decoder.userInfo[Self.prefix] as? String else { return }
+            for key in entries.allKeys where key.stringValue.hasPrefix(prefix) {
+                let record = try entries.decode(PlateRecord.self, forKey: key)
+                let marks = record.marks.compactMap(Mark.init)
+                guard (1...1_000_000).contains(record.width), (1...1_000_000).contains(record.height),
+                    marks.count == record.marks.count else { throw StatsError("Invalid keyboard legend.") }
+                let code = String(key.stringValue.dropFirst(prefix.count))
+                plates[code] = LegendPlate(width: record.width, height: record.height, marks: marks)
             }
         }
-        return out
+    }
+
+    static func parseLegendsSlice(_ data: Data, prefix: String) -> [String: LegendPlate] {
+        let decoder = JSONDecoder()
+        decoder.userInfo[LegendSlice.prefix] = prefix
+        return (try? decoder.decode(LegendSlice.self, from: data))?.plates ?? [:]
     }
 
     static func releaseTransitionPlates() {
@@ -659,8 +588,7 @@ enum PlyArt {
     }
 }
 
-/// Crisp monochrome CoreGraphics vector icons used by the AppKit dashboard chrome,
-/// completely eliminating ~2 MB of CoreSVG / SF Symbols DOM memory on startup.
+/// Monochrome Core Graphics icons for the AppKit controls.
 enum PlyIcons {
     enum Glyph: String {
         case keyboard, chartBar, command, timer, repeatIcon, clock, grid3x3, hand, textCursor, info
@@ -920,25 +848,21 @@ extension Animation {
     static func ply(_ seconds: Double) -> Animation { Animation(PlyEase(duration: seconds)) }
 }
 
-/// Zero-leak numeric readout rendered cleanly without SwiftUI numericText glyph-cache growth.
 struct RollingValue: View {
     let value: Int
     let metric: Metric
-    var fontSize: CGFloat = 30
-    var axis: Int = 500
-    var tracking: CGFloat = -1.3
-    var bgGray: Double = 17
-    var fgGray: Double = 234
     @Environment(\.accessibilityReduceMotion) var reduced
 
     var body: some View {
         Text(metric.format(value))
-            .font(.ply(size: fontSize, axis: axis))
+            .font(.ply(size: 30, axis: 500))
             .monospacedDigit()
-            .tracking(tracking)
-            .foregroundStyle(gray(fgGray))
+            .tracking(-1.3)
+            .foregroundStyle(gray(234))
             .lineLimit(1)
             .minimumScaleFactor(0.55)
+            .contentTransition(reduced ? .identity : .numericText(value: Double(value)))
+            .animation(reduced ? nil : .timingCurve(0.18, 0.8, 0.29, 1, duration: 0.36), value: value)
     }
 }
 

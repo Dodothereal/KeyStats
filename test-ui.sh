@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+[[ -d "$sdk" ]] || sdk="$(xcrun --show-sdk-path)"
+mkdir -p .build
+work="$(mktemp -d "$PWD/.build/ui.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+export TMPDIR="$work"
+app="$work/KeyStatsUITests.app/Contents"
+mkdir -p "$app/MacOS" "$app/Resources" "$work/home"
+cp Resources/* "$app/Resources/"
+cp Info.plist "$app/Info.plist"
+plutil -replace CFBundleExecutable -string KeyStatsUITests "$app/Info.plist"
+plutil -replace CFBundleIdentifier -string app.devved.keystats.uitests "$app/Info.plist"
+sources=()
+for f in Sources/*.swift; do
+    [[ "$f" == Sources/KeyStats.swift ]] || sources+=("$f")
+done
+xcrun swiftc -sdk "$sdk" -target arm64-apple-macos15.0 -swift-version 5 -parse-as-library \
+    -whole-module-optimization -Onone "${sources[@]}" Tests/Rendering.swift Tests/Windows.swift -o "$app/MacOS/KeyStatsUITests"
+HOME="$work/home" CFFIXED_USER_HOME="$work/home" "$app/MacOS/KeyStatsUITests" "$@"

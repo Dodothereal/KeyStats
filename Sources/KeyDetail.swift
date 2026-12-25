@@ -23,7 +23,7 @@ struct KeyDetail: View {
         var bestPresses = -1
         for (k, v) in report.bucket where k >= 128 {
             let match = modMask != 0 ? (((k >> 7) & modMask) != 0) : ((k & 127) == id)
-            if match && v.presses > bestPresses {
+            if match && (v.presses > bestPresses || (v.presses == bestPresses && k < (bestKey ?? .max))) {
                 bestPresses = v.presses
                 bestKey = k
             }
@@ -146,6 +146,13 @@ private final class SwitchNSView: MonochromeLayerView {
         if window == nil { stopDisplayLink() }
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        travel = 0
+        animating = false
+        stopDisplayLink()
+    }
+
     func apply(id: Int, glyph: String, holdSeconds: Double, cycle: Int, reduced: Bool, initial: Bool) {
         let changed = id != keyId || glyph != self.glyph
         self.keyId = id
@@ -171,7 +178,7 @@ private final class SwitchNSView: MonochromeLayerView {
     }
 
     private func startDisplayLink() {
-        guard window != nil else { return }
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return }
         if displayLink == nil {
             let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
             link.add(to: .main, forMode: .common)

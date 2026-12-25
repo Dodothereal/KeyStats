@@ -138,6 +138,10 @@ final class ActivityPeakReadoutNSView: MonochromeLayerView {
     private var hover: Int?
     private var currentText = ""
 
+    override func isAccessibilityElement() -> Bool { !currentText.isEmpty }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? { currentText }
+
     override var backgroundGray: Double { 17.0 }
 
     deinit {
@@ -148,8 +152,10 @@ final class ActivityPeakReadoutNSView: MonochromeLayerView {
         if self.feed !== liveFeed {
             if let id = listenerId { self.feed?.removeReportListener(id) }
             self.feed = liveFeed
-            self.listenerId = liveFeed?.addReportListener { [weak self] r, _ in
-                self?.update(report: r)
+            self.listenerId = liveFeed?.addReportListener { [weak self] r, liveTick in
+                guard let self else { return }
+                if liveTick && self.isHiddenOrHasHiddenAncestor { return }
+                self.update(report: r)
             }
         }
         self.metric = metric
@@ -256,6 +262,24 @@ final class ActivityNSView: MonochromeLayerView {
         trackingArea = area
     }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "\(graph.rawValue), \(metric.rawValue). Select a period." }
+    override func accessibilityChildren() -> [Any]? {
+        guard window != nil, !bars.isEmpty else { return [] }
+        let cols = graph == .week ? 24 : bars.count
+        let w = max(1, bounds.width - 43) / CGFloat(cols)
+        let h = max(1, bounds.height - 38) / (graph == .week ? 7 : 1)
+        return bars.indices.map { index in
+            let region = CGRect(x: 39 + CGFloat(index % cols) * w, y: 6 + CGFloat(index / cols) * h,
+                                width: w, height: h)
+            let label = "\(plot.title(index)), \(metric.format(bars[index]))"
+            return CanvasAction(parent: self, frame: region, label: label, selected: brush?.contains(index) == true) {
+                [weak self] in self?.onBrush?(index...index)
+            }
+        }
+    }
+
     private func index(at p: CGPoint) -> Int {
         let week = plot.graph == .week
         let n = week ? 24 : max(1, plot.count)
@@ -338,6 +362,7 @@ final class ActivityNSView: MonochromeLayerView {
         bars: [Int], plot: Plot, metric: Metric, graph: Graph,
         brush: ClosedRange<Int>?, reduced: Bool, initial: Bool, liveTick: Bool
     ) {
+        if liveTick && isHiddenOrHasHiddenAncestor { return }
         let peak = bars.max() ?? 0
         let graphChanged = plot.graph != self.plot.graph
         let barsChanged = bars != self.bars
@@ -377,30 +402,22 @@ final class ActivityNSView: MonochromeLayerView {
             self.brush = brush
 
             if liveTick && !graphChanged && !metaChanged && prevBars.count == bars.count {
-                // Live typing tick: skip 60fps CADisplayLink and only redraw if visual bar geometry changed.
-                self.oldBars = bars
-                self.oldMatrix = plot.graph == .week
-                self.animating = false
+                let wasAnimating = animating
+                oldBars = bars
+                oldMatrix = plot.graph == .week
+                animating = false
                 stopDisplayLink()
-
-                let h = max(1.0, Double(bounds.height) - 38)
-                if oldCeil != newCeil || (oldPeak == 0) != (peak == 0) {
+                if wasAnimating || oldCeil != newCeil || (oldPeak != peak && (oldMatrix || oldPeak == 0 || peak == 0)) {
                     markFullRedraw()
                 } else {
-                    let matrix = plot.graph == .week
-                    var changed = false
-                    for i in 0..<bars.count where bars[i] != prevBars[i] {
-                        if matrix {
-                            let s0 = Int((pow(Double(prevBars[i]) / Double(max(1, oldPeak)), 0.53) * 179).rounded())
-                            let s1 = Int((pow(Double(bars[i]) / Double(max(1, peak)), 0.53) * 179).rounded())
-                            if s0 != s1 { changed = true; break }
-                        } else {
-                            let h0 = Int((h * Double(prevBars[i]) / newCeil).rounded())
-                            let h1 = Int((h * Double(bars[i]) / newCeil).rounded())
-                            if h0 != h1 || (prevBars[i] == 0) != (bars[i] == 0) { changed = true; break }
-                        }
+                    // A subpixel height or color change can affect antialiased
+                    // edges. Repaint the affected columns with their grid lines.
+                    let columns = oldMatrix ? 24 : max(1, bars.count)
+                    let step = (bounds.width - 43) / CGFloat(columns)
+                    for i in bars.indices where bars[i] != prevBars[i] {
+                        let x = 39 + CGFloat(i % columns) * step
+                        markDirty(CGRect(x: x - 1, y: 4, width: step + 2, height: bounds.height - 34))
                     }
-                    if changed { markFullRedraw() }
                 }
                 return
             }
@@ -436,8 +453,17 @@ final class ActivityNSView: MonochromeLayerView {
         }
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        animating = false
+        stopDisplayLink()
+    }
+
     private func startDisplayLink() {
-        guard window != nil else { return }
+        guard window != nil && !isHiddenOrHasHiddenAncestor else {
+            animating = false
+            return
+        }
         if displayLink == nil {
             let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
             link.add(to: .main, forMode: .common)
@@ -597,7 +623,7 @@ final class ActivityNSView: MonochromeLayerView {
     }
 }
 
-// Pre-sampled finger contours for zero-allocation CoreGraphics Hands rendering.
+// Reuse sampled finger contours across hand renders.
 private enum FingerGeometry {
     struct Polyline {
         let points: [CGPoint]
@@ -720,7 +746,7 @@ private enum FingerGeometry {
 }
 
 /// Complete Hand Balance pane (Left %, 10-finger contours, Right %, hover caption, split bar)
-/// rendered in a single 8-bit grayscale layer subscribed directly to LiveFeed (0 SwiftUI layout on live ticks).
+/// rendered in a single grayscale layer subscribed to LiveFeed.
 private struct HandBalanceRepresentable: NSViewRepresentable {
     let report: Report
     let liveFeed: LiveFeed?
@@ -789,6 +815,31 @@ final class HandBalanceNSView: MonochromeLayerView {
         return CGRect(x: sideW + 6, y: 14, width: max(40, bounds.width - sideW * 2 - 12), height: max(20, topH - 28))
     }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "Estimated hand and finger use" }
+    override func accessibilityChildren() -> [Any]? {
+        guard window != nil else { return [] }
+        let hr = handsRect()
+        let scale = min(hr.width / 315, hr.height / 181)
+        let transform = CGAffineTransform(translationX: hr.midX - 154.5 * scale, y: hr.midY - 87 * scale)
+            .scaledBy(x: scale, y: scale)
+        let total = fingers.reduce(0, +)
+        var actions: [CanvasAction] = []
+        func add(_ name: String, _ amount: Int, _ frame: CGRect) {
+            actions.append(CanvasAction(parent: self, frame: frame, label: "\(name), \(share(amount, total))") {
+                [weak self] in self?.onFilter?(name)
+            })
+        }
+        add("Left hand", fingers.prefix(5).reduce(0, +), CGRect(x: 0, y: 0, width: 64, height: bounds.height))
+        for i in fingers.indices {
+            add(fingerNames[i], fingers[i], FingerGeometry.hitPaths[i].boundingBoxOfPath.applying(transform))
+        }
+        add("Right hand", fingers.suffix(5).reduce(0, +),
+            CGRect(x: bounds.width - 64, y: 0, width: 64, height: bounds.height))
+        return actions
+    }
+
     private func hitFinger(_ p: CGPoint) -> Int? {
         let hr = handsRect()
         let s = min(hr.width / 315, hr.height / 181)
@@ -833,7 +884,12 @@ final class HandBalanceNSView: MonochromeLayerView {
             if let id = listenerId { self.feed?.removeReportListener(id) }
             self.feed = liveFeed
             self.listenerId = liveFeed?.addReportListener { [weak self] r, liveTick in
-                self?.applyFingers(r.fingers, initial: false, liveTick: liveTick)
+                guard let self else { return }
+                if liveTick && self.isHiddenOrHasHiddenAncestor {
+                    self.stopDisplayLink()
+                    return
+                }
+                self.applyFingers(r.fingers, initial: false, liveTick: liveTick)
             }
         }
         self.reduced = reduced
@@ -863,27 +919,15 @@ final class HandBalanceNSView: MonochromeLayerView {
             let prev = fingers
             let oldMax = Double(max(1, prev.max() ?? 0))
             let newMax = Double(max(1, newFingers.max() ?? 0))
-            let oldTotal = prev.reduce(0, +)
-            let newTotal = newFingers.reduce(0, +)
-            let oldLeft = prev.prefix(5).reduce(0, +)
-            let newLeft = newFingers.prefix(5).reduce(0, +)
             fingers = newFingers
 
             if liveTick && !forceRedraw {
-                // Live typing tick: skip 60fps CADisplayLink and skip redraw if percentages & finger strokes are unchanged.
+                // Finger lengths, the split bar and the hover caption all depend
+                // on the unrounded ratios, even if the labels happen to match.
                 oldFingers = newFingers
                 animating = false
                 stopDisplayLink()
-                var visualChanged = share(oldLeft, oldTotal) != share(newLeft, newTotal)
-                    || share(oldTotal - oldLeft, oldTotal) != share(newTotal - newLeft, newTotal)
-                if !visualChanged {
-                    for i in 0..<10 {
-                        let p0 = Int((pow(Double(prev[i]) / oldMax, 0.72) * 80).rounded())
-                        let p1 = Int((pow(Double(newFingers[i]) / newMax, 0.72) * 80).rounded())
-                        if p0 != p1 { visualChanged = true; break }
-                    }
-                }
-                if visualChanged { markFullRedraw() }
+                markFullRedraw()
                 return
             }
 
@@ -908,8 +952,17 @@ final class HandBalanceNSView: MonochromeLayerView {
         }
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        animating = false
+        stopDisplayLink()
+    }
+
     private func startDisplayLink() {
-        guard window != nil else { return }
+        guard window != nil && !isHiddenOrHasHiddenAncestor else {
+            animating = false
+            return
+        }
         if displayLink == nil {
             let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
             link.add(to: .main, forMode: .common)
@@ -1163,6 +1216,26 @@ final class BreakdownBarsNSView: MonochromeLayerView {
         trackingArea = area
     }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityLabel() -> String? { lens == 1 ? "Key groups" : lens == 2 ? "Rows" : "Fingers" }
+    override func accessibilityChildren() -> [Any]? {
+        guard window != nil else { return [] }
+        return rows.enumerated().compactMap { i, item -> CanvasAction? in
+            let rect = CGRect(x: 0, y: 6 + CGFloat(i) * rowHeight - scrollOffset, width: bounds.width, height: rowHeight)
+            guard !rect.intersection(bounds).isEmpty else { return nil }
+            let title = lens == 2 ? item.title + " row" : item.title
+            return CanvasAction(parent: self, frame: rect, label: "\(title), \(metric.format(item.value)), \(share(item.value, total))") {
+                [weak self] in self?.onFilter?(title)
+            }
+        }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if let report = feed?.currentReport { applyReport(report) }
+    }
+
     func configure(liveFeed: LiveFeed, lens: Int, metric: Metric) {
         if self.feed !== liveFeed {
             if let id = listenerId { self.feed?.removeReportListener(id) }
@@ -1172,6 +1245,7 @@ final class BreakdownBarsNSView: MonochromeLayerView {
             }
         }
         let resetScroll = lens != self.lens
+        if metric != self.metric || resetScroll { markFullRedraw() }
         self.lens = lens
         self.metric = metric
         if resetScroll { scrollOffset = 0 }
@@ -1179,6 +1253,7 @@ final class BreakdownBarsNSView: MonochromeLayerView {
     }
 
     private func applyReport(_ report: Report) {
+        if isHiddenOrHasHiddenAncestor { return }
         let dict: [String: Int]
         if lens == 1 {
             dict = report.groups
@@ -1191,7 +1266,7 @@ final class BreakdownBarsNSView: MonochromeLayerView {
             }
             dict = f
         }
-        let nextRows = dict.keys.sorted { (dict[$0] ?? 0) > (dict[$1] ?? 0) }.map { ($0, dict[$0]!) }
+        let nextRows = dict.keys.sorted { (dict[$0] ?? 0, $1) > (dict[$1] ?? 0, $0) }.map { ($0, dict[$0]!) }
         let nextTotal = report.total.value(metric)
         let nextMax = max(1, dict.values.max() ?? 1)
         if nextTotal == total && nextMax == maximum && nextRows.count == rows.count

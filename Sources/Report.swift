@@ -78,204 +78,114 @@ struct Report {
     ) {
         let base = ReportBase(
             hours, start: start, end: end, metric: metric, graph: graph, key: key, brush: brush, excludingHour: nil)
-        self = base.finalize(board: board, metric: metric, key: key, brush: brush, liveHour: nil, liveBucket: nil)
+        self = base.finalize(board: board, liveBucket: nil)
     }
 }
 
-/// Pre-aggregated report state for all hours except an optional `excludedHour` (the live current hour).
-/// Updating the live hour during active typing folds ONLY that single hour bucket instead of rescanning
-/// hundreds or thousands of historical hours.
+/// Fold the historical portion once per change of selection, brush or period.
+/// The current-hour input is always a replacement, never an additive patch.
 struct ReportBase {
-    let plot: Plot
-    let start: Int
-    let end: Int
-    let metric: Metric
-    let key: Int?
-    let brush: ClosedRange<Int>?
     let excludedHour: Int?
-
-    var bars: [Int]
-    var bucket: Bucket
-    var previous: Int = 0
-    var usedDays: Set<Int>
-    var daily: [Int: Int]
-    var byHour: [Int: Int]
-    var priorTotal = Counts()
-    var priorChords = 0
+    private let metric: Metric
+    private let key: Int?
+    private let brush: ClosedRange<Int>?
+    private let history: Report
+    private let usedDays: Set<Int>
+    private let streakIncludingLiveDay: Int
 
     init(
         _ hours: Hours, start: Int, end: Int, metric: Metric, graph: Graph, key: Int?,
         brush: ClosedRange<Int>?, excludingHour: Int?
     ) {
-        self.start = start
-        self.end = end
+        self.excludedHour = excludingHour
         self.metric = metric
         self.key = key
         self.brush = brush
-        self.excludedHour = excludingHour
-        let p = Plot(graph: graph, start: start, days: end - start + 1)
-        self.plot = p
-        self.bars = [Int](repeating: 0, count: p.count)
-        self.bucket = Bucket(minimumCapacity: 128)
-        self.usedDays = Set<Int>()
-        self.daily = [Int: Int]()
-        self.byHour = [Int: Int]()
-
-        let priorStart = start - p.days
-        let wantShortcuts = metric == .shortcuts
-        let exactKeyLookup = key != nil && (!wantShortcuts || key! >= 128)
-
-        for (h, counts) in hours {
-            if let excludedHour, h == excludedHour { continue }
-            let d = h / 24
-            if d < start {
-                if d >= priorStart {
-                    var priorMetric = 0
-                    for (k, v) in counts {
-                        if k < 128 {
-                            priorTotal += v
-                            if !wantShortcuts {
-                                if key == nil || key == k { priorMetric += v.value(metric) }
-                            }
-                        } else {
-                            priorChords += v.presses
-                            if wantShortcuts {
-                                if let key {
-                                    if exactKeyLookup ? (k == key) : chordContains(k, key) {
-                                        priorMetric += v.presses
-                                    }
-                                } else {
-                                    priorMetric += v.presses
-                                }
-                            }
-                        }
-                    }
-                    previous += priorMetric
-                }
-                continue
-            }
-            if d > end { continue }
-
-            let i = p.index(h)
-            let inBrush = brush?.contains(i) ?? true
-            var metricValue = 0
-            var hourPresses = 0
-            if inBrush {
-                for (k, v) in counts {
-                    if k < 128 {
-                        hourPresses += v.presses
-                        if !wantShortcuts && (key == nil || key == k) { metricValue += v.value(metric) }
-                    } else if wantShortcuts {
-                        if let key {
-                            if exactKeyLookup ? (k == key) : chordContains(k, key) { metricValue += v.presses }
-                        } else {
-                            metricValue += v.presses
-                        }
-                    }
-                    bucket[k, default: Counts()] += v
-                }
-                bars[i] += metricValue
-                if metricValue > 0 { usedDays.insert(d) }
-                if hourPresses > 0 {
-                    daily[d, default: 0] += hourPresses
-                    byHour[h] = hourPresses
-                }
-            } else {
-                if exactKeyLookup, let key {
-                    metricValue = counts[key]?.value(metric) ?? 0
-                } else {
-                    for (k, v) in counts where (k >= 128) == wantShortcuts {
-                        if let key, !chordContains(k, key) { continue }
-                        metricValue += v.value(metric)
-                    }
-                }
-                bars[i] += metricValue
+        var result = Report()
+        result.plot = Plot(graph: graph, start: start, days: end - start + 1)
+        result.bars = Array(repeating: 0, count: result.plot.count)
+        var used = Set<Int>()
+        for (h, row) in hours where h != excludingHour {
+            let (active, presses) = Self.fold(h, row, metric, key, brush, into: &result)
+            if active { used.insert(h / 24) }
+            if presses > 0 {
+                result.daily[h / 24, default: 0] += presses
+                result.byHour[h] = presses
             }
         }
+        usedDays = used
+        result.activeDays = used.count
+        result.topDay = result.daily.max { ($0.value, $0.key) < ($1.value, $1.key) }?.key
+        result.topHour = result.byHour.max { ($0.value, $0.key) < ($1.value, $1.key) }?.key
+        // Count consecutive days once. The live day can fill a gap anywhere
+        // in a range (for example after travelling to an earlier time zone).
+        var withLive = 0
+        for day in result.daily.keys where result.daily[day - 1] == nil {
+            var next = day + 1
+            while result.daily[next] != nil { next += 1 }
+            result.topStreak = max(result.topStreak, next - day)
+        }
+        if let h = excludingHour, result.daily[h / 24] == nil {
+            let day = h / 24
+            var lo = day, hi = day
+            while result.daily[lo - 1] != nil { lo -= 1 }
+            while result.daily[hi + 1] != nil { hi += 1 }
+            withLive = hi - lo + 1
+        }
+        streakIncludingLiveDay = max(result.topStreak, withLive)
+        history = result
     }
 
-    func finalize(
-        board: Board, metric: Metric, key: Int?, brush: ClosedRange<Int>?,
-        liveHour: Int?, liveBucket: Bucket?, revision: Int = 0
-    ) -> Report {
-        var r = Report()
-        r.plot = plot
-        r.bars = bars
-        r.bucket = bucket
-        r.previous = previous
-        r.daily = daily
-        r.byHour = byHour
-        r.priorTotal = priorTotal
-        r.priorChords = priorChords
+    /// The chart spans the whole period. Brushing narrows the aggregate
+    /// bucket, while key selection only narrows the chart and its comparison.
+    private static func fold(
+        _ hour: Int, _ row: Bucket, _ metric: Metric, _ key: Int?, _ brush: ClosedRange<Int>?,
+        into report: inout Report
+    ) -> (active: Bool, presses: Int) {
+        let day = hour / 24
+        let plot = report.plot
+        guard day >= plot.start - plot.days, day < plot.start + plot.days else { return (false, 0) }
+        let value = row.total(metric, key: key).value(metric)
+        if day < plot.start {
+            report.previous += value
+            report.priorTotal += row.total(.presses)
+            report.priorChords += row.total(.shortcuts).presses
+            return (false, 0)
+        }
+        let index = plot.index(hour)
+        guard report.bars.indices.contains(index) else { return (false, 0) }
+        report.bars[index] += value
+        if let brush, !brush.contains(index) { return (false, 0) }
+        report.bucket.add(row)
+        return (value > 0, row.total(.presses).presses)
+    }
+
+    func finalize(board: Board, liveBucket: Bucket?, revision: Int = 0, includeSeries: Bool = true) -> Report {
+        var r = history
         r.revision = revision
-
-        var activeDayCount = usedDays.count
-        let wantShortcuts = metric == .shortcuts
-        let exactKeyLookup = key != nil && (!wantShortcuts || key! >= 128)
-
-        if let h = liveHour, let counts = liveBucket, !counts.isEmpty {
-            let d = h / 24
-            let priorStart = start - plot.days
-            if d < start {
-                if d >= priorStart {
-                    var priorMetric = 0
-                    for (k, v) in counts {
-                        if k < 128 {
-                            r.priorTotal += v
-                            if !wantShortcuts && (key == nil || key == k) { priorMetric += v.value(metric) }
-                        } else {
-                            r.priorChords += v.presses
-                            if wantShortcuts {
-                                if let key {
-                                    if exactKeyLookup ? (k == key) : chordContains(k, key) { priorMetric += v.presses }
-                                } else {
-                                    priorMetric += v.presses
-                                }
-                            }
-                        }
-                    }
-                    r.previous += priorMetric
+        if !includeSeries {
+            r.daily = [:]
+            r.byHour = [:]
+        }
+        if let h = excludedHour, let row = liveBucket, !row.isEmpty {
+            let day = h / 24
+            let (active, presses) = Self.fold(h, row, metric, key, brush, into: &r)
+            if active && !usedDays.contains(day) { r.activeDays += 1 }
+            if presses > 0 {
+                let dayTotal = history.daily[day, default: 0] + presses
+                if includeSeries {
+                    r.daily[day] = dayTotal
+                    r.byHour[h] = presses
                 }
-            } else if d <= end {
-                let i = plot.index(h)
-                let inBrush = brush?.contains(i) ?? true
-                var metricValue = 0
-                var hourPresses = 0
-                if inBrush {
-                    for (k, v) in counts {
-                        if k < 128 {
-                            hourPresses += v.presses
-                            if !wantShortcuts && (key == nil || key == k) { metricValue += v.value(metric) }
-                        } else if wantShortcuts {
-                            if let key {
-                                if exactKeyLookup ? (k == key) : chordContains(k, key) { metricValue += v.presses }
-                            } else {
-                                metricValue += v.presses
-                            }
-                        }
-                        r.bucket[k, default: Counts()] += v
-                    }
-                    r.bars[i] += metricValue
-                    if metricValue > 0 && !usedDays.contains(d) { activeDayCount += 1 }
-                    if hourPresses > 0 {
-                        r.daily[d, default: 0] += hourPresses
-                        r.byHour[h] = hourPresses
-                    }
-                } else {
-                    if exactKeyLookup, let key {
-                        metricValue = counts[key]?.value(metric) ?? 0
-                    } else {
-                        for (k, v) in counts where (k >= 128) == wantShortcuts {
-                            if let key, !chordContains(k, key) { continue }
-                            metricValue += v.value(metric)
-                        }
-                    }
-                    r.bars[i] += metricValue
-                }
+                let bestDay = history.topDay ?? day
+                let bestHour = history.topHour ?? h
+                if (dayTotal, day) > (history.daily[bestDay, default: 0], bestDay) { r.topDay = day }
+                if (presses, h) > (history.byHour[bestHour, default: 0], bestHour) { r.topHour = h }
+                r.topStreak = streakIncludingLiveDay
             }
         }
 
-        r.activeDays = activeDayCount
+        let wantShortcuts = metric == .shortcuts
         r.pressMap.reserveCapacity(min(128, r.bucket.count))
         r.amounts.reserveCapacity(r.bucket.count)
         r.heat.reserveCapacity(128)
@@ -289,7 +199,7 @@ struct ReportBase {
             if k < 128 {
                 r.counted += v
                 r.pressMap[k] = v.presses
-                if v.presses > bestPlainCount {
+                if v.presses > bestPlainCount || (v.presses == bestPlainCount && k < (bestPlainKey ?? Int.max)) {
                     bestPlainCount = v.presses
                     bestPlainKey = k
                 }
@@ -317,7 +227,7 @@ struct ReportBase {
             } else {
                 r.shortcuts += v.presses
                 r.distinctShortcuts += 1
-                if v.presses > bestShortcutCount {
+                if v.presses > bestShortcutCount || (v.presses == bestShortcutCount && k < (bestShortcutKey ?? Int.max)) {
                     bestShortcutCount = v.presses
                     bestShortcutKey = k
                 }
@@ -350,39 +260,6 @@ struct ReportBase {
 
         r.topPlainKey = bestPlainKey
         r.topShortcutKey = bestShortcutKey
-
-        // Compute topStreak, topDay, topHour once.
-        if !r.daily.isEmpty {
-            let sortedDays = r.daily.keys.sorted()
-            var last = -2
-            var current = 0
-            var best = 0
-            var bestDay = sortedDays[0]
-            var bestDayVal = r.daily[bestDay]!
-            for day in sortedDays {
-                current = day == last + 1 ? current + 1 : 1
-                last = day
-                if current > best { best = current }
-                let val = r.daily[day]!
-                if val > bestDayVal || (val == bestDayVal && day > bestDay) {
-                    bestDayVal = val
-                    bestDay = day
-                }
-            }
-            r.topStreak = best
-            r.topDay = bestDay
-        }
-        if !r.byHour.isEmpty {
-            var bestH = Int.min
-            var bestVal = -1
-            for (h, val) in r.byHour {
-                if val > bestVal || (val == bestVal && h > bestH) {
-                    bestVal = val
-                    bestH = h
-                }
-            }
-            r.topHour = bestH
-        }
         return r
     }
 }

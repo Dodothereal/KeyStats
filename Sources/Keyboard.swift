@@ -68,6 +68,19 @@ private struct Projection {
         return CGRect(x: cap.x * u + gap / 2 + transform.c * z, y: y, width: cap.w * u - gap, height: h)
     }
 
+    // Include the complete stroke, bevel and pressed travel in both states.
+    func paintBounds(_ cap: Cap, _ level: Double) -> CGRect {
+        let r = rect(cap, level)
+        let margin = max(1.2, u * 0.036)
+        var painted = r.insetBy(dx: -margin, dy: -margin)
+        if relief > 0 {
+            let z = rise(cap, level) / (1 - transform.b * transform.c)
+            painted = painted.union(painted.offsetBy(dx: -transform.c * z, dy: z))
+        }
+        painted.size.height += edge * (0.865 + CGFloat(q) * 0.62) + relief * v * CGFloat(level) * 0.315
+        return painted.applying(transform)
+    }
+
     func cgPath(_ cap: Cap, _ rect: CGRect) -> CGPath {
         let r = u * (cap.h < 1 ? 0.058 : 0.079)
         if !cap.iso {
@@ -236,78 +249,7 @@ private func makePose(
         total: report.total.value(metric), reading: reading)
 }
 
-struct Keyboard: View {
-    let liveFeed: LiveFeed
-    let board: Board
-    let pad: Bool
-    let numeric: Bool
-    let metric: Metric
-    let selected: Int?
-    @Binding var hover: Int?
-    var tilt: Double
-    var group: String
-    var pulseEnabled: Bool
-    let choose: (Int) -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduced
-
-    var body: some View {
-        KeyboardRepresentable(
-            liveFeed: liveFeed,
-            board: board,
-            pad: pad,
-            numeric: numeric,
-            metric: metric,
-            hover: hover,
-            selected: selected,
-            targetTilt: tilt,
-            group: group,
-            pulseEnabled: pulseEnabled,
-            reduced: reduced,
-            onHover: { id in if hover != id { hover = id } },
-            onChoose: choose
-        )
-        .accessibilityLabel("Keyboard \(metric.rawValue). Select keys in the ranking for details.")
-    }
-}
-
-private struct KeyboardRepresentable: NSViewRepresentable {
-    let liveFeed: LiveFeed
-    let board: Board
-    let pad: Bool
-    let numeric: Bool
-    let metric: Metric
-    let hover: Int?
-    let selected: Int?
-    let targetTilt: Double
-    let group: String
-    let pulseEnabled: Bool
-    let reduced: Bool
-    let onHover: (Int?) -> Void
-    let onChoose: (Int) -> Void
-
-    func makeNSView(context: Context) -> KeyboardNSView {
-        let view = KeyboardNSView()
-        view.onHover = onHover
-        view.onChoose = onChoose
-        view.configure(
-            liveFeed: liveFeed, board: board, pad: pad, numeric: numeric, metric: metric,
-            hover: hover, selected: selected, targetTilt: targetTilt, group: group,
-            pulseEnabled: pulseEnabled, reduced: reduced, initial: true)
-        return view
-    }
-
-    func updateNSView(_ view: KeyboardNSView, context: Context) {
-        view.onHover = onHover
-        view.onChoose = onChoose
-        view.configure(
-            liveFeed: liveFeed, board: board, pad: pad, numeric: numeric, metric: metric,
-            hover: hover, selected: selected, targetTilt: targetTilt, group: group,
-            pulseEnabled: pulseEnabled, reduced: reduced, initial: false)
-    }
-}
-
-// Precomputed 2-component grayscale CGGradients (zero per-frame heap allocations, zero colorspace conversion).
+// Shared grayscale gradients for the keyboard case and keycaps.
 private enum KeyboardGradients {
     static let cs = PlyArt.graySpace
 
@@ -511,7 +453,17 @@ final class KeyboardNSView: MonochromeLayerView {
         applyReport(liveFeed.currentReport, initial: initial, liveTick: false)
     }
 
+    override func viewDidChangeBackingProperties() {
+        casePixels = nil
+        caseKey = nil
+        super.viewDidChangeBackingProperties()
+    }
+
     private func applyReport(_ report: Report, initial: Bool, liveTick: Bool) {
+        if liveTick && isHiddenOrHasHiddenAncestor {
+            stopDisplayLink()
+            return
+        }
         let pose = makePose(
             report: report, board: board, pad: pad, numeric: numeric, metric: metric,
             hover: currentHover, selected: selected, group: group)
@@ -519,7 +471,7 @@ final class KeyboardNSView: MonochromeLayerView {
         let now = CACurrentMediaTime()
         var needsFull = initial
 
-        if !initial && !lastPulse.isEmpty && !pulse.isEmpty {
+        if liveTick && !pulse.isEmpty {
             var pressed = Set<Int>()
             for (k, v) in pulse {
                 if v > (lastPulse[k] ?? 0) {
@@ -549,8 +501,7 @@ final class KeyboardNSView: MonochromeLayerView {
                     || old.selected != pose.selected || old.focus != pose.focus || old.route != pose.route
 
                 if liveTick && !layoutOrModeChanged {
-                    // Live typing tick: never spin up a 60fps CADisplayLink morph; only repaint keys whose
-                    // visual tone or displayed count actually changed!
+                    // Keep the active transition running, or repaint just the affected keys.
                     if priorPose == nil && !tiltAnimating {
                         invalidateChangedKeys(old: old, new: pose)
                         needsFull = false
@@ -591,18 +542,15 @@ final class KeyboardNSView: MonochromeLayerView {
             let k = c.id
             let oldL = old.level(k)
             let newL = new.level(k)
-            let toneChanged = Int((oldL * 255).rounded()) != Int((newL * 255).rounded())
+            let toneChanged = oldL != newL
             let countChanged = new.digits && (old.heat[k] ?? 0) != (new.heat[k] ?? 0)
-            let inlayChanged = k == 49 && old.reading != new.reading
+            let inlayChanged =
+                k == 49
+                && (old.reading != new.reading
+                    || ((new.focus != nil || new.route != nil)
+                        && share(old.reading, old.total) != share(new.reading, new.total)))
             if toneChanged || countChanged || inlayChanged {
-                let r = g.rect(c, max(oldL, newL))
-                let extra = g.rise(c, max(oldL, newL)) + g.edge * 2 + 8
-                let expanded = CGRect(
-                    x: r.minX - 8, y: r.minY - 8,
-                    width: r.width + 16 + abs(g.transform.c) * extra,
-                    height: r.height + extra + 12
-                ).applying(g.transform)
-                markDirty(expanded)
+                markDirty(g.paintBounds(c, max(oldL, newL)))
             }
         }
     }
@@ -634,20 +582,27 @@ final class KeyboardNSView: MonochromeLayerView {
             pose.metric == .shortcuts ? 1 : 0)
         for k in keys {
             if let c = board.cap(k), c.row != 7 || pose.pad {
-                let r = g.rect(c, pose.level(k))
-                let extra = g.rise(c, pose.level(k)) + g.edge * 2 + 8
-                let expanded = CGRect(
-                    x: r.minX - 8, y: r.minY - 8,
-                    width: r.width + 16 + abs(g.transform.c) * extra,
-                    height: r.height + extra + 12
-                ).applying(g.transform)
-                markDirty(expanded)
+                markDirty(g.paintBounds(c, pose.level(k)))
             }
         }
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        flashWork?.cancel()
+        flashes.removeAll()
+        lastPulse.removeAll()
+        caseEvictWork?.cancel()
+        caseKey = nil
+        casePixels = nil
+        priorPose = nil
+        tilt = tiltTo
+        tiltAnimating = false
+        stopDisplayLink()
+    }
+
     private func updateDisplayLinkState() {
-        let active = (priorPose != nil || tiltAnimating) && !reduced && window != nil
+        let active = (priorPose != nil || tiltAnimating) && !reduced && window != nil && !isHiddenOrHasHiddenAncestor
         if active {
             if displayLink == nil {
                 let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
@@ -689,6 +644,24 @@ final class KeyboardNSView: MonochromeLayerView {
         renderNowIfNeeded()
         if priorPose == nil && !tiltAnimating {
             stopDisplayLink()
+        }
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+    override func accessibilityChildren() -> [Any]? {
+        guard let pose = currentPose, window != nil else { return [] }
+        let g = Projection(bounds.size, board.width + (pose.pad ? 4.36 : 0), CGFloat(unit(tilt)),
+                           pose.metric == .shortcuts ? 1 : 0)
+        return board.caps.compactMap { cap -> CanvasAction? in
+            let key = cap.id
+            guard key >= 0, cap.row != 7 || pose.pad else { return nil }
+            let frame = g.rect(cap, pose.level(key)).applying(g.transform)
+            let label = "\(board.description(key)), \(pose.metric.format(pose.heat[key] ?? 0))"
+            return CanvasAction(parent: self, frame: frame, label: label, selected: key == selected) { [weak self] in
+                self?.onChoose?(key)
+            }
         }
     }
 
@@ -761,6 +734,40 @@ final class KeyboardNSView: MonochromeLayerView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
+    // Core Graphics gradient sampling and antialiasing can depend on the clip.
+    // Use the same device-pixel tiles for a settled full frame and its updates.
+    // During a transition the whole keyboard changes, so paint it in one pass.
+    override func drawingRects(_ aligned: [CGRect], width: Int, height: Int, scale: CGFloat) -> [CGRect] {
+        guard priorPose == nil, !tiltAnimating else { return aligned }
+        if !board.pc || tilt > 0 { scheduleCaseEviction() }
+        // Place horizontal cuts in the gaps between rows. A single flat key
+        // normally needs only one tile, even while the press is animating.
+        let g = Projection(bounds.size, board.width + (pad ? 4.36 : 0), CGFloat(unit(tilt)))
+        let flat = tilt == 0
+        let rows = flat ? 6 : 5
+        let columns = flat ? Int(ceil(g.width / (2 * g.u))) : 8
+        func cuts(_ count: Int, _ extent: Int, _ step: CGFloat, _ start: CGFloat) -> [CGFloat] {
+            var points: [CGFloat] = [0]
+            for i in 1..<count {
+                let x = (scale * (start + CGFloat(i) * step)).rounded()
+                if x > 0 && x < CGFloat(extent) { points.append(x / scale) }
+            }
+            points.append(CGFloat(extent) / scale)
+            return points
+        }
+        let xs = cuts(columns, width, flat ? 2 * g.u : bounds.width / CGFloat(columns), flat ? g.transform.tx : 0)
+        let ys = cuts(rows, height, flat ? g.v : bounds.height / CGFloat(rows),
+                      flat ? g.transform.ty + g.edge * 0.5 : 0)
+        var result: [CGRect] = []
+        for (y, bottom) in zip(ys, ys.dropFirst()) {
+            for (x, right) in zip(xs, xs.dropFirst()) {
+                let tile = CGRect(x: x, y: y, width: right - x, height: bottom - y)
+                if aligned.contains(where: { !$0.intersection(tile).isEmpty }) { result.append(tile) }
+            }
+        }
+        return result
+    }
+
     override func prefillSurfaceRect(
         base: UnsafeMutableRawPointer, bpr: Int, pw: Int, ph: Int, rect: CGRect, scale: CGFloat
     ) -> Bool {
@@ -780,7 +787,7 @@ final class KeyboardNSView: MonochromeLayerView {
         if caseKey != key || casePixels == nil {
             var buf = [UInt8](repeating: UInt8(backgroundGray), count: pw * ph)
             let g = Projection(bounds.size, board.width + (nowPose.pad ? 4.36 : 0), CGFloat(unit(tilt)), q)
-            buf.withUnsafeMutableBytes { raw in
+            let rendered = buf.withUnsafeMutableBytes { raw -> Bool in
                 if let ptr = raw.baseAddress,
                     let cctx = CGContext(
                         data: ptr, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw,
@@ -791,19 +798,21 @@ final class KeyboardNSView: MonochromeLayerView {
                     cctx.setShouldAntialias(true)
                     cctx.concatenate(g.transform)
                     drawCase(cctx, g)
+                    return true
                 }
+                return false
             }
+            guard rendered else { return false }
             casePixels = buf
             caseKey = key
         }
-        scheduleCaseEviction()
 
         guard let pixels = casePixels else { return false }
-        // Exact 1:1 row memcpy directly into IOSurface bytes (0 resampling, 0 CGImage copy!).
-        let x0 = max(0, Int(floor(rect.minX * scale)))
-        let y0 = max(0, Int(floor(rect.minY * scale)))
-        let x1 = min(pw, Int(ceil(rect.maxX * scale)))
-        let y1 = min(ph, Int(ceil(rect.maxY * scale)))
+        // Exact 1:1 row memcpy directly into IOSurface bytes (rect is already outward pixel-aligned by MonochromeLayerView).
+        let x0 = max(0, min(pw, Int((rect.minX * scale).rounded())))
+        let y0 = max(0, min(ph, Int((rect.minY * scale).rounded())))
+        let x1 = max(0, min(pw, Int((rect.maxX * scale).rounded())))
+        let y1 = max(0, min(ph, Int((rect.maxY * scale).rounded())))
         let copyW = x1 - x0
         guard copyW > 0, y1 > y0 else { return false }
         let dstBase = base.assumingMemoryBound(to: UInt8.self)
@@ -825,7 +834,7 @@ final class KeyboardNSView: MonochromeLayerView {
         let extent = mix(old.pad ? 1 : 0, now.pad ? 1 : 0, t)
         let q = mix(old.metric == .shortcuts ? 1 : 0, now.metric == .shortcuts ? 1 : 0, t)
         let g = Projection(size, keys.width + CGFloat(4.36 * extent), CGFloat(unit(tilt)), q)
-        let localDirty = dirtyRect.applying(g.transform.inverted()).insetBy(dx: -8, dy: -8)
+        let localDirty = dirtyRect.applying(g.transform.inverted())
 
         ctx.saveGState()
         ctx.concatenate(g.transform)
@@ -841,7 +850,12 @@ final class KeyboardNSView: MonochromeLayerView {
         let was = swap ? Board.cached(old.layout, pc: old.pc) : keys
         let isSettled = phase >= 1.0
 
+        // Reject distant caps before any per-key lookup or exponentiation. The margin
+        // covers the full relief travel, bevel, legend and tilted side wall.
+        let capBounds = localDirty.insetBy(dx: -g.u - 8, dy: -g.v - 8)
         for var c in keys.caps where c.row != 7 || extent > 0 {
+            if isSettled && (c.x * g.u > capBounds.maxX || (c.x + c.w) * g.u < capBounds.minX
+                || c.y * g.v > capBounds.maxY || (c.y + c.h) * g.v < capBounds.minY) { continue }
             let k = c.id
             let level: Double
             let lit: Double
@@ -888,12 +902,13 @@ final class KeyboardNSView: MonochromeLayerView {
                 CGFloat(press) * (g.edge * 0.865 + g.relief * g.v * CGFloat(level) * 0.315)
                 + CGFloat(lit * q) * g.edge * 0.62
 
-            let extraDepth = g.rise(c, level) / (1 - g.transform.b * g.transform.c)
-            let cullRect = CGRect(
-                x: r.minX - 2, y: r.minY - 2,
-                width: r.width + 4 + abs(g.transform.c) * extraDepth,
-                height: r.height + extraDepth + g.edge + 4)
-            if !cullRect.intersects(localDirty) { continue }
+            let margin = max(1.2, g.u * 0.036)
+            var painted = r.insetBy(dx: -margin, dy: -margin)
+            if g.relief > 0 {
+                let z = g.rise(c, level) / (1 - g.transform.b * g.transform.c)
+                painted = painted.union(painted.offsetBy(dx: -g.transform.c * z, dy: z))
+            }
+            if !painted.intersects(localDirty) { continue }
 
             ctx.saveGState()
             if c.row == 7 && extent < 1 {

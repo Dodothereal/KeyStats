@@ -57,27 +57,28 @@ enum Clock {
 @inline(__always)
 func formatGroupedInt(_ n: Int) -> String {
     if n >= 0 && n < 1000 { return String(n) }
-    var buf = [UInt8](repeating: 0, count: 28)
-    var idx = buf.count
-    let negative = n < 0
-    var value: UInt64 = negative ? UInt64(bitPattern: Int64(0 &- n)) : UInt64(n)
-    var digits = 0
-    repeat {
-        if digits == 3 {
+    return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 28) { buf in
+        var idx = buf.count
+        let negative = n < 0
+        var value: UInt64 = negative ? UInt64(bitPattern: Int64(0 &- n)) : UInt64(n)
+        var digits = 0
+        repeat {
+            if digits == 3 {
+                idx -= 1
+                buf[idx] = 44  // ','
+                digits = 0
+            }
             idx -= 1
-            buf[idx] = 44  // ','
-            digits = 0
+            buf[idx] = UInt8(48 + value % 10)
+            value /= 10
+            digits += 1
+        } while value > 0
+        if negative {
+            idx -= 1
+            buf[idx] = 45  // '-'
         }
-        idx -= 1
-        buf[idx] = UInt8(48 + value % 10)
-        value /= 10
-        digits += 1
-    } while value > 0
-    if negative {
-        idx -= 1
-        buf[idx] = 45  // '-'
+        return String(decoding: UnsafeBufferPointer(rebasing: buf[idx...]), as: UTF8.self)
     }
-    return String(decoding: buf[idx...], as: UTF8.self)
 }
 
 enum Metric: String, CaseIterable {
@@ -103,7 +104,7 @@ enum Metric: String, CaseIterable {
             if tenths < 100 {
                 return "\(tenths / 10).\(tenths % 10)\(suffix)"
             }
-            return "\((tenths + 5) / 10)\(suffix)"
+            return "\(Int((Double(tenths) / 10).rounded(.toNearestOrEven)))\(suffix)"
         }
         return formatGroupedInt(n)
     }
@@ -119,7 +120,7 @@ func duration(_ ms: Int) -> String {
 }
 func share(_ n: Int, _ total: Int) -> String {
     guard total > 0 else { return "—" }
-    if n > 0 && n * 1000 < total { return "<0.1%" }
+    if n > 0 && n <= (total - 1) / 1000 { return "<0.1%" }
     let tenths = Int((Double(n) * 1000.0 / Double(total)).rounded(.toNearestOrEven))
     if tenths % 10 == 0 { return "\(tenths / 10)%" }
     return "\(tenths / 10).\(tenths % 10)%"
@@ -229,80 +230,6 @@ extension Dictionary where Key == Int, Value == Counts {
 extension Dictionary where Key == Int, Value == Bucket {
     mutating func accumulate(_ delta: Hours) {
         for (h, row) in delta { self[h, default: [:]].add(row) }
-    }
-}
-
-struct Counter {
-    private struct Down {
-        var hour: Int = 0
-        var tick: UInt64 = 0
-    }
-    // 128-bit active mask + flat 128-entry table: O(1) direct index, zero hashing.
-    private var heldLo: UInt64 = 0
-    private var heldHi: UInt64 = 0
-    private var held = ContiguousArray<Down>(repeating: Down(), count: 128)
-
-    @inline(__always)
-    private func isHeld(_ key: Int) -> Bool {
-        if key < 64 { return (heldLo & (1 &<< key)) != 0 }
-        return (heldHi & (1 &<< (key - 64))) != 0
-    }
-
-    @inline(__always)
-    private mutating func setHeld(_ key: Int, hour: Int, tick: UInt64) {
-        if key < 64 { heldLo |= (1 &<< key) } else { heldHi |= (1 &<< (key - 64)) }
-        held[key] = Down(hour: hour, tick: tick)
-    }
-
-    @inline(__always)
-    private mutating func clearHeld(_ key: Int) {
-        if key < 64 { heldLo &= ~(1 &<< key) } else { heldHi &= ~(1 &<< (key - 64)) }
-    }
-
-    mutating func interrupt() {
-        heldLo = 0
-        heldHi = 0
-    }
-
-    // Only physical IDs, modifier bits and time-to-release enter this fold.
-    mutating func input(
-        _ key: Int, down: Bool, repeating: Bool = false, mask: Int = 0,
-        tick: UInt64, hour: Int, into delta: inout Hours
-    ) {
-        guard (key & ~127) == 0 else { return }
-        if repeating {
-            if isHeld(key) {
-                let startHour = held[key].hour
-                delta[startHour, default: [:]][key, default: Counts()].repeats += 1
-            }
-        } else if down {
-            if key != 57 { setHeld(key, hour: hour, tick: tick) }
-            let chord = (mask & 11) != 0 && modifierBit(key) == 0 && key != 57 && key != 63
-            if let idx = delta.index(forKey: hour) {
-                delta.values[idx][key, default: Counts()].presses += 1
-                if chord {
-                    delta.values[idx][key | ((mask & 15) << 7), default: Counts()].presses += 1
-                }
-            } else {
-                var row = Bucket(minimumCapacity: 16)
-                row[key] = Counts(presses: 1)
-                if chord { row[key | ((mask & 15) << 7)] = Counts(presses: 1) }
-                delta[hour] = row
-            }
-        } else if isHeld(key) {
-            let start = held[key]
-            clearHeld(key)
-            if tick >= start.tick {
-                let ms = (tick - start.tick + 500_000) / 1_000_000
-                if ms <= 3_600_000 {
-                    if let idx = delta.index(forKey: start.hour) {
-                        delta.values[idx][key, default: Counts()] += Counts(ms: Int(ms), releases: 1)
-                    } else {
-                        delta[start.hour] = [key: Counts(ms: Int(ms), releases: 1)]
-                    }
-                }
-            }
-        }
     }
 }
 

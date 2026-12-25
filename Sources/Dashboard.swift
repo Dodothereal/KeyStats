@@ -9,7 +9,7 @@ enum DataSource: String {
 }
 
 /// Hero total counter + comparison % + 2 summary readouts rendered in a single 8-bit grayscale layer.
-/// Subscribes directly to `LiveFeed` so 4 Hz live typing causes 0 layout passes and 0 glyph leaks.
+/// Update the number without relaying out the surrounding toolbar.
 final class OverviewStatsNSView: MonochromeLayerView {
     private weak var feed: LiveFeed?
     private var listenerId: Int?
@@ -28,6 +28,7 @@ final class OverviewStatsNSView: MonochromeLayerView {
     private var animTo: Double = 0
     private var animStart: CFTimeInterval = 0
     private var animating = false
+    private var animDuration: CFTimeInterval = 0.36
     private var displayLink: CADisplayLink?
     private var lastSignature = ""
 
@@ -54,6 +55,10 @@ final class OverviewStatsNSView: MonochromeLayerView {
                 self?.applyReport(r, initial: false, liveTick: liveTick)
             }
         }
+        let configChanged =
+            board.layout != self.board.layout || board.pc != self.board.pc || metric != self.metric
+            || selection != self.selection || hasBrush != self.hasBrush || days != self.days
+            || compact != self.compact || reduced != self.reduced
         self.board = board
         self.metric = metric
         self.selection = selection
@@ -61,7 +66,33 @@ final class OverviewStatsNSView: MonochromeLayerView {
         self.days = days
         self.compact = compact
         self.reduced = reduced
-        applyReport(liveFeed.currentReport, initial: initial, liveTick: false)
+        if initial || configChanged || liveFeed.currentReport.revision != self.report.revision {
+            applyReport(liveFeed.currentReport, initial: initial, liveTick: false)
+        }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        displayedValue = animTo
+        animating = false
+        stopDisplayLink()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? {
+        let subject = selection.map { board.description($0) + ", " } ?? ""
+        let v = report.bucket.total(metric, key: selection)
+        var label = subject + metric.rawValue + ", " + metric.format(v.value(metric))
+        if metric == .shortcuts {
+            label += ", \(report.amounts.count) combinations"
+            if let top = report.topShortcutKey { label += ", top shortcut " + board.description(top) }
+        } else if selection != nil {
+            label += ", \(report.activeDays) active days"
+        } else {
+            label += ", \(report.amounts.count) keys, average hold " + v.average
+        }
+        return label
     }
 
     private func computeSignature(for r: Report, shown: Int) -> String {
@@ -93,27 +124,33 @@ final class OverviewStatsNSView: MonochromeLayerView {
     }
 
     private func applyReport(_ newReport: Report, initial: Bool, liveTick: Bool) {
+        if liveTick && isHiddenOrHasHiddenAncestor {
+            stopDisplayLink()
+            return
+        }
         self.report = newReport
         let v = newReport.bucket.total(metric, key: selection)
         let target = Double(v.value(metric))
-        if initial || reduced || liveTick || abs(target - animTo) <= 25 {
+        let canAnimate = !initial && !reduced && window != nil && !isHiddenOrHasHiddenAncestor
+        if canAnimate && target != animTo && target != displayedValue {
+            // A new reading can arrive before the previous transition finishes.
+            // Retarget from the displayed value and keep small increments responsive.
+            animFrom = displayedValue
+            animTo = target
+            animStart = CACurrentMediaTime()
+            animDuration = liveTick ? 0.21 : 0.36
+            animating = true
+            startDisplayLink()
+        } else if !canAnimate || target != animTo {
             displayedValue = target
             animFrom = target
             animTo = target
             animating = false
             stopDisplayLink()
-            let sig = computeSignature(for: newReport, shown: Int(target.rounded()))
-            if initial || sig != lastSignature {
-                lastSignature = sig
-                markFullRedraw()
-            }
-        } else if target != animTo {
-            animFrom = displayedValue
-            animTo = target
-            animStart = CACurrentMediaTime()
-            animating = true
-            lastSignature = ""
-            startDisplayLink()
+        }
+        let signature = computeSignature(for: newReport, shown: Int(target.rounded()))
+        if initial || signature != lastSignature {
+            lastSignature = signature
             markFullRedraw()
         }
     }
@@ -137,16 +174,16 @@ final class OverviewStatsNSView: MonochromeLayerView {
     }
 
     @objc private func onDisplayLink(_ link: CADisplayLink) {
-        let p = unit((CACurrentMediaTime() - animStart) / 0.36)
+        let previous = displayedValue.rounded()
+        let p = unit((CACurrentMediaTime() - animStart) / animDuration)
         let ease = 1.0 - pow(1.0 - p, 3.0)
         displayedValue = mix(animFrom, animTo, ease)
-        if p >= 1.0 {
+        if p >= 1.0 || displayedValue.rounded() == animTo {
             displayedValue = animTo
             animating = false
             stopDisplayLink()
         }
-        markFullRedraw()
-        renderNowIfNeeded()
+        if previous != displayedValue.rounded() { markFullRedraw() }
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
@@ -231,8 +268,10 @@ final class HeatLegendNSView: MonochromeLayerView {
         if self.feed !== liveFeed {
             if let id = listenerId { self.feed?.removeReportListener(id) }
             self.feed = liveFeed
-            self.listenerId = liveFeed.addReportListener { [weak self] r, _ in
-                self?.update(maximum: r.maximum)
+            self.listenerId = liveFeed.addReportListener { [weak self] r, liveTick in
+                guard let self else { return }
+                if liveTick && self.isHiddenOrHasHiddenAncestor { return }
+                self.update(maximum: r.maximum)
             }
         }
         let pcChanged = pc != self.pc

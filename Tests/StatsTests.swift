@@ -6,7 +6,7 @@ import Foundation
         precondition(settle(0.25) == 0.26171875 && settle(0.5) == 0.6875 && settle(0.75) == 0.94921875)
         for t in 0..<520 { precondition(settle(Double(t) / 520) <= settle(Double(t+1) / 520)) }
         let hour = Clock.hour()
-        var counter = Counter()
+        var counter = ReferenceCounter()
         var data = Hours()
         counter.input(55, down: true, mask: 8, tick: 0, hour: hour, into: &data)
         counter.input(8, down: true, mask: 8, tick: 1_000_000, hour: hour, into: &data)
@@ -87,13 +87,14 @@ import Foundation
         let emptyRuns = try reader.history()
         let emptyPace = try reader.readPace(from: hour, through: hour)
         precondition(empty.isEmpty && emptyRuns.isEmpty && emptyPace.isEmpty)
-        let begin = Date()
+        let begin = ContinuousClock.now
         var aggregate = Hours()
         for i in 0..<500000 {
             let time = UInt64(i) * 100_000_000
             counter.input(i % 50, down: true, tick: time, hour: hour, into: &aggregate)
             counter.input(i % 50, down: false, tick: time + 10_000_000, hour: hour, into: &aggregate)
         }
+        let elapsed = begin.duration(to: .now)
         precondition(aggregate[hour]!.total(.presses).presses == 500000)
 
         // Verify fast gmtime_r Clock.label equivalence across all 6 patterns and leap/boundary dates.
@@ -112,10 +113,14 @@ import Foundation
             }
         }
 
-        // Verify zero-alloc integer/duration/share formatting edge cases.
+        // Verify integer/duration/share formatting edge cases.
         precondition(formatGroupedInt(0) == "0" && formatGroupedInt(999) == "999")
         precondition(formatGroupedInt(1000) == "1,000" && formatGroupedInt(1_234_567) == "1,234,567")
         precondition(formatGroupedInt(-42) == "-42" && formatGroupedInt(-1_000_000) == "-1,000,000")
+        precondition(formatGroupedInt(Int.min) == "-9,223,372,036,854,775,808")
+        precondition(formatGroupedInt(Int.max) == "9,223,372,036,854,775,807")
+        precondition(share(Int.max, Int.max) == "100%")
+        precondition(Metric.presses.format(10_500, compact: true) == "10k")
         precondition(Metric.presses.format(999, compact: true) == "999")
         precondition(Metric.presses.format(1000, compact: true) == "1.0k")
         precondition(Metric.presses.format(12_400, compact: true) == "12k")
@@ -151,10 +156,8 @@ import Foundation
                     let base = ReportBase(
                         sample, start: d - 6, end: d, metric: m, graph: g, key: keyOpt, brush: brushOpt,
                         excludingHour: liveH)
-                    let inc = base.finalize(
-                        board: usBoard, metric: m, key: keyOpt, brush: brushOpt,
-                        liveHour: liveH, liveBucket: mutatedSample[liveH])
-                    let full = Report(
+                    let inc = base.finalize(board: usBoard, liveBucket: mutatedSample[liveH])
+                    let full = ReferenceReport(
                         mutatedSample, board: usBoard, start: d - 6, end: d, metric: m, graph: g, key: keyOpt,
                         brush: brushOpt)
                     precondition(inc.bars == full.bars && inc.bucket == full.bucket && inc.total == full.total)
@@ -164,16 +167,17 @@ import Foundation
                     precondition(inc.counted == full.counted && inc.shortcuts == full.shortcuts)
                     precondition(inc.topStreak == full.topStreak && inc.topDay == full.topDay && inc.topHour == full.topHour)
                     precondition(inc.pressMap == full.pressMap && inc.heat == full.heat && inc.amounts == full.amounts)
-                    precondition(inc.maximum == full.maximum && inc.maxAmount == full.maxAmount)
-                    precondition(inc.distinctShortcuts == full.distinctShortcuts)
-                    precondition(inc.topShortcutKey == full.topShortcutKey && inc.topPlainKey == full.topPlainKey)
+                    precondition(inc.maximum == full.maximum && inc.maxAmount == (full.amounts.values.max() ?? 0))
+                    let combos = full.bucket.filter { $0.key >= 128 }
+                    precondition(inc.distinctShortcuts == combos.count)
+                    precondition(inc.topShortcutKey.flatMap { combos[$0]?.presses } == combos.values.map(\.presses).max())
+                    precondition(inc.topPlainKey.flatMap { full.pressMap[$0] } == full.pressMap.values.max())
                     precondition(inc.fingers == full.fingers && inc.groups == full.groups && inc.rows == full.rows)
                 }
             }
         }
 
-        print(
-            "PASS. 1,000,000 synthetic counter updates in \(Date().timeIntervalSince(begin)) seconds. \(aggregate[hour]!.count) aggregate rows."
-        )
+        try integrationTests(directory: URL(fileURLWithPath: CommandLine.arguments[1]))
+        print("PASS. Reports and storage. 1,000,000 Swift reference updates in \(elapsed).")
     }
 }

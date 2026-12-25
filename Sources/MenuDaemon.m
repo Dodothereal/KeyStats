@@ -21,6 +21,7 @@
 extern char **environ;
 
 // Compact binary wire protocol shared with Channel.swift (little-endian).
+static const size_t kMaxPayload = 4 * 1024 * 1024;
 static const uint32_t kSnapshotMagic = 0x3153534Bu; // "KSS1"
 enum {
     kFlagListening     = 1u << 0,
@@ -43,14 +44,14 @@ typedef struct {
 } KeyEntry;
 
 typedef struct {
-    int32_t hour;
     uint32_t active;
     uint32_t peak;
     uint32_t presses;
-} PaceEntry;
+} PaceCounts;
 
 typedef struct {
     int32_t hour;
+    PaceCounts pace;
     KeyCounts plain[128];
     uint64_t plainMask[2];
     KeyEntry *chords;
@@ -58,7 +59,7 @@ typedef struct {
     uint32_t chordCap;
 } HourBucket;
 
-// Static lookup tables for zero-overhead event tap decoding.
+// Index physical key codes directly when decoding modifier changes.
 static uint64_t gFlagBit[128];
 static uint8_t gModBit[128];
 
@@ -79,6 +80,28 @@ static void init_tables(void) {
     gModBit[55] = 8; gModBit[54] = 8;
 }
 
+static inline int ring_index(int64_t sec) {
+    int r = (int)(sec % 60);
+    return r < 0 ? r + 60 : r;
+}
+
+static inline int64_t floor_div60(int64_t sec) {
+    int64_t q = sec / 60;
+    int64_t r = sec % 60;
+    if (r < 0) q -= 1;
+    return q;
+}
+
+static inline uint32_t clamp_u32(int64_t v) {
+    if (v <= 0) return 0;
+    if (v > (int64_t)UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)v;
+}
+
+static inline uint64_t clamp_u64_pos(int64_t v) {
+    return v > 0 ? (uint64_t)v : 0ULL;
+}
+
 static inline void bucket_init(HourBucket *b, int32_t hour) {
     memset(b, 0, sizeof(*b));
     b->hour = hour;
@@ -93,6 +116,7 @@ static inline void bucket_free(HourBucket *b) {
 
 static inline void bucket_clear(HourBucket *b, int32_t hour) {
     b->hour = hour;
+    b->pace = (PaceCounts){0};
     b->plainMask[0] = 0;
     b->plainMask[1] = 0;
     b->chordCount = 0;
@@ -118,6 +142,7 @@ static KeyCounts *bucket_get_chord(HourBucket *b, uint16_t k) {
     }
     if (b->chordCount == b->chordCap) {
         uint32_t nextCap = b->chordCap ? b->chordCap * 2 : 16;
+        if (nextCap < b->chordCap) return NULL;
         KeyEntry *next = (KeyEntry *)realloc(b->chords, nextCap * sizeof(KeyEntry));
         if (!next) return NULL;
         b->chords = next;
@@ -140,6 +165,33 @@ static inline void counts_add(KeyCounts *dst, const KeyCounts *src) {
     dst->repeats += src->repeats;
 }
 
+static inline void pace_add(PaceCounts *dst, const PaceCounts *increment) {
+    dst->active = MIN(60, dst->active + increment->active);
+    dst->peak = MAX(dst->peak, increment->peak);
+    dst->presses += increment->presses;
+}
+
+// Only called on a temporary bucket. On error the caller discards the entire result.
+static bool bucket_overlay(HourBucket *dst, const HourBucket *src) {
+    if (bucket_is_empty(src)) return true;
+    pace_add(&dst->pace, &src->pace);
+    for (int w = 0; w < 2; w++) {
+        uint64_t mask = src->plainMask[w];
+        while (mask) {
+            int bit = __builtin_ctzll(mask);
+            mask &= (mask - 1);
+            int k = (w << 6) + bit;
+            counts_add(bucket_get_plain(dst, (uint16_t)k), &src->plain[k]);
+        }
+    }
+    for (uint32_t i = 0; i < src->chordCount; i++) {
+        KeyCounts *c = bucket_get_chord(dst, src->chords[i].key);
+        if (!c) return false;
+        counts_add(c, &src->chords[i].counts);
+    }
+    return true;
+}
+
 static int32_t wall_hour_for_sec(time_t sec, int64_t *start_sec, int64_t *end_sec) {
     struct tm lt;
     localtime_r(&sec, &lt);
@@ -154,25 +206,32 @@ static int32_t wall_hour_for_sec(time_t sec, int64_t *start_sec, int64_t *end_se
     return h;
 }
 
-// Growable byte buffer for zero-JSON binary framing.
+// Growable byte buffer for binary framing with explicit OOM propagation.
 typedef struct {
     uint8_t *data;
     size_t len;
     size_t cap;
+    bool oom;
 } ByteBuf;
 
 static bool buf_reserve(ByteBuf *b, size_t extra) {
+    if (b->oom) return false;
+    if (extra > SIZE_MAX - b->len) { b->oom = true; return false; }
     if (b->len + extra <= b->cap) return true;
     size_t next = b->cap ? b->cap * 2 : 512;
-    while (next < b->len + extra) next *= 2;
+    while (next < b->len + extra) {
+        if (next > SIZE_MAX / 2) { next = b->len + extra; break; }
+        next *= 2;
+    }
     uint8_t *p = (uint8_t *)realloc(b->data, next);
-    if (!p) return false;
+    if (!p) { b->oom = true; return false; }
     b->data = p;
     b->cap = next;
     return true;
 }
 
 static inline void buf_put(ByteBuf *b, const void *src, size_t n) {
+    if (n == 0) return;
     if (!buf_reserve(b, n)) return;
     memcpy(b->data + b->len, src, n);
     b->len += n;
@@ -259,7 +318,7 @@ static void release_allocator_memory(void) {
     int32_t _heldHour[128];
     uint64_t _heldTick[128];
 
-    // Pending unflushed counts: active wallHour + overflow hours (held across hour boundary)
+    // Pending deltas stay with their original hour until a successful commit.
     HourBucket _pendingMain;
     HourBucket *_pendingExtra;
     uint32_t _pendingExtraCount;
@@ -268,23 +327,24 @@ static void release_allocator_memory(void) {
     // Rolling 60-second speed ring buffer
     uint32_t _speedRing[60];
     int64_t _speedAnchorSec;
+    BOOL _hasSpeedAnchor;
 
     // Hourly pace tracking
-    PaceEntry _currentPace;
-    BOOL _hasCurrentPace;
-    PaceEntry *_pendingPace;
-    uint32_t _pendingPaceCount;
-    uint32_t _pendingPaceCap;
+    // Keep the current minute across successful 10-second commits.
     int64_t _lastMinute;
+    BOOL _hasLastMinute;
     uint32_t _minuteCount;
 
-    // Live cache ONLY allocated while Dashboard is connected (zero SQLite reads during typing!)
+    // Combined totals for the current hour, allocated only while a dashboard is connected.
     HourBucket *_viewedBucket;
+    BOOL _viewedBucketValid;
     uint64_t _dirtyPlainMask[2];
     uint16_t *_dirtyChords;
     uint32_t _dirtyChordCount;
     uint32_t _dirtyChordCap;
     BOOL _needFullPublish;
+    BOOL _reloadHistory;
+    uint32_t _readRetryCount;
 
     // SQLite writer + persistent prepared statements
     sqlite3 *_db;
@@ -292,18 +352,29 @@ static void release_allocator_memory(void) {
     sqlite3_stmt *_savePaceStmt;
     sqlite3_stmt *_readHourStmt;
     sqlite3_stmt *_readPaceStmt;
+    uint32_t _flushRetryCount;
 
-    // GCD timers (nil when idle -> 0 wakeups/sec)
+    // One-shot timers, nil between batches and after a successful retry.
     dispatch_source_t _saveTimer;
     dispatch_source_t _refreshTimer;
 
-    // Child Dashboard process & anonymous pipes
+    // Dashboard and nonblocking anonymous pipes, confined to the main queue.
     pid_t _childPid;
+    BOOL _childClosing;
+    BOOL _reopenAfterExit;
     int _writeFd;
     int _readFd;
     dispatch_source_t _readSource;
+    dispatch_source_t _writeSource;
     dispatch_source_t _procSource;
-    dispatch_queue_t _writeQueue;
+    BOOL _writeSourceSuspended;
+    uint8_t *_outBuf;
+    size_t _outOff;
+    size_t _outLen;
+    BOOL _hasPendingPub;
+    BOOL _pendingPubReset;
+    BOOL _pendingPubFull;
+    BOOL _pendingPubTimeChanged;
 }
 
 static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -323,44 +394,40 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     _writeFd = -1;
     _readFd = -1;
     _childPid = -1;
-    _lastMinute = -1;
     _hourStartSec = 0;
     _hourEndSec = 0;
     _wallHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
     bucket_init(&_pendingMain, _wallHour);
-    _writeQueue = dispatch_queue_create("app.devved.keystats.ipc", DISPATCH_QUEUE_SERIAL);
     signal(SIGPIPE, SIG_IGN);
 
+#ifndef KEYSTATS_DAEMON_TESTING
     Boolean exists = false;
     Boolean val = CFPreferencesGetAppBooleanValue(CFSTR("paused"), kCFPreferencesCurrentApplication, &exists);
     _paused = (exists && val) ? YES : NO;
+#endif
     return self;
 }
 
 - (void)dealloc {
     [self detachTap];
+    [self cancelSaveTimer];
+    [self cancelRefreshTimer];
+    [self teardownPipeSources];
     [self closeDatabase];
     bucket_free(&_pendingMain);
     for (uint32_t i = 0; i < _pendingExtraCount; i++) bucket_free(&_pendingExtra[i]);
     free(_pendingExtra);
-    free(_pendingPace);
     [self freeViewedCache];
 }
 
 #pragma mark - SQLite
 
-- (void)openDatabase {
-    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
-    NSString *base = dirs.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
-    NSString *dir = [base stringByAppendingPathComponent:@"Key Stats"];
-    mkdir(dir.fileSystemRepresentation, 0700);
-    chmod(dir.fileSystemRepresentation, 0700);
-    NSString *path = [dir stringByAppendingPathComponent:@"Stats.sqlite"];
-
-    if (sqlite3_open_v2(path.fileSystemRepresentation, &_db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+- (BOOL)openDatabaseAtPath:(const char *)path {
+    [self closeDatabase];
+    if (sqlite3_open_v2(path, &_db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
         _problem = _db ? [NSString stringWithUTF8String:sqlite3_errmsg(_db)] : @"Could not open Stats.sqlite";
         [self closeDatabase];
-        return;
+        return NO;
     }
     sqlite3_busy_timeout(_db, 500);
     const char *setup =
@@ -377,17 +444,40 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         _problem = err ? [NSString stringWithUTF8String:err] : @"SQLite setup failed";
         if (err) sqlite3_free(err);
         [self closeDatabase];
-        return;
+        return NO;
     }
-    sqlite3_prepare_v2(
-        _db,
+    const char *sqlSaveSum =
         "INSERT INTO sums VALUES(?,?,?,?,?,?) ON CONFLICT(h,k) DO UPDATE SET "
-        "n=n+excluded.n, ms=ms+excluded.ms, releases=releases+excluded.releases, repeats=repeats+excluded.repeats",
-        -1, &_saveSumStmt, NULL);
-    sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO pace VALUES(?,?,?,?)", -1, &_savePaceStmt, NULL);
-    sqlite3_prepare_v2(_db, "SELECT k, n, ms, releases, repeats FROM sums WHERE h=?", -1, &_readHourStmt, NULL);
-    sqlite3_prepare_v2(_db, "SELECT active, peak, presses FROM pace WHERE h=?", -1, &_readPaceStmt, NULL);
+        "n=n+excluded.n, ms=ms+excluded.ms, releases=releases+excluded.releases, repeats=repeats+excluded.repeats";
+    // Pace lives in the same uncommitted hour as its key counts. The write never
+    // depends on reading a baseline, including after a failed save or clock change.
+    const char *sqlSavePace =
+        "INSERT INTO pace VALUES(?,?,?,?) ON CONFLICT(h) DO UPDATE SET "
+        "active=min(60,active+excluded.active), peak=max(peak,excluded.peak), "
+        "presses=presses+excluded.presses";
+    const char *sqlReadHour = "SELECT k, n, ms, releases, repeats FROM sums WHERE h=?";
+    const char *sqlReadPace = "SELECT active, peak, presses FROM pace WHERE h=?";
+
+    if (sqlite3_prepare_v2(_db, sqlSaveSum, -1, &_saveSumStmt, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(_db, sqlSavePace, -1, &_savePaceStmt, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(_db, sqlReadHour, -1, &_readHourStmt, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(_db, sqlReadPace, -1, &_readPaceStmt, NULL) != SQLITE_OK) {
+        _problem = [NSString stringWithFormat:@"SQLite prepare failed: %s", sqlite3_errmsg(_db)];
+        [self closeDatabase];
+        return NO;
+    }
     sqlite3_db_release_memory(_db);
+    return YES;
+}
+
+- (void)openDatabase {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+    NSString *dir = [base stringByAppendingPathComponent:@"Key Stats"];
+    mkdir(dir.fileSystemRepresentation, 0700);
+    chmod(dir.fileSystemRepresentation, 0700);
+    NSString *path = [dir stringByAppendingPathComponent:@"Stats.sqlite"];
+    [self openDatabaseAtPath:path.fileSystemRepresentation];
 }
 
 - (void)closeDatabase {
@@ -398,68 +488,95 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (_db) { sqlite3_close(_db); _db = NULL; }
 }
 
-- (void)readHour:(int32_t)hour intoBucket:(HourBucket *)dst {
-    bucket_clear(dst, hour);
-    if (!_db || !_readHourStmt) return;
+- (BOOL)readHour:(int32_t)hour intoBucket:(HourBucket *)dst {
+    if (!_db || !_readHourStmt || !dst) return NO;
+    HourBucket tmp;
+    bucket_init(&tmp, hour);
+
     sqlite3_reset(_readHourStmt);
-    sqlite3_bind_int64(_readHourStmt, 1, hour);
-    while (sqlite3_step(_readHourStmt) == SQLITE_ROW) {
+    if (sqlite3_bind_int64(_readHourStmt, 1, hour) != SQLITE_OK) {
+        sqlite3_reset(_readHourStmt);
+        bucket_free(&tmp);
+        return NO;
+    }
+
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(_readHourStmt)) == SQLITE_ROW) {
         int64_t k = sqlite3_column_int64(_readHourStmt, 0);
-        if (k < 0 || k > 65535) continue;
-        KeyCounts *c = bucket_get(dst, (uint16_t)k);
-        if (!c) continue;
-        c->presses = (uint32_t)sqlite3_column_int64(_readHourStmt, 1);
-        c->ms = (uint64_t)sqlite3_column_int64(_readHourStmt, 2);
-        c->releases = (uint32_t)sqlite3_column_int64(_readHourStmt, 3);
-        c->repeats = (uint32_t)sqlite3_column_int64(_readHourStmt, 4);
+        if (k < 0 || k > 2047) continue;
+        KeyCounts *c = bucket_get(&tmp, (uint16_t)k);
+        if (!c) {
+            sqlite3_reset(_readHourStmt);
+            sqlite3_db_release_memory(_db);
+            bucket_free(&tmp);
+            return NO;
+        }
+        c->presses = clamp_u32(sqlite3_column_int64(_readHourStmt, 1));
+        c->ms = clamp_u64_pos(sqlite3_column_int64(_readHourStmt, 2));
+        c->releases = clamp_u32(sqlite3_column_int64(_readHourStmt, 3));
+        c->repeats = clamp_u32(sqlite3_column_int64(_readHourStmt, 4));
     }
     sqlite3_reset(_readHourStmt);
     sqlite3_db_release_memory(_db);
+
+    if (rc != SQLITE_DONE || ![self readPaceForHour:hour outPace:&tmp.pace]) {
+        bucket_free(&tmp);
+        return NO;
+    }
+    bucket_free(dst);
+    *dst = tmp;
+    return YES;
 }
 
-- (PaceEntry)readPaceForHour:(int32_t)hour {
-    PaceEntry p = { .hour = hour, .active = 0, .peak = 0, .presses = 0 };
-    if (!_db || !_readPaceStmt) return p;
-    sqlite3_reset(_readPaceStmt);
-    sqlite3_bind_int64(_readPaceStmt, 1, hour);
-    if (sqlite3_step(_readPaceStmt) == SQLITE_ROW) {
-        p.active = (uint32_t)sqlite3_column_int64(_readPaceStmt, 0);
-        p.peak = (uint32_t)sqlite3_column_int64(_readPaceStmt, 1);
-        p.presses = (uint32_t)sqlite3_column_int64(_readPaceStmt, 2);
+- (BOOL)readPaceForHour:(int32_t)hour outPace:(PaceCounts *)outPace {
+    sqlite3_stmt *stmt = _readPaceStmt;
+    if (!stmt || sqlite3_bind_int64(stmt, 1, hour) != SQLITE_OK) return NO;
+    PaceCounts p = {0};
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        p.active = MIN(60, clamp_u32(sqlite3_column_int64(stmt, 0)));
+        p.peak = clamp_u32(sqlite3_column_int64(stmt, 1));
+        p.presses = clamp_u32(sqlite3_column_int64(stmt, 2));
+        rc = sqlite3_step(stmt);
     }
-    sqlite3_reset(_readPaceStmt);
-    return p;
+    sqlite3_reset(stmt);
+    if (rc != SQLITE_DONE) return NO;
+    *outPace = p;
+    return YES;
+}
+
+static BOOL save_counts(sqlite3_stmt *stmt, int32_t hour, uint16_t key, const KeyCounts *c) {
+    BOOL ok = sqlite3_bind_int64(stmt, 1, hour) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 2, key) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 3, c->presses) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 4, (sqlite3_int64)c->ms) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 5, c->releases) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 6, c->repeats) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_reset(stmt);
+    return ok;
 }
 
 - (BOOL)saveBucket:(const HourBucket *)b {
-    int64_t h64 = b->hour;
+    if (b->pace.presses) {
+        sqlite3_stmt *stmt = _savePaceStmt;
+        BOOL ok = sqlite3_bind_int64(stmt, 1, b->hour) == SQLITE_OK &&
+                  sqlite3_bind_int64(stmt, 2, b->pace.active) == SQLITE_OK &&
+                  sqlite3_bind_int64(stmt, 3, b->pace.peak) == SQLITE_OK &&
+                  sqlite3_bind_int64(stmt, 4, b->pace.presses) == SQLITE_OK &&
+                  sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_reset(stmt);
+        if (!ok) return NO;
+    }
     for (int w = 0; w < 2; w++) {
-        uint64_t mask = b->plainMask[w];
-        while (mask) {
-            int bit = __builtin_ctzll(mask);
-            mask &= (mask - 1);
-            int k = (w << 6) + bit;
-            const KeyCounts *c = &b->plain[k];
-            sqlite3_bind_int64(_saveSumStmt, 1, h64);
-            sqlite3_bind_int64(_saveSumStmt, 2, k);
-            sqlite3_bind_int64(_saveSumStmt, 3, c->presses);
-            sqlite3_bind_int64(_saveSumStmt, 4, (sqlite3_int64)c->ms);
-            sqlite3_bind_int64(_saveSumStmt, 5, c->releases);
-            sqlite3_bind_int64(_saveSumStmt, 6, c->repeats);
-            if (sqlite3_step(_saveSumStmt) != SQLITE_DONE) return NO;
-            sqlite3_reset(_saveSumStmt);
+        for (uint64_t mask = b->plainMask[w]; mask; mask &= mask - 1) {
+            uint16_t k = (uint16_t)((w << 6) + __builtin_ctzll(mask));
+            if (!save_counts(_saveSumStmt, b->hour, k, &b->plain[k])) return NO;
         }
     }
     for (uint32_t i = 0; i < b->chordCount; i++) {
         const KeyEntry *e = &b->chords[i];
-        sqlite3_bind_int64(_saveSumStmt, 1, h64);
-        sqlite3_bind_int64(_saveSumStmt, 2, e->key);
-        sqlite3_bind_int64(_saveSumStmt, 3, e->counts.presses);
-        sqlite3_bind_int64(_saveSumStmt, 4, (sqlite3_int64)e->counts.ms);
-        sqlite3_bind_int64(_saveSumStmt, 5, e->counts.releases);
-        sqlite3_bind_int64(_saveSumStmt, 6, e->counts.repeats);
-        if (sqlite3_step(_saveSumStmt) != SQLITE_DONE) return NO;
-        sqlite3_reset(_saveSumStmt);
+        if (!save_counts(_saveSumStmt, b->hour, e->key, &e->counts)) return NO;
     }
     return YES;
 }
@@ -479,6 +596,24 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 }
 
+- (void)scheduleSaveTimerAfterSeconds:(int64_t)seconds {
+    if (_saveTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _saveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        _saveTimer, dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 1LL * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(_saveTimer, ^{
+        MenuDaemon *s = weakSelf;
+        if (!s) return;
+        BOOL wasRetry = s->_flushRetryCount > 0;
+        BOOL saved = [s flush];
+        if (s->_viewing && (wasRetry || !saved || s->_reloadHistory)) {
+            [s publishWithReset:NO full:wasRetry timeChanged:NO];
+        }
+    });
+    dispatch_resume(_saveTimer);
+}
+
 - (void)cancelRefreshTimer {
     if (_refreshTimer) {
         dispatch_source_cancel(_refreshTimer);
@@ -486,53 +621,47 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 }
 
-- (void)flush {
-    [self cancelSaveTimer];
-    if (!_db || ![self hasPendingData]) return;
+- (void)discardPending {
+    bucket_clear(&_pendingMain, _wallHour);
+    for (uint32_t i = 0; i < _pendingExtraCount; i++) bucket_free(&_pendingExtra[i]);
+    _pendingExtraCount = 0;
+    _flushRetryCount = 0;
+}
 
-    if (sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
-        _problem = [NSString stringWithFormat:@"Couldn't save stats. %s", sqlite3_errmsg(_db)];
-        return;
-    }
-    BOOL ok = YES;
-    for (uint32_t i = 0; ok && i < _pendingPaceCount; i++) {
-        const PaceEntry *p = &_pendingPace[i];
-        sqlite3_bind_int64(_savePaceStmt, 1, p->hour);
-        sqlite3_bind_int64(_savePaceStmt, 2, p->active);
-        sqlite3_bind_int64(_savePaceStmt, 3, p->peak);
-        sqlite3_bind_int64(_savePaceStmt, 4, p->presses);
-        ok = (sqlite3_step(_savePaceStmt) == SQLITE_DONE);
-        sqlite3_reset(_savePaceStmt);
-    }
-    if (ok && _hasCurrentPace) {
-        sqlite3_bind_int64(_savePaceStmt, 1, _currentPace.hour);
-        sqlite3_bind_int64(_savePaceStmt, 2, _currentPace.active);
-        sqlite3_bind_int64(_savePaceStmt, 3, _currentPace.peak);
-        sqlite3_bind_int64(_savePaceStmt, 4, _currentPace.presses);
-        ok = (sqlite3_step(_savePaceStmt) == SQLITE_DONE);
-        sqlite3_reset(_savePaceStmt);
-    }
-    if (ok && !bucket_is_empty(&_pendingMain)) {
-        ok = [self saveBucket:&_pendingMain];
-    }
+- (BOOL)flush {
+    [self cancelSaveTimer];
+    if (![self hasPendingData]) return YES;
+
+    BOOL began = _db && _saveSumStmt && _savePaceStmt &&
+        sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+    BOOL ok = began && [self saveBucket:&_pendingMain];
     for (uint32_t i = 0; ok && i < _pendingExtraCount; i++) {
-        if (!bucket_is_empty(&_pendingExtra[i])) {
-            ok = [self saveBucket:&_pendingExtra[i]];
-        }
+        ok = [self saveBucket:&_pendingExtra[i]];
     }
+
     if (ok && sqlite3_exec(_db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
-        bucket_clear(&_pendingMain, _wallHour);
-        for (uint32_t i = 0; i < _pendingExtraCount; i++) bucket_free(&_pendingExtra[i]);
-        _pendingExtraCount = 0;
-        _pendingPaceCount = 0;
-        if (_hasCurrentPace && _currentPace.hour != _wallHour) _hasCurrentPace = NO;
-    } else {
-        _problem = [NSString stringWithFormat:@"Couldn't save stats. %s", sqlite3_errmsg(_db)];
-        sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
+        // A release from a previous hour might have committed before the next
+        // live frame. Invalidate the historical report even if no more keys arrive.
+        if (_viewing && (_pendingExtraCount || _pendingMain.hour != _wallHour)) {
+            _reloadHistory = YES;
+            _needFullPublish = YES;
+        }
+        [self discardPending];
+        sqlite3_db_release_memory(_db);
+        return YES;
     }
-    sqlite3_reset(_saveSumStmt);
-    sqlite3_reset(_savePaceStmt);
-    sqlite3_db_release_memory(_db);
+
+    if (_flushRetryCount == 0) {
+        _problem = _db ? [NSString stringWithFormat:@"Couldn't save stats. %s", sqlite3_errmsg(_db)]
+                       : @"Couldn't save stats. Database unavailable.";
+    }
+    if (began) sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
+    if (_db) sqlite3_db_release_memory(_db);
+    // Retry even if typing stops. No pending state is mutated before COMMIT.
+    int64_t delay = MIN(60LL, 10LL << MIN(_flushRetryCount, 3u));
+    if (_flushRetryCount < 3) _flushRetryCount++;
+    [self scheduleSaveTimerAfterSeconds:delay];
+    return NO;
 }
 
 #pragma mark - Viewed Cache (only while Dashboard is open)
@@ -543,57 +672,64 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         free(_viewedBucket);
         _viewedBucket = NULL;
     }
+    _viewedBucketValid = NO;
     free(_dirtyChords);
     _dirtyChords = NULL;
     _dirtyChordCount = 0;
     _dirtyChordCap = 0;
     _dirtyPlainMask[0] = 0;
     _dirtyPlainMask[1] = 0;
+    _readRetryCount = 0;
+    _reloadHistory = NO;
 }
 
-- (void)seedViewedCacheForHour:(int32_t)hour {
-    if (!_viewedBucket) {
-        _viewedBucket = (HourBucket *)calloc(1, sizeof(HourBucket));
-        bucket_init(_viewedBucket, hour);
+- (BOOL)buildCombinedBucketForHour:(int32_t)hour outBucket:(HourBucket *)dst {
+    HourBucket loaded;
+    bucket_init(&loaded, hour);
+    if (![self readHour:hour intoBucket:&loaded]) {
+        bucket_free(&loaded);
+        return NO;
     }
-    [self readHour:hour intoBucket:_viewedBucket];
-    // Overlay any unflushed pending counts for this hour.
     if (_pendingMain.hour == hour && !bucket_is_empty(&_pendingMain)) {
-        for (int w = 0; w < 2; w++) {
-            uint64_t mask = _pendingMain.plainMask[w];
-            while (mask) {
-                int bit = __builtin_ctzll(mask);
-                mask &= (mask - 1);
-                int k = (w << 6) + bit;
-                counts_add(bucket_get_plain(_viewedBucket, (uint16_t)k), &_pendingMain.plain[k]);
-            }
-        }
-        for (uint32_t i = 0; i < _pendingMain.chordCount; i++) {
-            KeyCounts *dst = bucket_get_chord(_viewedBucket, _pendingMain.chords[i].key);
-            if (dst) counts_add(dst, &_pendingMain.chords[i].counts);
+        if (!bucket_overlay(&loaded, &_pendingMain)) {
+            bucket_free(&loaded);
+            return NO;
         }
     }
     for (uint32_t e = 0; e < _pendingExtraCount; e++) {
-        HourBucket *eb = &_pendingExtra[e];
+        const HourBucket *eb = &_pendingExtra[e];
         if (eb->hour != hour || bucket_is_empty(eb)) continue;
-        for (int w = 0; w < 2; w++) {
-            uint64_t mask = eb->plainMask[w];
-            while (mask) {
-                int bit = __builtin_ctzll(mask);
-                mask &= (mask - 1);
-                int k = (w << 6) + bit;
-                counts_add(bucket_get_plain(_viewedBucket, (uint16_t)k), &eb->plain[k]);
-            }
-        }
-        for (uint32_t i = 0; i < eb->chordCount; i++) {
-            KeyCounts *dst = bucket_get_chord(_viewedBucket, eb->chords[i].key);
-            if (dst) counts_add(dst, &eb->chords[i].counts);
+        if (!bucket_overlay(&loaded, eb)) {
+            bucket_free(&loaded);
+            return NO;
         }
     }
+    bucket_free(dst);
+    *dst = loaded;
+    return YES;
+}
+
+- (BOOL)seedViewedCacheForHour:(int32_t)hour {
+    if (!_viewedBucket) {
+        _viewedBucket = (HourBucket *)calloc(1, sizeof(HourBucket));
+        if (!_viewedBucket) {
+            _viewedBucketValid = NO;
+            _needFullPublish = YES;
+            return NO;
+        }
+        bucket_init(_viewedBucket, hour);
+    }
+    if (![self buildCombinedBucketForHour:hour outBucket:_viewedBucket]) {
+        _viewedBucketValid = NO;
+        _needFullPublish = YES;
+        return NO;
+    }
+    _viewedBucketValid = YES;
     _dirtyPlainMask[0] = 0;
     _dirtyPlainMask[1] = 0;
     _dirtyChordCount = 0;
     _needFullPublish = YES;
+    return YES;
 }
 
 - (void)markViewedDirtyKey:(uint16_t)k {
@@ -607,28 +743,49 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (_dirtyChordCount == _dirtyChordCap) {
         uint32_t nextCap = _dirtyChordCap ? _dirtyChordCap * 2 : 16;
         uint16_t *next = (uint16_t *)realloc(_dirtyChords, nextCap * sizeof(uint16_t));
-        if (!next) return;
+        if (!next) {
+            _needFullPublish = YES;
+            return;
+        }
         _dirtyChords = next;
         _dirtyChordCap = nextCap;
     }
     _dirtyChords[_dirtyChordCount++] = k;
 }
 
-#pragma mark - Counter & Pace Hot Path
+#pragma mark - Counter & Pace
+
+- (void)rolloverToHour:(int32_t)newHour {
+    if (newHour == _wallHour) return;
+    if (!_flushRetryCount) [self flush];
+    _wallHour = newHour;
+    _hasLastMinute = NO;
+    // On failure keep the original bucket intact. pendingBucketForHour:
+    // handles any number of additional hours until a successful commit.
+    if (!_pendingExtraCount && bucket_is_empty(&_pendingMain)) bucket_clear(&_pendingMain, newHour);
+    if (_viewing) {
+        _viewedBucketValid = NO;
+        _needFullPublish = YES;
+        _reloadHistory = YES;
+    }
+}
 
 - (HourBucket *)pendingBucketForHour:(int32_t)hour {
     if (_pendingMain.hour == hour) return &_pendingMain;
-    if (bucket_is_empty(&_pendingMain)) {
-        _pendingMain.hour = hour;
-        return &_pendingMain;
-    }
+    // A prior-hour release can be the only pending data. If a failed flush
+    // and a clock reversal revisit it, reuse that bucket before the empty slot.
     for (uint32_t i = 0; i < _pendingExtraCount; i++) {
         if (_pendingExtra[i].hour == hour) return &_pendingExtra[i];
     }
+    if (hour == _wallHour && bucket_is_empty(&_pendingMain)) {
+        _pendingMain.hour = hour;
+        return &_pendingMain;
+    }
     if (_pendingExtraCount == _pendingExtraCap) {
         uint32_t nextCap = _pendingExtraCap ? _pendingExtraCap * 2 : 4;
+        if (nextCap < _pendingExtraCap) return NULL;
         HourBucket *next = (HourBucket *)realloc(_pendingExtra, nextCap * sizeof(HourBucket));
-        if (!next) return &_pendingMain;
+        if (!next) return NULL;
         _pendingExtra = next;
         _pendingExtraCap = nextCap;
     }
@@ -637,99 +794,101 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     return b;
 }
 
-- (void)recordPressAtHour:(int32_t)hour key:(uint16_t)key {
+// Update pending totals first. A failed view-cache allocation can be recovered
+// from SQLite plus the pending bucket without lying to the dashboard.
+- (HourBucket *)recordAtHour:(int32_t)hour key:(uint16_t)key delta:(KeyCounts)delta {
     HourBucket *b = [self pendingBucketForHour:hour];
-    KeyCounts *c = bucket_get(b, key);
-    if (c) c->presses += 1;
-    if (_viewing && _viewedBucket) {
-        if (hour == _viewedBucket->hour) {
-            KeyCounts *vc = bucket_get(_viewedBucket, key);
-            if (vc) vc->presses += 1;
-            [self markViewedDirtyKey:key];
-        } else {
-            _needFullPublish = YES;
-        }
+    KeyCounts *c = b ? bucket_get(b, key) : NULL;
+    if (!c) {
+        _problem = @"Memory is low. Some activity could not be recorded.";
+        return NULL;
     }
-}
-
-- (void)recordRepeatAtHour:(int32_t)hour key:(uint16_t)key {
-    HourBucket *b = [self pendingBucketForHour:hour];
-    KeyCounts *c = bucket_get(b, key);
-    if (c) c->repeats += 1;
-    if (_viewing && _viewedBucket) {
-        if (hour == _viewedBucket->hour) {
-            KeyCounts *vc = bucket_get(_viewedBucket, key);
-            if (vc) vc->repeats += 1;
-            [self markViewedDirtyKey:key];
-        } else {
-            _needFullPublish = YES;
-        }
-    }
-}
-
-- (void)recordReleaseAtHour:(int32_t)hour key:(uint16_t)key ms:(uint64_t)ms {
-    HourBucket *b = [self pendingBucketForHour:hour];
-    KeyCounts *c = bucket_get(b, key);
-    if (c) {
-        c->ms += ms;
-        c->releases += 1;
-    }
-    if (_viewing && _viewedBucket) {
-        if (hour == _viewedBucket->hour) {
+    counts_add(c, &delta);
+    if (_viewing) {
+        if (_viewedBucketValid && _viewedBucket->hour == hour) {
             KeyCounts *vc = bucket_get(_viewedBucket, key);
             if (vc) {
-                vc->ms += ms;
-                vc->releases += 1;
+                counts_add(vc, &delta);
+                [self markViewedDirtyKey:key];
+            } else {
+                _viewedBucketValid = NO;
+                _needFullPublish = YES;
             }
-            [self markViewedDirtyKey:key];
         } else {
             _needFullPublish = YES;
         }
     }
+    return b;
 }
 
-- (void)countPaceAtSecond:(int64_t)sec {
-    if (sec != _speedAnchorSec) {
-        int64_t diff = sec - _speedAnchorSec;
+- (void)countPaceAtSecond:(int64_t)sec inBucket:(HourBucket *)bucket {
+    if (!_hasSpeedAnchor || sec != _speedAnchorSec) {
+        int64_t diff = _hasSpeedAnchor ? (sec - _speedAnchorSec) : 60;
         if (diff >= 60 || diff < 0) {
             memset(_speedRing, 0, sizeof(_speedRing));
         } else {
             for (int64_t s = _speedAnchorSec + 1; s <= sec; s++) {
-                _speedRing[s % 60] = 0;
+                _speedRing[ring_index(s)] = 0;
             }
         }
         _speedAnchorSec = sec;
+        _hasSpeedAnchor = YES;
     }
-    _speedRing[sec % 60] += 1;
+    _speedRing[ring_index(sec)] += 1;
 
-    if (!_hasCurrentPace || _currentPace.hour != _wallHour) {
-        if (_hasCurrentPace && _currentPace.hour != _wallHour) {
-            if (_pendingPaceCount == _pendingPaceCap) {
-                uint32_t nextCap = _pendingPaceCap ? _pendingPaceCap * 2 : 4;
-                PaceEntry *next = (PaceEntry *)realloc(_pendingPace, nextCap * sizeof(PaceEntry));
-                if (next) {
-                    _pendingPace = next;
-                    _pendingPaceCap = nextCap;
-                }
-            }
-            if (_pendingPaceCount < _pendingPaceCap) {
-                _pendingPace[_pendingPaceCount++] = _currentPace;
+    int64_t minute = floor_div60(sec);
+    BOOL newMinute = !_hasLastMinute || minute != _lastMinute;
+    if (newMinute) {
+        _lastMinute = minute;
+        _hasLastMinute = YES;
+        _minuteCount = 0;
+    }
+    PaceCounts delta = { .active = newMinute, .peak = ++_minuteCount, .presses = 1 };
+    pace_add(&bucket->pace, &delta);
+    if (_viewing && _viewedBucketValid) pace_add(&_viewedBucket->pace, &delta);
+}
+
+- (void)processKey:(uint16_t)key down:(BOOL)down repeating:(BOOL)repeating mask:(int)mask tick:(uint64_t)tick nowSec:(int64_t)nowSec {
+    if (key >= 128) return;
+    if (nowSec >= _hourEndSec || nowSec < _hourStartSec) {
+        int32_t newHour = wall_hour_for_sec((time_t)nowSec, &_hourStartSec, &_hourEndSec);
+        if (newHour != _wallHour) {
+            [self rolloverToHour:newHour];
+        }
+    }
+
+    uint64_t bit = 1ULL << (key & 63);
+    int word = key >> 6;
+
+    if (repeating) {
+        if (_heldMask[word] & bit) {
+            [self recordAtHour:_heldHour[key] key:key delta:(KeyCounts){ .repeats = 1 }];
+        }
+    } else if (down) {
+        if (key != 57) {
+            _heldMask[word] |= bit;
+            _heldHour[key] = _wallHour;
+            _heldTick[key] = tick;
+        }
+        HourBucket *b = [self recordAtHour:_wallHour key:key delta:(KeyCounts){ .presses = 1 }];
+        if (!b) {
+            _heldMask[word] &= ~bit;
+            return;
+        }
+        [self countPaceAtSecond:nowSec inBucket:b];
+        if ((mask & 11) != 0 && gModBit[key] == 0 && key != 57 && key != 63) {
+            [self recordAtHour:_wallHour key:(uint16_t)(key | ((mask & 15) << 7))
+                         delta:(KeyCounts){ .presses = 1 }];
+        }
+    } else if (_heldMask[word] & bit) {
+        _heldMask[word] &= ~bit;
+        if (tick >= _heldTick[key]) {
+            uint64_t ms = (tick - _heldTick[key] + 500000ULL) / 1000000ULL;
+            if (ms <= 3600000ULL) {
+                [self recordAtHour:_heldHour[key] key:key delta:(KeyCounts){ .ms = ms, .releases = 1 }];
             }
         }
-        _currentPace = [self readPaceForHour:_wallHour];
-        _hasCurrentPace = YES;
-        _lastMinute = -1;
-        _minuteCount = 0;
     }
-    int64_t curMinute = sec / 60;
-    if (curMinute != _lastMinute) {
-        _lastMinute = curMinute;
-        _minuteCount = 0;
-        if (_currentPace.active < 60) _currentPace.active += 1;
-    }
-    _minuteCount += 1;
-    if (_minuteCount > _currentPace.peak) _currentPace.peak = _minuteCount;
-    _currentPace.presses += 1;
 }
 
 - (void)receiveEvent:(CGEventType)type event:(CGEventRef)event {
@@ -768,76 +927,33 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     int64_t nowSec = (int64_t)ts.tv_sec;
-    if (nowSec >= _hourEndSec || nowSec < _hourStartSec) {
-        int32_t newHour = wall_hour_for_sec((time_t)nowSec, &_hourStartSec, &_hourEndSec);
-        if (newHour != _wallHour) {
-            [self flush];
-            _wallHour = newHour;
-            bucket_clear(&_pendingMain, _wallHour);
-            if (_viewing) {
-                [self seedViewedCacheForHour:_wallHour];
-                [self publishWithReset:NO full:YES timeChanged:YES];
-            }
-        }
-    }
-
     uint64_t tick = CGEventGetTimestamp(event);
-    uint64_t bit = 1ULL << (key & 63);
-    int word = key >> 6;
 
-    if (repeating) {
-        if (_heldMask[word] & bit) {
-            [self recordRepeatAtHour:_heldHour[key] key:key];
-        }
-    } else if (down) {
-        if (key != 57) {
-            _heldMask[word] |= bit;
-            _heldHour[key] = _wallHour;
-            _heldTick[key] = tick;
-        }
-        [self recordPressAtHour:_wallHour key:key];
-        if ((mask & 11) != 0 && gModBit[key] == 0 && key != 57 && key != 63) {
-            [self recordPressAtHour:_wallHour key:(uint16_t)(key | ((mask & 15) << 7))];
-        }
-        [self countPaceAtSecond:nowSec];
-    } else if (_heldMask[word] & bit) {
-        _heldMask[word] &= ~bit;
-        if (tick >= _heldTick[key]) {
-            uint64_t ms = (tick - _heldTick[key] + 500000ULL) / 1000000ULL;
-            if (ms <= 3600000ULL) {
-                [self recordReleaseAtHour:_heldHour[key] key:key ms:ms];
-            }
-        }
-    }
+    [self processKey:key down:down repeating:repeating mask:mask tick:tick nowSec:nowSec];
 
     if (!_saveTimer && [self hasPendingData]) {
-        __weak typeof(self) weakSelf = self;
-        _saveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(
-            _saveTimer, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 1LL * NSEC_PER_SEC);
-        dispatch_source_set_event_handler(_saveTimer, ^{
-            [weakSelf flush];
-        });
-        dispatch_resume(_saveTimer);
+        [self scheduleSaveTimerAfterSeconds:10];
     }
 
-    if (_viewing && !_refreshTimer) {
-        __weak typeof(self) weakSelf = self;
-        _refreshTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(
-            _refreshTimer, dispatch_time(DISPATCH_TIME_NOW, 250LL * NSEC_PER_MSEC), DISPATCH_TIME_FOREVER,
-            20LL * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(_refreshTimer, ^{
-            MenuDaemon *s = weakSelf;
-            if (!s) return;
-            [s cancelRefreshTimer];
-            [s publishWithReset:NO full:NO timeChanged:NO];
-        });
-        dispatch_resume(_refreshTimer);
-    }
+    [self scheduleRefreshAfterMillis:250];
 }
 
-#pragma mark - Binary Snapshot IPC
+- (void)scheduleRefreshAfterMillis:(int64_t)millis {
+    if (!_viewing || _refreshTimer || _writeFd < 0) return;
+    __weak typeof(self) weakSelf = self;
+    _refreshTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(_refreshTimer, dispatch_time(DISPATCH_TIME_NOW, millis * NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER, 20LL * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_refreshTimer, ^{
+        MenuDaemon *s = weakSelf;
+        if (!s) return;
+        [s cancelRefreshTimer];
+        [s publishWithReset:NO full:NO timeChanged:NO];
+    });
+    dispatch_resume(_refreshTimer);
+}
+
+#pragma mark - Binary Snapshot IPC (Non-Blocking, Bounded, Coalescing)
 
 - (void)appendBucketFull:(const HourBucket *)b toBuf:(ByteBuf *)buf {
     uint16_t entryCount = (uint16_t)(__builtin_popcountll(b->plainMask[0]) + __builtin_popcountll(b->plainMask[1]) + b->chordCount);
@@ -857,44 +973,78 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 }
 
-- (void)publishWithReset:(BOOL)reset full:(BOOL)forceFull timeChanged:(BOOL)timeChanged {
-    if (_writeFd < 0) return;
+static void append_pace(ByteBuf *buf, const HourBucket *bucket) {
+    buf_i32(buf, bucket->hour);
+    buf_u16(buf, (uint16_t)bucket->pace.active);
+    buf_u32(buf, bucket->pace.peak);
+    buf_u32(buf, bucket->pace.presses);
+}
 
-    BOOL sendFull = forceFull || _needFullPublish || reset;
-    if (sendFull && _viewing && (!_viewedBucket || _viewedBucket->hour != _wallHour)) {
+// Complete frames carry every unsaved hour, not just the current wall hour.
+// Only cold paths (opening, rollover and recovery) need SQLite reads.
+- (void)encodeFrameWithReset:(BOOL)reset full:(BOOL)forceFull timeChanged:(BOOL)timeChanged
+                     nowSec:(int64_t)nowSec outBuf:(ByteBuf *)outBuf {
+    BOOL full = forceFull || _needFullPublish || reset || timeChanged || _reloadHistory;
+    if (full && (!_viewedBucketValid || _viewedBucket->hour != _wallHour)) {
         [self seedViewedCacheForHour:_wallHour];
     }
 
-    // If there are unflushed pending hours other than _wallHour and we're sending a full update,
-    // flush first so the DB has all past hours and only _wallHour needs to travel over IPC.
-    if (sendFull && _pendingExtraCount > 0) {
-        [self flush];
+    ByteBuf historical = {0}, historicalPace = {0};
+    uint16_t extraCount = 0;
+    BOOL ready = _viewedBucketValid;
+    if (full && ready) {
+        for (uint32_t i = 0; i <= _pendingExtraCount; ++i) {
+            HourBucket *pending = i ? &_pendingExtra[i - 1] : &_pendingMain;
+            if (pending->hour == _wallHour || bucket_is_empty(pending)) continue;
+            HourBucket combined;
+            bucket_init(&combined, pending->hour);
+            if (extraCount >= UINT16_MAX - 1 ||
+                ![self buildCombinedBucketForHour:pending->hour outBucket:&combined]) {
+                ready = NO;
+                break;
+            }
+            [self appendBucketFull:&combined toBuf:&historical];
+            append_pace(&historicalPace, &combined);
+            bucket_free(&combined);
+            extraCount++;
+            if (historical.oom || historicalPace.oom || historical.len > kMaxPayload) {
+                ready = NO;
+                break;
+            }
+        }
+    }
+
+    if (!ready) {
+        // Never install a partial baseline. The retry must run even after the
+        // last input event, and a delayed rollover must still invalidate history.
+        _needFullPublish = YES;
+        _reloadHistory |= timeChanged;
+        if (!_readRetryCount && !_problem) _problem = @"Couldn't load live stats. Retrying…";
+        [self scheduleRefreshAfterMillis:1000LL << MIN(_readRetryCount, 5u)];
+        if (_readRetryCount < 5) _readRetryCount++;
     }
 
     ByteBuf buf = {0};
     buf_u32(&buf, kSnapshotMagic);
-    buf_u32(&buf, 0); // payload length placeholder
+    buf_u32(&buf, 0);
 
     uint8_t flags = 0;
-    if (_listening)   flags |= kFlagListening;
-    if (_paused)      flags |= kFlagPaused;
-    if (reset)        flags |= kFlagReset;
-    if (sendFull)     flags |= kFlagFullLiveHours;
-    if (timeChanged)  flags |= kFlagTimeChanged;
+    if (_listening) flags |= kFlagListening;
+    if (_paused) flags |= kFlagPaused;
+    if (reset) flags |= kFlagReset;
+    if (full && ready) flags |= kFlagFullLiveHours;
+    if (ready && (timeChanged || _reloadHistory)) flags |= kFlagTimeChanged;
     buf_u8(&buf, flags);
 
     // Compact 60s speed window (only non-zero recent seconds).
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    int64_t nowSec = (int64_t)ts.tv_sec;
     uint8_t speedOffsets[60];
     uint32_t speedVals[60];
     uint8_t speedCount = 0;
-    if (_speedAnchorSec > 0 && nowSec - _speedAnchorSec < 60) {
+    if (_hasSpeedAnchor && nowSec >= _speedAnchorSec && nowSec - _speedAnchorSec < 60) {
         for (int off = 0; off < 60; off++) {
             int64_t s = _speedAnchorSec - off;
             if (s <= nowSec - 60 || s > nowSec) continue;
-            uint32_t v = _speedRing[s % 60];
+            uint32_t v = _speedRing[ring_index(s)];
             if (v > 0) {
                 speedOffsets[speedCount] = (uint8_t)off;
                 speedVals[speedCount] = v;
@@ -909,36 +1059,18 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         buf_u32(&buf, speedVals[i]);
     }
 
-    // Pace entries.
-    uint16_t paceCount = (uint16_t)(_pendingPaceCount + (_hasCurrentPace ? 1 : 0));
-    buf_u16(&buf, paceCount);
-    for (uint32_t i = 0; i < _pendingPaceCount; i++) {
-        const PaceEntry *p = &_pendingPace[i];
-        buf_i32(&buf, p->hour);
-        buf_u16(&buf, (uint16_t)p->active);
-        buf_u32(&buf, p->peak);
-        buf_u32(&buf, p->presses);
-    }
-    if (_hasCurrentPace) {
-        buf_i32(&buf, _currentPace.hour);
-        buf_u16(&buf, (uint16_t)_currentPace.active);
-        buf_u32(&buf, _currentPace.peak);
-        buf_u32(&buf, _currentPace.presses);
-    }
+    BOOL includePace = ready && _viewedBucket->pace.presses > 0;
+    buf_u16(&buf, ready ? (uint16_t)(extraCount + includePace) : 0);
+    if (includePace) append_pace(&buf, _viewedBucket);
+    if (ready) buf_put(&buf, historicalPace.data, historicalPace.len);
+    free(historicalPace.data);
 
-    // Live hours payload: full bucket or ONLY dirty keys since last snapshot!
-    if (sendFull) {
-        if (_viewedBucket && !bucket_is_empty(_viewedBucket)) {
-            buf_u16(&buf, 1);
-            [self appendBucketFull:_viewedBucket toBuf:&buf];
-        } else {
-            buf_u16(&buf, 0);
-        }
-        _needFullPublish = NO;
-        _dirtyPlainMask[0] = 0;
-        _dirtyPlainMask[1] = 0;
-        _dirtyChordCount = 0;
-    } else if (_viewedBucket && (_dirtyPlainMask[0] || _dirtyPlainMask[1] || _dirtyChordCount > 0)) {
+    if (ready && full) {
+        BOOL includeViewed = !bucket_is_empty(_viewedBucket);
+        buf_u16(&buf, (uint16_t)(extraCount + includeViewed));
+        if (includeViewed) [self appendBucketFull:_viewedBucket toBuf:&buf];
+        buf_put(&buf, historical.data, historical.len);
+    } else if (ready && (_dirtyPlainMask[0] || _dirtyPlainMask[1] || _dirtyChordCount)) {
         uint16_t dirtyCount = (uint16_t)(__builtin_popcountll(_dirtyPlainMask[0])
                                        + __builtin_popcountll(_dirtyPlainMask[1])
                                        + _dirtyChordCount);
@@ -958,49 +1090,162 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
             uint16_t k = _dirtyChords[i];
             KeyCounts *c = bucket_get_chord(_viewedBucket, k);
             if (c) buf_key_entry(&buf, k, c);
+            else buf.oom = true;
         }
-        _dirtyPlainMask[0] = 0;
-        _dirtyPlainMask[1] = 0;
-        _dirtyChordCount = 0;
     } else {
         buf_u16(&buf, 0);
     }
 
+    free(historical.data);
+
     // Optional error message.
+    BOOL consumedProblem = NO;
     if (_problem.length > 0) {
         const char *utf8 = _problem.UTF8String;
         size_t slen = utf8 ? strlen(utf8) : 0;
         if (slen > 65535) slen = 65535;
         buf_u16(&buf, (uint16_t)slen);
         if (slen > 0) buf_put(&buf, utf8, slen);
-        _problem = nil;
+        consumedProblem = YES;
     } else {
         buf_u16(&buf, 0);
     }
 
-    if (buf.data && buf.len >= 8) {
-        uint32_t payloadLen = (uint32_t)(buf.len - 8);
-        memcpy(buf.data + 4, &payloadLen, 4);
-        int fd = _writeFd;
-        uint8_t *bytes = buf.data;
-        size_t total = buf.len;
-        dispatch_async(_writeQueue, ^{
-            size_t sent = 0;
-            while (sent < total) {
-                ssize_t n = write(fd, bytes + sent, total - sent);
-                if (n > 0) {
-                    sent += (size_t)n;
-                } else if (n < 0 && errno == EINTR) {
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            free(bytes);
-        });
-    } else {
+    if (buf.oom || !buf.data || buf.len < 8 || buf.len - 8 > kMaxPayload) {
         free(buf.data);
+        memset(outBuf, 0, sizeof(*outBuf));
+        outBuf->oom = true;
+        _needFullPublish = YES;
+        return;
     }
+
+    uint32_t payloadLen = (uint32_t)(buf.len - 8);
+    memcpy(buf.data + 4, &payloadLen, 4);
+
+    // Commit state clears only after frame serialization succeeded cleanly.
+    if (ready) {
+        _needFullPublish = NO;
+        _reloadHistory = NO;
+        _readRetryCount = 0;
+        _dirtyPlainMask[0] = 0;
+        _dirtyPlainMask[1] = 0;
+        _dirtyChordCount = 0;
+    }
+    if (consumedProblem) _problem = nil;
+    *outBuf = buf;
+}
+
+- (void)teardownWriteSource {
+    free(_outBuf);
+    _outBuf = NULL;
+    _outOff = 0;
+    _outLen = 0;
+    _hasPendingPub = NO;
+    _pendingPubReset = NO;
+    _pendingPubFull = NO;
+    _pendingPubTimeChanged = NO;
+    if (_writeSource) {
+        if (_writeSourceSuspended) {
+            dispatch_resume(_writeSource);
+            _writeSourceSuspended = NO;
+        }
+        dispatch_source_cancel(_writeSource);
+        _writeSource = nil;
+        _writeFd = -1; // closed by cancel handler
+    } else if (_writeFd >= 0) {
+        close(_writeFd);
+        _writeFd = -1;
+    }
+}
+
+- (void)teardownPipeSources {
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+        _readFd = -1; // closed by cancel handler
+    } else if (_readFd >= 0) {
+        close(_readFd);
+        _readFd = -1;
+    }
+    [self teardownWriteSource];
+    if (_procSource) {
+        dispatch_source_cancel(_procSource);
+        _procSource = nil;
+    }
+}
+
+- (void)drainOutgoingPipe {
+    while (_outBuf && _outOff < _outLen && _writeFd >= 0) {
+        ssize_t n = write(_writeFd, _outBuf + _outOff, _outLen - _outOff);
+        if (n > 0) {
+            _outOff += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (_writeSourceSuspended) {
+                _writeSourceSuspended = NO;
+                dispatch_resume(_writeSource);
+            } else if (!_writeSource) {
+                int fd = _writeFd;
+                __weak typeof(self) weakSelf = self;
+                _writeSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, (uintptr_t)fd, 0, dispatch_get_main_queue());
+                dispatch_source_set_event_handler(_writeSource, ^{
+                    [weakSelf drainOutgoingPipe];
+                });
+                dispatch_source_set_cancel_handler(_writeSource, ^{
+                    close(fd);
+                });
+                dispatch_resume(_writeSource);
+            }
+            return;
+        } else {
+            // EPIPE or fatal write error: child stopped reading.
+            [self teardownWriteSource];
+            return;
+        }
+    }
+
+    if (_outBuf && _outOff >= _outLen) {
+        free(_outBuf);
+        _outBuf = NULL;
+        _outOff = 0;
+        _outLen = 0;
+    }
+
+    if (_hasPendingPub && _writeFd >= 0) {
+        [self publishWithReset:NO full:NO timeChanged:NO];
+    } else if (_writeSource && !_writeSourceSuspended) {
+        _writeSourceSuspended = YES;
+        dispatch_suspend(_writeSource);
+    }
+}
+
+- (void)publishWithReset:(BOOL)reset full:(BOOL)forceFull timeChanged:(BOOL)timeChanged {
+    if (_writeFd < 0) return;
+    // Keep at most one serialized frame, plus flags for a fresh snapshot after
+    // it drains. Pending keys stay dirty until serialization succeeds.
+    _pendingPubReset |= reset;
+    _pendingPubFull |= forceFull || reset;
+    _pendingPubTimeChanged |= timeChanged;
+    _hasPendingPub = YES;
+    if (_outBuf) return;
+
+    ByteBuf buf = {0};
+    [self encodeFrameWithReset:_pendingPubReset full:_pendingPubFull timeChanged:_pendingPubTimeChanged
+                        nowSec:(int64_t)time(NULL) outBuf:&buf];
+    if (buf.oom || !buf.data) {
+        if (_writeSource && !_writeSourceSuspended) {
+            _writeSourceSuspended = YES;
+            dispatch_suspend(_writeSource);
+        }
+        [self scheduleRefreshAfterMillis:1000];
+        return;
+    }
+    _pendingPubReset = _pendingPubFull = _pendingPubTimeChanged = _hasPendingPub = NO;
+    _outBuf = buf.data;
+    _outOff = 0;
+    _outLen = buf.len;
+    [self drainOutgoingPipe];
 }
 
 #pragma mark - Tracking & Permissions
@@ -1038,6 +1283,9 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)recheck {
+#ifdef KEYSTATS_DAEMON_TESTING
+    return; // Synthetic tests never install a system event tap.
+#endif
     if (!_db || _paused || !CGPreflightListenEventAccess()) {
         if (_tap) [self detachTap];
         return;
@@ -1058,6 +1306,10 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (!port) return;
     _tap = port;
     _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
+    if (!_tapSource) {
+        [self detachTap];
+        return;
+    }
     CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
     CGEventTapEnable(port, true);
     _listening = YES;
@@ -1065,6 +1317,9 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)enableTracking {
+#ifdef KEYSTATS_DAEMON_TESTING
+    return;
+#endif
     if (_paused) [self toggleTracking];
     if (!CGPreflightListenEventAccess()) (void)CGRequestListenEventAccess();
     [self recheck];
@@ -1076,8 +1331,10 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 - (void)toggleTracking {
     _paused = !_paused;
+#ifndef KEYSTATS_DAEMON_TESTING
     CFPreferencesSetAppValue(CFSTR("paused"), _paused ? kCFBooleanTrue : kCFBooleanFalse, kCFPreferencesCurrentApplication);
     CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+#endif
     if (_paused) {
         [self detachTap];
         [self flush];
@@ -1087,57 +1344,64 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     [self updateStatusButton];
 }
 
-- (void)clearStats {
-    if (!_db) return;
-    [self cancelSaveTimer];
+- (BOOL)clearStats {
+    if (!_db) {
+        _problem = @"Stats storage unavailable.";
+        return NO;
+    }
     if (sqlite3_exec(_db, "BEGIN IMMEDIATE; DELETE FROM sums; DELETE FROM runs; DELETE FROM pace; COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
         _problem = [NSString stringWithUTF8String:sqlite3_errmsg(_db)];
         sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
-        return;
+        if (!_saveTimer && [self hasPendingData]) {
+            [self scheduleSaveTimerAfterSeconds:10];
+        }
+        return NO;
     }
+    [self cancelSaveTimer];
+    _problem = nil;
+    [self discardPending];
     sqlite3_db_release_memory(_db);
-    bucket_clear(&_pendingMain, _wallHour);
-    for (uint32_t i = 0; i < _pendingExtraCount; i++) bucket_free(&_pendingExtra[i]);
-    _pendingExtraCount = 0;
-    _pendingPaceCount = 0;
-    _hasCurrentPace = NO;
     memset(_speedRing, 0, sizeof(_speedRing));
     _speedAnchorSec = 0;
+    _hasSpeedAnchor = NO;
     _heldMask[0] = 0;
     _heldMask[1] = 0;
-    _lastMinute = -1;
+    _hasLastMinute = NO;
     _minuteCount = 0;
-    if (_viewedBucket) bucket_clear(_viewedBucket, _wallHour);
+    if (_viewedBucket) {
+        bucket_clear(_viewedBucket, _wallHour);
+        _viewedBucketValid = YES;
+    }
     _dirtyPlainMask[0] = 0;
     _dirtyPlainMask[1] = 0;
     _dirtyChordCount = 0;
+    _reloadHistory = NO;
     _needFullPublish = YES;
+
+#ifndef KEYSTATS_DAEMON_TESTING
+    // Also clear PracticeScore.history in the dashboard helper's preferences domain so clear survives immediate close.
+    CFPreferencesSetValue(
+        CFSTR("typingTests"), NULL, CFSTR("app.devved.keystats.dashboard"),
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(
+        CFSTR("app.devved.keystats.dashboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+#endif
+    return YES;
 }
 
 #pragma mark - Dashboard Helper Lifecycle
 
+// Called only after waitpid confirms exit. A process-exit event can run
+// before the read source, so consume any final command before closing it.
 - (void)cleanupChild {
-    if (_readSource) {
-        dispatch_source_cancel(_readSource);
-        _readSource = nil;
-    }
-    if (_procSource) {
-        dispatch_source_cancel(_procSource);
-        _procSource = nil;
-    }
-    if (_writeFd >= 0) {
-        int fd = _writeFd;
-        _writeFd = -1;
-        dispatch_async(_writeQueue, ^{ close(fd); });
-    }
-    if (_readFd >= 0) {
-        close(_readFd);
-        _readFd = -1;
-    }
     _childPid = -1;
     _viewing = NO;
+    [self drainCommands];
+    [self teardownPipeSources];
     [self cancelRefreshTimer];
     [self freeViewedCache];
+    _childClosing = NO;
+    _reopenAfterExit = NO;
     [self flush];
     release_allocator_memory();
 }
@@ -1148,10 +1412,11 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
             [self toggleTracking];
             [self publishWithReset:NO full:NO timeChanged:NO];
             break;
-        case 'C':
-            [self clearStats];
-            [self publishWithReset:YES full:YES timeChanged:NO];
+        case 'C': {
+            BOOL cleared = [self clearStats];
+            [self publishWithReset:cleared full:cleared timeChanged:NO];
             break;
+        }
         case 'E':
             [self enableTracking];
             [self publishWithReset:NO full:NO timeChanged:NO];
@@ -1159,6 +1424,12 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         case 'K':
             [self recheck];
             [self publishWithReset:NO full:YES timeChanged:NO];
+            break;
+        case 'R':
+            [self publishWithReset:NO full:YES timeChanged:YES];
+            break;
+        case 'W':
+            _childClosing = YES;
             break;
         case 'Q':
             [NSApp terminate:nil];
@@ -1168,10 +1439,40 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 }
 
+- (void)drainCommands {
+    uint8_t bytes[128];
+    while (_readFd >= 0) {
+        ssize_t n = read(_readFd, bytes, sizeof(bytes));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n <= 0) {
+            _childClosing = YES;
+            dispatch_source_cancel(_readSource);
+            _readSource = nil;
+            _readFd = -1;
+            return;
+        }
+        for (ssize_t i = 0; i < n; i++) [self handleCommandByte:bytes[i]];
+    }
+}
+
+static BOOL reap_child(pid_t pid, int options) {
+    pid_t result;
+    do { result = waitpid(pid, NULL, options); } while (result == -1 && errno == EINTR);
+    return result == pid || (result == -1 && errno == ECHILD);
+}
+
 - (void)openDashboard {
     if (_childPid > 0) {
-        NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:_childPid];
-        if (running && !running.terminated) {
+        if (!reap_child(_childPid, WNOHANG)) {
+            [self drainCommands];
+            if (_childClosing || _writeFd < 0) {
+                _reopenAfterExit = YES;
+                return;
+            }
+            // LaunchServices may not know a newly launched child yet. It
+            // activates itself at startup. Keep its process watcher regardless.
+            NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:_childPid];
             [running activateWithOptions:NSApplicationActivateAllWindows];
             return;
         }
@@ -1180,7 +1481,10 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
 
     NSString *helperPath = [[NSBundle mainBundle].bundleURL
         URLByAppendingPathComponent:@"Contents/Helpers/Key Stats Dashboard.app/Contents/MacOS/KeyStatsDashboard"].path;
-    const char *execPath = helperPath.fileSystemRepresentation;
+    [self launchDashboardAtPath:helperPath.fileSystemRepresentation];
+}
+
+- (void)launchDashboardAtPath:(const char *)execPath {
     if (!execPath || access(execPath, X_OK) != 0) {
         _problem = @"Dashboard helper missing.";
         return;
@@ -1193,23 +1497,44 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (cmdPipe[0] >= 0) { close(cmdPipe[0]); close(cmdPipe[1]); }
         return;
     }
-    fcntl(statePipe[1], F_SETFD, FD_CLOEXEC);
-    fcntl(cmdPipe[0], F_SETFD, FD_CLOEXEC);
-    fcntl(cmdPipe[0], F_SETFL, O_NONBLOCK);
+    if (fcntl(statePipe[1], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(cmdPipe[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(statePipe[0]); close(statePipe[1]); close(cmdPipe[0]); close(cmdPipe[1]);
+        _problem = @"Could not configure dashboard pipes.";
+        return;
+    }
 
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, statePipe[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, cmdPipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&actions, statePipe[0]);
-    posix_spawn_file_actions_addclose(&actions, statePipe[1]);
-    posix_spawn_file_actions_addclose(&actions, cmdPipe[0]);
-    posix_spawn_file_actions_addclose(&actions, cmdPipe[1]);
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(statePipe[0]); close(statePipe[1]); close(cmdPipe[0]); close(cmdPipe[1]);
+        return;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(statePipe[0]); close(statePipe[1]); close(cmdPipe[0]); close(cmdPipe[1]);
+        return;
+    }
+
+    int setupRC = 0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    setupRC |= posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (fcntl(STDERR_FILENO, F_GETFD) >= 0)
+        setupRC |= posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+#endif
+    setupRC |= posix_spawn_file_actions_adddup2(&actions, statePipe[0], STDIN_FILENO);
+    setupRC |= posix_spawn_file_actions_adddup2(&actions, cmdPipe[1], STDOUT_FILENO);
+    int endpoints[] = {statePipe[0], statePipe[1], cmdPipe[0], cmdPipe[1]};
+    for (size_t i = 0; i < sizeof(endpoints)/sizeof(endpoints[0]); i++) {
+        if (endpoints[i] > STDOUT_FILENO)
+            setupRC |= posix_spawn_file_actions_addclose(&actions, endpoints[i]);
+    }
 
     char *argv[] = { (char *)execPath, (char *)"--dashboard", NULL };
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, execPath, &actions, NULL, argv, environ);
+    int rc = (setupRC == 0) ? posix_spawn(&pid, execPath, &actions, &attr, argv, environ) : setupRC;
     posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
     close(statePipe[0]);
     close(cmdPipe[1]);
 
@@ -1225,25 +1550,15 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     _readFd = cmdPipe[0];
     _viewing = YES;
 
+    int rfd = _readFd;
     __weak typeof(self) weakSelf = self;
-    _readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)_readFd, 0, dispatch_get_main_queue());
+    _readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)rfd, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(_readSource, ^{
         MenuDaemon *s = weakSelf;
-        if (!s || s->_readFd < 0) return;
-        uint8_t buf[64];
-        ssize_t n = read(s->_readFd, buf, sizeof(buf));
-        if (n <= 0) {
-            if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
-                if (s->_readSource) {
-                    dispatch_source_cancel(s->_readSource);
-                    s->_readSource = nil;
-                }
-            }
-            return;
-        }
-        for (ssize_t i = 0; i < n; i++) {
-            [s handleCommandByte:buf[i]];
-        }
+        if (s && s->_readFd == rfd) [s drainCommands];
+    });
+    dispatch_source_set_cancel_handler(_readSource, ^{
+        close(rfd);
     });
     dispatch_resume(_readSource);
 
@@ -1251,14 +1566,14 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     dispatch_source_set_event_handler(_procSource, ^{
         MenuDaemon *s = weakSelf;
         if (!s || s->_childPid != pid) return;
-        int status = 0;
-        waitpid(pid, &status, WNOHANG);
+        if (!reap_child(pid, 0)) return; // DISPATCH_PROC_EXIT, already exited
+        BOOL reopen = s->_reopenAfterExit;
         [s cleanupChild];
+        if (reopen) [s openDashboard];
     });
     dispatch_resume(_procSource);
 
     [self recheck];
-    [self seedViewedCacheForHour:_wallHour];
     [self publishWithReset:NO full:YES timeChanged:NO];
 }
 
@@ -1326,45 +1641,49 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     (void)n;
     _hourStartSec = 0;
     _hourEndSec = 0;
-    _wallHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
+    int32_t newHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
+    if (newHour != _wallHour) {
+        [self rolloverToHour:newHour];
+    }
     [self recheck];
-    if (_viewing) [self seedViewedCacheForHour:_wallHour];
+    _viewedBucketValid = NO;
     [self publishWithReset:NO full:YES timeChanged:YES];
 }
 
 - (void)onTimeChanged:(NSNotification *)n {
     (void)n;
-    [self flush];
     _hourStartSec = 0;
     _hourEndSec = 0;
-    _wallHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
-    if (_viewing) [self seedViewedCacheForHour:_wallHour];
+    int32_t newHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
+    if (newHour != _wallHour) {
+        [self rolloverToHour:newHour];
+    } else {
+        [self flush];
+    }
+    _viewedBucketValid = NO;
     [self publishWithReset:NO full:YES timeChanged:YES];
 }
 
 - (void)onActive:(NSNotification *)n { (void)n; [self recheck]; }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    if ([self flush]) return NSTerminateNow;
+    // Do not discard a failed batch on an ordinary quit or during update.
+    _problem = @"Couldn't save stats. Key Stats will stay open and retry. Please quit again after saving.";
+    if (_viewing) [self publishWithReset:NO full:NO timeChanged:NO];
+    else [self openDashboard];
+    return NSTerminateCancel;
+}
+
 - (void)onWillTerminate:(NSNotification *)n {
     (void)n;
     [self detachTap];
+    [self cancelSaveTimer];
+    [self cancelRefreshTimer];
     [self flush];
-    if (_readSource) {
-        dispatch_source_cancel(_readSource);
-        _readSource = nil;
-    }
-    if (_procSource) {
-        dispatch_source_cancel(_procSource);
-        _procSource = nil;
-    }
-    if (_writeFd >= 0) {
-        int fd = _writeFd;
-        _writeFd = -1;
-        dispatch_sync(_writeQueue, ^{ close(fd); });
-    }
-    if (_readFd >= 0) {
-        close(_readFd);
-        _readFd = -1;
-    }
+    [self cancelSaveTimer];
+    [self teardownPipeSources];
     [self closeDatabase];
 }
 
@@ -1416,6 +1735,7 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 @end
 
+#ifndef KEYSTATS_DAEMON_TESTING
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         BOOL background = NO;
@@ -1429,3 +1749,4 @@ int main(int argc, const char *argv[]) {
     }
     return 0;
 }
+#endif

@@ -21,10 +21,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check shell scripts
-        run: bash -n build.sh install.sh test.sh update.sh
+        run: |
+          for s in ./*.sh; do
+            bash -n "$s"
+          done
 
       - name: Run unit and synthetic tests
         run: ./test.sh
+
+      - name: Compare partial and full dashboard renders at both scales
+        run: ./test-ui.sh
 
       - name: Build and verify app bundle (ad-hoc signed)
         env:
