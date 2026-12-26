@@ -36,36 +36,48 @@ final class RankingListNSView: MonochromeLayerView {
     private var lastVisibleSnapshot = [VisibleRowKey]()
     private var lastFirstIdx = -1
     private var keyboardRow: Int?
+    private var rowActions = [Int: CanvasAction]()
     private var pointerInside = false
-    private var rowOffsets: [Int: CGFloat] = [:]
-    private var motionStart: CFTimeInterval = 0
-    private var displayLink: CADisplayLink?
+    private var motionLayer: CALayer?
+    private var movingRows: [(key: Int, layer: CALayer)] = []
 
     override var backgroundGray: Double { 21.0 }
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityLabel() -> String? { metric == .shortcuts ? "Shortcut ranking" : "Key ranking" }
     override func accessibilityRole() -> NSAccessibility.Role? { .list }
-    override func accessibilityChildren() -> [Any]? {
-        guard !rows.isEmpty, window != nil, bounds.height > 1 else { return [] }
-        let first = max(0, Int(floor(scrollOffset / rowHeight)))
-        let last = min(rows.count - 1, Int(ceil((scrollOffset + bounds.height) / rowHeight)))
-        guard first <= last else { return [] }
+    override func accessibilityChildren() -> [Any]? { actions(visibleOnly: false) }
+    override func accessibilityVisibleChildren() -> [Any]? { actions(visibleOnly: true) }
+
+    private func actions(visibleOnly: Bool) -> [CanvasAction] {
+        guard !rows.isEmpty, window != nil, bounds.height > 1, !isHiddenOrHasHiddenAncestor else { return [] }
+        let first = visibleOnly ? max(0, Int(floor(scrollOffset / rowHeight))) : 0
+        let end = visibleOnly ? min(rows.count, Int(ceil((scrollOffset + bounds.height) / rowHeight))) : rows.count
+        guard first < end else { return [] }
         let metricTotal = report.total.value(metric)
-        var elements = [CanvasAction]()
-        elements.reserveCapacity(last - first + 1)
-        for idx in first...last {
+        return (first..<end).map { idx in
             let k = rows[idx]
             let n = report.amounts[k] ?? 0
             let y = CGFloat(idx) * rowHeight - scrollOffset
-            let localRect = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight).intersection(bounds)
-            guard !localRect.isEmpty else { continue }
+            let rect = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight)
             let label = "\(board.description(k)), \(metric.format(n)), \(share(n, metricTotal))"
-            elements.append(CanvasAction(parent: self, frame: localRect, label: label, selected: selection == k) { [weak self] in
-                self?.onSelect?(k)
-            })
+            if let action = rowActions[k] {
+                action.setAccessibilityLabel(label)
+                action.setAccessibilitySelected(selection == k)
+                action.updateFrame(rect)
+                return action
+            }
+            let action = CanvasAction(parent: self, frame: rect, label: label, selected: selection == k,
+                reveal: { [weak self] in
+                    guard let self, let i = self.rows.firstIndex(of: k) else { return nil }
+                    self.window?.makeFirstResponder(self)
+                    self.focus(i)
+                    return CGRect(x: 0, y: CGFloat(i) * self.rowHeight - self.scrollOffset,
+                                  width: self.bounds.width, height: self.rowHeight)
+                }) { [weak self] in self?.onSelect?(k) }
+            rowActions[k] = action
+            return action
         }
-        return elements
     }
 
     override var acceptsFirstResponder: Bool { !rows.isEmpty && !isHiddenOrHasHiddenAncestor }
@@ -80,8 +92,9 @@ final class RankingListNSView: MonochromeLayerView {
     }
 
     override func resignFirstResponder() -> Bool {
-        invalidateRows(keyboardRow, nil)
+        let previous = keyboardRow
         keyboardRow = nil
+        invalidateRows(previous, nil)
         return super.resignFirstResponder()
     }
 
@@ -106,7 +119,10 @@ final class RankingListNSView: MonochromeLayerView {
         default: super.keyDown(with: event); return
         }
         guard !rows.isEmpty else { return }
-        let index = min(rows.count - 1, max(0, target))
+        focus(min(rows.count - 1, max(0, target)))
+    }
+
+    private func focus(_ index: Int) {
         keyboardRow = rows[index]
         let top = CGFloat(index) * rowHeight
         scrollOffset = min(top, max(scrollOffset, top + rowHeight - bounds.height))
@@ -115,19 +131,24 @@ final class RankingListNSView: MonochromeLayerView {
         markFullRedraw()
     }
 
+    override func releaseBitmap() {
+        stopReordering()
+        super.releaseBitmap()
+    }
+
     override func viewDidHide() {
         super.viewDidHide()
+        rowActions.removeAll()
+        keyboardRow = nil
         pointerInside = false
-        stopReordering()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { stopReordering() }
+        if window == nil { rowActions.removeAll() }
     }
 
     deinit {
-        displayLink?.invalidate()
         if let id = listenerId { feed?.removeReportListener(id) }
     }
 
@@ -145,7 +166,12 @@ final class RankingListNSView: MonochromeLayerView {
     private func rowKey(at point: CGPoint) -> Int? {
         guard point.x >= 0, point.x <= bounds.width, point.y >= 0, point.y <= bounds.height else { return nil }
         let idx = Int(floor((point.y + scrollOffset) / rowHeight))
-        guard idx >= 0 && idx < rows.count else { return nil }
+        // Use the visible position during a crossing, including the z-order
+        // of two keys passing through the same point.
+        for item in movingRows.reversed() where (item.layer.presentation() ?? item.layer).frame.contains(point) {
+            return item.key
+        }
+        guard rows.indices.contains(idx), !movingRows.contains(where: { $0.key == rows[idx] }) else { return nil }
         return rows[idx]
     }
 
@@ -225,6 +251,14 @@ final class RankingListNSView: MonochromeLayerView {
             dirty = dirty.isNull ? r : dirty.union(r)
         }
         if !dirty.isNull { markDirty(dirty) }
+        for item in movingRows where item.key == a || item.key == b {
+            guard let idx = rows.firstIndex(of: item.key),
+                  let image = rowImage(at: idx, scale: item.layer.contentsScale) else { continue }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            item.layer.contents = image
+            CATransaction.commit()
+        }
     }
 
     func configure(
@@ -293,15 +327,17 @@ final class RankingListNSView: MonochromeLayerView {
                     ratio: unit(Double(n) / high)))
             }
         }
+        if let keyboardRow, !rows.contains(keyboardRow) { self.keyboardRow = rows.first }
         if liveTick && first == lastFirstIdx && vis == lastVisibleSnapshot {
             return
         }
-        if let keyboardRow, !rows.contains(keyboardRow) { self.keyboardRow = rows.first }
         if first == lastFirstIdx && !vis.isEmpty && !lastVisibleSnapshot.isEmpty
             && !vis.elementsEqual(lastVisibleSnapshot, by: { $0.id == $1.id }) {
-            animateReordering(to: vis)
+            animateReordering(to: vis, first: first)
+        } else {
+            stopReordering()
         }
-        if liveTick && first == lastFirstIdx && vis.count == lastVisibleSnapshot.count && displayLink == nil {
+        if liveTick && first == lastFirstIdx && vis.count == lastVisibleSnapshot.count {
             var dirty = CGRect.null
             for i in 0..<vis.count where vis[i] != lastVisibleSnapshot[i] {
                 let y = CGFloat(first + i) * rowHeight - scrollOffset
@@ -317,44 +353,76 @@ final class RankingListNSView: MonochromeLayerView {
         markFullRedraw()
     }
 
-    // Interpolate only the small set of rows actually moving in the viewport.
-    private func animateReordering(to visible: [VisibleRowKey]) {
-        guard window != nil, !isHiddenOrHasHiddenAncestor,
+    // Keep the backing store at its final positions. During the transition,
+    // cover only the moving slots and let Core Animation slide one grayscale
+    // image per moving row. No display link or per-frame text layout.
+    private func animateReordering(to visible: [VisibleRowKey], first: Int) {
+        let prior = Dictionary(uniqueKeysWithValues: movingRows.map {
+            ($0.key, ($0.layer.presentation() ?? $0.layer).frame.minY)
+        })
+        stopReordering()
+        guard let window, let layer, bounds.width > 40, !isHiddenOrHasHiddenAncestor,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        var offsets: [Int: CGFloat] = [:]
-        let progress = remainingMotion()
+        let group = CALayer()
+        group.frame = bounds
+        group.masksToBounds = true
+        let scale = window.backingScaleFactor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak self, weak group] in
+            guard let self, let group, self.motionLayer === group else { return }
+            self.stopReordering()
+            self.refreshHoverFromPointer()
+        }
         for (index, row) in visible.enumerated() {
-            if let old = lastVisibleSnapshot.firstIndex(where: { $0.id == row.id }) {
-                let delta = CGFloat(old - index) * rowHeight + (rowOffsets[row.id] ?? 0) * progress
-                if delta != 0 { offsets[row.id] = delta }
-            }
+            guard let old = lastVisibleSnapshot.firstIndex(where: { $0.id == row.id }) else { continue }
+            let y = CGFloat(first + index) * rowHeight - scrollOffset
+            let from = prior[row.id] ?? CGFloat(first + old) * rowHeight - scrollOffset
+            guard abs(from - y) > 0.01,
+                  let image = rowImage(at: first + index, scale: scale) else { continue }
+            let slot = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight)
+            let blank = CALayer()
+            blank.frame = slot
+            blank.backgroundColor = PlyArt.grayCG(backgroundGray)
+            group.insertSublayer(blank, at: 0)
+            let tile = CALayer()
+            tile.frame = slot
+            tile.contentsScale = scale
+            tile.contents = image
+            group.addSublayer(tile)
+            movingRows.append((row.id, tile))
+            let slide = CABasicAnimation(keyPath: "position.y")
+            slide.fromValue = from + rowHeight / 2
+            slide.toValue = tile.position.y
+            slide.duration = 0.38
+            slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.28, 1)
+            tile.add(slide, forKey: "reorder")
         }
-        rowOffsets = offsets
-        guard !offsets.isEmpty else { stopReordering(); return }
-        motionStart = CACurrentMediaTime()
-        if displayLink == nil {
-            let link = displayLink(target: self, selector: #selector(reorderFrame))
-            link.add(to: .main, forMode: .common)
-            displayLink = link
+        if !movingRows.isEmpty {
+            motionLayer = group
+            layer.addSublayer(group)
         }
+        CATransaction.commit()
     }
 
-    private func remainingMotion() -> CGFloat {
-        1 - settle((CACurrentMediaTime() - motionStart) / 0.22)
-    }
-
-    @objc private func reorderFrame() {
-        if remainingMotion() <= 0 || isHiddenOrHasHiddenAncestor || window == nil {
-            stopReordering()
-            refreshHoverFromPointer()
-        }
-        markFullRedraw()
+    private func rowImage(at index: Int, scale: CGFloat) -> CGImage? {
+        let w = Int((bounds.width * scale).rounded()), h = Int(rowHeight * scale)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: PlyArt.graySpace, bitmapInfo: 0) else { return nil }
+        ctx.setFillColor(PlyArt.grayCG(backgroundGray))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.setAllowsFontSmoothing(false)
+        ctx.setShouldSmoothFonts(false)
+        drawRows(in: ctx, indices: index...index, offset: CGFloat(index) * rowHeight)
+        return ctx.makeImage()
     }
 
     private func stopReordering() {
-        displayLink?.invalidate()
-        displayLink = nil
-        rowOffsets.removeAll()
+        motionLayer?.removeFromSuperlayer()
+        motionLayer = nil
+        movingRows.removeAll(keepingCapacity: true)
     }
 
     private func rebuildRows() {
@@ -418,14 +486,16 @@ final class RankingListNSView: MonochromeLayerView {
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
         guard !rows.isEmpty, bounds.width > 40 else { return }
+        let first = max(0, Int(floor((dirtyRect.minY + scrollOffset) / rowHeight)))
+        let last = min(rows.count - 1, Int(ceil((dirtyRect.maxY + scrollOffset) / rowHeight)) - 1)
+        guard first <= last else { return }
+        drawRows(in: ctx, indices: first...last, offset: scrollOffset)
+    }
+
+    private func drawRows(in ctx: CGContext, indices: ClosedRange<Int>, offset: CGFloat) {
         let chords = metric == .shortcuts
         let high = Double(max(1, report.maxAmount))
         let metricTotal = report.total.value(metric)
-
-        let first = max(0, Int(floor((dirtyRect.minY + scrollOffset) / rowHeight)))
-        let last = min(rows.count - 1, Int(ceil((dirtyRect.maxY + scrollOffset) / rowHeight)))
-        guard first <= last else { return }
-
         let narrow = bounds.width < 294
         let shareW: CGFloat = narrow ? 43 : 48
         let valW: CGFloat = narrow ? 53 : 60
@@ -443,11 +513,10 @@ final class RankingListNSView: MonochromeLayerView {
         let capStroke = PlyArt.grayCG(65)
         let trackFill = PlyArt.grayCG(31)
 
-        for idx in first...last {
+        for idx in indices {
             let k = rows[idx]
             let n = report.amounts[k] ?? 0
-            let offset = rowOffsets[k].map { $0 * remainingMotion() } ?? 0
-            let y = CGFloat(idx) * rowHeight - scrollOffset + offset
+            let y = CGFloat(idx) * rowHeight - offset
             let midY = y + rowHeight * 0.5
             let rowRect = CGRect(x: 0, y: y, width: bounds.width, height: rowHeight)
 

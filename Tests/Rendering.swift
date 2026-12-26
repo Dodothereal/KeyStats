@@ -2,7 +2,7 @@ import AppKit
 import IOSurface
 
 @MainActor
-private func pixels(_ view: MonochromeLayerView, _ scale: CGFloat) -> [UInt8] {
+func pixels(_ view: MonochromeLayerView, _ scale: CGFloat) -> [UInt8] {
     view.render(at: scale)
     let surface = view.layer!.contents as! IOSurfaceRef
     let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
@@ -20,7 +20,7 @@ private func pixels(_ view: MonochromeLayerView, _ scale: CGFloat) -> [UInt8] {
 }
 
 @MainActor
-private func checkIncremental(_ view: MonochromeLayerView, _ scale: CGFloat, _ name: String) {
+func checkIncremental(_ view: MonochromeLayerView, _ scale: CGFloat, _ name: String) {
     let partial = pixels(view, scale)
     view.markFullRedraw()
     let full = pixels(view, scale)

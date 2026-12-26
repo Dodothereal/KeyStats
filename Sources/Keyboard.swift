@@ -192,11 +192,8 @@ private struct Pose: Equatable {
             let d = abs(level(k) - old.level(k))
             if d > best { best = d }
         }
-        if old.heat.count != heat.count {
-            for (k, _) in old.heat where heat[k] == nil {
-                let d = old.level(k)
-                if d > best { best = d }
-            }
+        for k in old.heat.keys where heat[k] == nil {
+            best = max(best, old.level(k))
         }
         return best
     }
@@ -492,6 +489,7 @@ final class KeyboardNSView: MonochromeLayerView {
         } else if let old = currentPose, old != pose {
             currentPose = pose
             if reduced {
+                cancelDissolve()
                 priorPose = nil
                 needsFull = true
             } else {
@@ -501,10 +499,17 @@ final class KeyboardNSView: MonochromeLayerView {
                     || old.selected != pose.selected || old.focus != pose.focus || old.route != pose.route
 
                 if liveTick && !layoutOrModeChanged {
-                    // Keep the active transition running, or repaint just the affected keys.
-                    if priorPose == nil && !tiltAnimating {
-                        invalidateChangedKeys(old: old, new: pose)
-                        needsFull = false
+                    // A change smaller than one physical pixel can blend
+                    // between the two exact rasters. Larger movements still
+                    // need the continuous 3D projection on the display link.
+                    if movesRaisedKey(old: old, new: pose) {
+                        cancelDissolve()
+                        priorPose = old
+                        poseStart = now
+                        poseDuration = pose.duration(from: old)
+                        needsFull = true
+                    } else if priorPose == nil && !tiltAnimating {
+                        invalidateChangedKeys(old: old, new: pose, live: true)
                     } else {
                         needsFull = true
                     }
@@ -521,6 +526,7 @@ final class KeyboardNSView: MonochromeLayerView {
                         needsFull = true
                     }
                 } else {
+                    cancelDissolve()
                     priorPose = old
                     poseStart = now
                     poseDuration = pose.duration(from: old)
@@ -533,11 +539,28 @@ final class KeyboardNSView: MonochromeLayerView {
         if needsFull { markFullRedraw() }
     }
 
-    private func invalidateChangedKeys(old: Pose, new: Pose) {
+    private func movesRaisedKey(old: Pose, new: Pose) -> Bool {
+        guard tilt > 0, !tiltAnimating, let window,
+              old.heat != new.heat || old.maximum != new.maximum else { return false }
+        let g = Projection(bounds.size, board.width + (new.pad ? 4.36 : 0), CGFloat(unit(tilt)),
+                           new.metric == .shortcuts ? 1 : 0)
+        // The inverse shear in Projection.rect keeps each cap's x position
+        // fixed. Its displacement after projection is exactly the rise delta.
+        for c in board.caps where c.row != 7 || new.pad {
+            if old.maximum == new.maximum && old.heat[c.id] == new.heat[c.id] { continue }
+            let distance = abs(g.rise(c, new.level(c.id)) - g.rise(c, old.level(c.id)))
+            if distance * window.backingScaleFactor >= 1 { return true }
+        }
+        return false
+    }
+
+    private func invalidateChangedKeys(old: Pose, new: Pose, live: Bool = false) {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let g = Projection(
             bounds.size, board.width + (new.pad ? 4.36 : 0), CGFloat(unit(tilt)),
             new.metric == .shortcuts ? 1 : 0)
+        var changed = false
+        var pressed = [CGRect]()
         for c in board.caps where c.row != 7 || new.pad {
             let k = c.id
             let oldL = old.level(k)
@@ -550,9 +573,13 @@ final class KeyboardNSView: MonochromeLayerView {
                     || ((new.focus != nil || new.route != nil)
                         && share(old.reading, old.total) != share(new.reading, new.total)))
             if toneChanged || countChanged || inlayChanged {
-                markDirty(g.paintBounds(c, max(oldL, newL)))
+                let rect = g.paintBounds(c, max(oldL, newL))
+                if flashes.contains(k) { pressed.append(rect) }
+                markDirty(rect)
+                changed = true
             }
         }
+        if changed && live { dissolveChanges(over: 0.38, pressed: pressed) }
     }
 
     private func flash(_ keys: Set<Int>) {

@@ -12,7 +12,8 @@ mkdir -p "$app/MacOS" "$app/Resources" "$work/home"
 cp Resources/* "$app/Resources/"
 cp Info.plist "$app/Info.plist"
 plutil -replace CFBundleExecutable -string KeyStatsUITests "$app/Info.plist"
-plutil -replace CFBundleIdentifier -string app.devved.keystats.uitests "$app/Info.plist"
+# cfprefsd can share a process domain even with distinct temporary homes.
+plutil -replace CFBundleIdentifier -string "app.devved.keystats.uitests.${work##*.}" "$app/Info.plist"
 sources=()
 for f in Sources/*.swift; do
     [[ "$f" == Sources/KeyStats.swift ]] || sources+=("$f")

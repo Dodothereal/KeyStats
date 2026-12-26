@@ -247,7 +247,17 @@ final class ActivityNSView: MonochromeLayerView {
             self.peak = peak
             self.brush = brush
 
-            if liveTick && !graphChanged && !metaChanged && prevBars.count == bars.count {
+            // Animate visible height changes. Fractional edge changes and
+            // matrix intensity can be interpolated from the two rasters.
+            let pixelHeight = max(1, bounds.height - 38) * (window?.backingScaleFactor ?? 1)
+            let movesBar = plot.graph != .week && (oldCeil != newCeil || bars.indices.contains { i in
+                guard prevBars.indices.contains(i) else { return true }
+                let delta = abs(Double(bars[i]) - Double(prevBars[i])) / max(1, newCeil)
+                return delta * pixelHeight >= 1
+            })
+            if liveTick && !graphChanged && !metaChanged && prevBars.count == bars.count
+                && (!movesBar || reduced || window == nil) {
+                if !reduced { dissolveChanges(over: 0.415) }
                 let wasAnimating = animating
                 oldBars = bars
                 oldMatrix = plot.graph == .week
@@ -276,7 +286,8 @@ final class ActivityNSView: MonochromeLayerView {
                 }
             }
 
-            if !reduced && maxRatioDelta >= 0.008 {
+            cancelDissolve()
+            if !reduced && (maxRatioDelta >= 0.008 || movesBar) {
                 self.oldBars = prevBars
                 self.oldMatrix = prevMatrix
                 self.animStart = CACurrentMediaTime()
@@ -731,6 +742,11 @@ final class HandBalanceNSView: MonochromeLayerView {
             forceRedraw: focusChanged, liveTick: false)
     }
 
+    private func leftFraction(_ counts: [Int]) -> Double {
+        let total = counts.reduce(0, +)
+        return total == 0 ? 0.5 : Double(counts.prefix(5).reduce(0, +)) / Double(total)
+    }
+
     private func applyFingers(_ newFingers: [Int], initial: Bool, forceRedraw: Bool = false, liveTick: Bool = false) {
         guard newFingers.count == 10 else { return }
         if initial {
@@ -746,27 +762,24 @@ final class HandBalanceNSView: MonochromeLayerView {
             let newMax = Double(max(1, newFingers.max() ?? 0))
             fingers = newFingers
 
-            if liveTick && !forceRedraw {
-                // Finger lengths, the split bar and the hover caption all depend
-                // on the unrounded ratios, even if the labels happen to match.
-                oldFingers = newFingers
-                animating = false
-                stopDisplayLink()
-                markFullRedraw()
-                return
-            }
-
             var maxDelta = 0.0
             for i in 0..<10 {
                 let d = abs(Double(newFingers[i]) / newMax - Double(prev[i]) / oldMax)
                 if d > maxDelta { maxDelta = d }
             }
-            if !reduced && maxDelta >= 0.005 {
+            let leftBefore = leftFraction(prev)
+            let leftAfter = leftFraction(newFingers)
+            let scale = window?.backingScaleFactor ?? 1
+            let splitPixels = abs(leftAfter - leftBefore) * bounds.width * scale
+            let fingerPixels = maxDelta * handsRect().height * scale * 0.4
+            if !reduced && window != nil && (splitPixels >= 1 || fingerPixels >= 1 || (!liveTick && maxDelta >= 0.005)) {
+                cancelDissolve()
                 oldFingers = prev
                 animStart = CACurrentMediaTime()
                 animating = true
                 startDisplayLink()
             } else {
+                if !reduced && liveTick { dissolveChanges(over: 0.4) }
                 oldFingers = newFingers
                 animating = false
                 stopDisplayLink()
@@ -818,7 +831,8 @@ final class HandBalanceNSView: MonochromeLayerView {
         guard fingers.count == 10, bounds.width > 20, bounds.height > 20 else { return }
         let total = fingers.reduce(0, +)
         let left = fingers.prefix(5).reduce(0, +)
-        let split = total == 0 ? 0.5 : Double(left) / Double(total)
+        let tick = (!reduced && animating) ? settle(unit((CACurrentMediaTime() - animStart) / 0.4)) : 1.0
+        let split = mix(leftFraction(oldFingers), leftFraction(fingers), tick)
 
         let hr = handsRect()
         let midY = hr.midY
@@ -850,7 +864,6 @@ final class HandBalanceNSView: MonochromeLayerView {
             ctx.setLineWidth(1.96)
             ctx.setLineCap(.butt)
 
-            let tick = (!reduced && animating) ? settle(unit((CACurrentMediaTime() - animStart) / 0.4)) : 1.0
             let high = Double(max(1, fingers.max() ?? 0))
             let oldHigh = Double(max(1, oldFingers.max() ?? 0))
             let dimStroke = PlyArt.grayCG(56)
@@ -919,6 +932,8 @@ final class BreakdownBarsNSView: MonochromeLayerView {
     private var maximum = 1
     private var scrollOffset: CGFloat = 0
     private var hoverIdx: Int?
+    private var focusedTitle: String?
+    private var actions = [String: CanvasAction]()
     private var trackingArea: NSTrackingArea?
     private let rowHeight: CGFloat = 27
 
@@ -942,16 +957,109 @@ final class BreakdownBarsNSView: MonochromeLayerView {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .list }
     override func accessibilityLabel() -> String? { lens == 1 ? "Key groups" : lens == 2 ? "Rows" : "Fingers" }
-    override func accessibilityChildren() -> [Any]? {
-        guard window != nil else { return [] }
-        return rows.enumerated().compactMap { i, item -> CanvasAction? in
-            let rect = CGRect(x: 0, y: 6 + CGFloat(i) * rowHeight - scrollOffset, width: bounds.width, height: rowHeight)
-            guard !rect.intersection(bounds).isEmpty else { return nil }
-            let title = lens == 2 ? item.title + " row" : item.title
-            return CanvasAction(parent: self, frame: rect, label: "\(title), \(metric.format(item.value)), \(share(item.value, total))") {
-                [weak self] in self?.onFilter?(title)
+    override func accessibilityChildren() -> [Any]? { rowActions(visibleOnly: false) }
+    override func accessibilityVisibleChildren() -> [Any]? { rowActions(visibleOnly: true) }
+
+    private func rowActions(visibleOnly: Bool) -> [CanvasAction] {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return [] }
+        return rows.enumerated().compactMap { i, item in
+            let rect = rowRect(i)
+            guard !visibleOnly || rect.intersects(bounds) else { return nil }
+            let title = item.title
+            let token = lens == 2 ? title + " row" : title
+            let label = "\(token), \(metric.format(item.value)), \(share(item.value, total))"
+            if let action = actions[token] {
+                action.setAccessibilityLabel(label)
+                action.setAccessibilitySelected(title == focusedTitle)
+                action.updateFrame(rect)
+                return action
             }
+            let action = CanvasAction(parent: self, frame: rect, label: label, selected: title == focusedTitle,
+                reveal: { [weak self] in
+                    guard let self, let index = self.rows.firstIndex(where: { $0.title == title }) else { return nil }
+                    self.window?.makeFirstResponder(self)
+                    self.focus(index)
+                    return self.rowRect(index)
+                }) { [weak self] in self?.onFilter?(token) }
+            actions[token] = action
+            return action
         }
+    }
+
+    private var maxScroll: CGFloat { max(0, CGFloat(rows.count) * rowHeight + 6 - bounds.height) }
+    private func rowRect(_ index: Int) -> CGRect {
+        CGRect(x: 0, y: 6 + CGFloat(index) * rowHeight - scrollOffset, width: bounds.width, height: rowHeight)
+    }
+
+    override var acceptsFirstResponder: Bool { !rows.isEmpty && !isHiddenOrHasHiddenAncestor }
+    override var canBecomeKeyView: Bool { acceptsFirstResponder }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        focus(max(0, Int(ceil((scrollOffset - 6) / rowHeight))))
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        focusedTitle = nil
+        markFullRedraw()
+        return super.resignFirstResponder()
+    }
+
+    private func focus(_ index: Int) {
+        guard rows.indices.contains(index) else { return }
+        focusedTitle = rows[index].title
+        let rect = rowRect(index)
+        let dy = min(rect.minY, max(0, rect.maxY - bounds.height))
+        scrollOffset = max(0, min(maxScroll, scrollOffset + dy))
+        refreshHover()
+        markFullRedraw()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard !rows.isEmpty else { super.keyDown(with: event); return }
+        let current = rows.firstIndex { $0.title == focusedTitle } ?? 0
+        let page = max(1, Int(bounds.height / rowHeight))
+        let target: Int
+        switch event.keyCode {
+        case 48:
+            if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+            else { window?.selectNextKeyView(self) }
+            return
+        case 36, 49, 76:
+            let title = rows[current].title
+            onFilter?(lens == 2 ? title + " row" : title)
+            return
+        case 126: target = current - 1
+        case 125: target = current + 1
+        case 116: target = current - page
+        case 121: target = current + page
+        case 115: target = 0
+        case 119: target = rows.count - 1
+        default: super.keyDown(with: event); return
+        }
+        focus(min(rows.count - 1, max(0, target)))
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        guard size != frame.size else { return }
+        super.setFrameSize(size)
+        scrollOffset = min(scrollOffset, maxScroll)
+        if let i = rows.firstIndex(where: { $0.title == focusedTitle }) { focus(i) }
+        refreshHover()
+    }
+
+    private func refreshHover() {
+        guard hoverIdx != nil, let window else { return }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        hoverIdx = bounds.contains(p) ? index(at: p) : nil
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        actions.removeAll()
+        focusedTitle = nil
+        hoverIdx = nil
     }
 
     override func viewDidUnhide() {
@@ -971,7 +1079,11 @@ final class BreakdownBarsNSView: MonochromeLayerView {
         if metric != self.metric || resetScroll { markFullRedraw() }
         self.lens = lens
         self.metric = metric
-        if resetScroll { scrollOffset = 0 }
+        if resetScroll {
+            scrollOffset = 0
+            focusedTitle = nil
+            actions.removeAll()
+        }
         applyReport(liveFeed.currentReport)
     }
 
@@ -1000,8 +1112,13 @@ final class BreakdownBarsNSView: MonochromeLayerView {
         rows = nextRows
         total = nextTotal
         maximum = nextMax
-        let maxScroll = max(0, CGFloat(rows.count) * rowHeight + 6 - bounds.height)
-        if scrollOffset > maxScroll { scrollOffset = maxScroll }
+        scrollOffset = min(scrollOffset, maxScroll)
+        if focusedTitle != nil {
+            if rows.isEmpty { focusedTitle = nil }
+            else { focus(rows.firstIndex { $0.title == focusedTitle } ?? 0) }
+        }
+        refreshHover()
+        if !actions.isEmpty { _ = rowActions(visibleOnly: false) }
         markFullRedraw()
     }
 
@@ -1028,9 +1145,12 @@ final class BreakdownBarsNSView: MonochromeLayerView {
 
     override func scrollWheel(with event: NSEvent) {
         let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18
-        let maxScroll = max(0, CGFloat(rows.count) * rowHeight + 6 - bounds.height)
         let next = max(0, min(maxScroll, scrollOffset - delta))
-        if next != scrollOffset { scrollOffset = next; markFullRedraw() }
+        if next != scrollOffset {
+            scrollOffset = next
+            refreshHover()
+            markFullRedraw()
+        }
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
@@ -1055,8 +1175,9 @@ final class BreakdownBarsNSView: MonochromeLayerView {
             let y = 6 + CGFloat(i) * rowHeight - scrollOffset
             if y + rowHeight < 0 || y > bounds.height { continue }
             let midY = y + rowHeight * 0.5
-            if hoverIdx == i {
-                ctx.setFillColor(PlyArt.grayCG(33))
+            let focused = focusedTitle == item.title
+            if hoverIdx == i || focused {
+                ctx.setFillColor(PlyArt.grayCG(focused ? 48 : 33))
                 ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: y + 1, width: bounds.width, height: rowHeight - 2), cornerWidth: 5, cornerHeight: 5, transform: nil))
                 ctx.fillPath()
             }

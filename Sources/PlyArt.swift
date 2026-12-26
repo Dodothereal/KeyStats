@@ -39,21 +39,35 @@ final class LiveFeed {
 
 }
 
-/// A virtual control for a drawn item. Constructed only when assistive
-/// technology asks for the visible children, never on a live update.
+/// Built only on an accessibility query. Scrolling canvases can reveal an
+/// offscreen item when it receives focus, including after a live reordering.
 final class CanvasAction: NSAccessibilityElement {
     private let onPress: () -> Void
+    private let reveal: (() -> CGRect?)?
+    private weak var view: NSView?
 
-    init(parent: NSView, frame: CGRect, label: String, selected: Bool = false, onPress: @escaping () -> Void) {
+    init(parent: NSView, frame: CGRect, label: String, selected: Bool = false,
+         reveal: (() -> CGRect?)? = nil, onPress: @escaping () -> Void) {
         self.onPress = onPress
+        self.reveal = reveal
+        self.view = parent
         super.init()
         setAccessibilityParent(parent)
         setAccessibilityRole(.button)
         setAccessibilityLabel(label)
         setAccessibilitySelected(selected)
-        if let window = parent.window {
-            setAccessibilityFrame(window.convertToScreen(parent.convert(frame.intersection(parent.bounds), to: nil)))
-        }
+        updateFrame(frame)
+    }
+
+    func updateFrame(_ frame: CGRect) {
+        guard let view, let window = view.window else { return }
+        let visible = frame.intersection(view.bounds)
+        setAccessibilityFrame(visible.isEmpty ? .zero : window.convertToScreen(view.convert(visible, to: nil)))
+    }
+
+    override func setAccessibilityFocused(_ focused: Bool) {
+        if focused, let frame = reveal?() { updateFrame(frame) }
+        super.setAccessibilityFocused(focused)
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -73,6 +87,8 @@ class MonochromeLayerView: NSView {
     private var fullRedrawPending = true
     private var dirtyRects = [CGRect]()
     private var renderScheduled = false
+    private var dissolve: (duration: CFTimeInterval, pressed: [CGRect])?
+    private var overlays = [CALayer]()
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
@@ -119,10 +135,12 @@ class MonochromeLayerView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         guard frame.size != newSize else { return }
         super.setFrameSize(newSize)
+        cancelDissolve()
         markFullRedraw()
     }
 
     func releaseBitmap() {
+        cancelDissolve()
         fullRedrawPending = true
         surface = nil
         surfaceW = 0
@@ -131,6 +149,67 @@ class MonochromeLayerView: NSView {
         surfaceScale = 0
         dirtyRects.removeAll(keepingCapacity: false)
         layer?.contents = nil
+    }
+
+    /// Small changes to shading and antialiased edges can blend on the
+    /// compositor. Snapshot just the old dirty pixels before reusing the surface.
+    func dissolveChanges(over duration: CFTimeInterval, pressed: [CGRect] = []) {
+        guard window != nil, surface != nil, !isHiddenOrHasHiddenAncestor,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        dissolve = (duration, pressed)
+    }
+
+    func cancelDissolve() {
+        dissolve = nil
+        for overlay in overlays { overlay.removeFromSuperlayer() }
+        overlays.removeAll(keepingCapacity: true)
+    }
+
+    private func snapshot(_ rect: CGRect, base: UnsafeRawPointer, stride: Int, scale: CGFloat) -> CGImage? {
+        let w = Int((rect.width * scale).rounded()), h = Int((rect.height * scale).rounded())
+        let x = Int((rect.minX * scale).rounded()), y = Int((rect.minY * scale).rounded())
+        guard w > 0, h > 0, x >= 0, y >= 0, x + w <= surfaceW, y + h <= surfaceH else { return nil }
+        var copy = Data(count: w * h)
+        copy.withUnsafeMutableBytes { pixels in
+            guard let start = pixels.baseAddress else { return }
+            for row in 0..<h {
+                memcpy(start + row * w, base + (row + y) * stride + x, w)
+            }
+        }
+        guard let provider = CGDataProvider(data: copy as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+                       space: PlyArt.graySpace, bitmapInfo: [], provider: provider,
+                       decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    private func blend(_ previous: [(CGRect, CGImage)], scale: CGFloat) {
+        guard let fade = dissolve, let layer else { return }
+        cancelDissolve()
+        let now = CACurrentMediaTime()
+        let finishing = previous.map { _ in CALayer() }
+        // Only animations added after installing the completion participate.
+        CATransaction.setCompletionBlock { [weak self] in
+            for overlay in finishing { overlay.removeFromSuperlayer() }
+            self?.overlays.removeAll { $0.superlayer == nil }
+        }
+        for ((rect, image), overlay) in zip(previous, finishing) {
+            overlay.frame = rect
+            overlay.contentsScale = scale
+            overlay.contents = image
+            overlay.opacity = 0
+            layer.addSublayer(overlay)
+            overlays.append(overlay)
+            // Preserve the immediate press travel. Resume blending the
+            // resting key face only when the 92 ms press has been released.
+            let delay = fade.pressed.contains(where: { $0.intersects(rect) }) ? 0.092 : 0
+            let opacity = CABasicAnimation(keyPath: "opacity")
+            opacity.fromValue = 1 - settle(delay / fade.duration)
+            opacity.toValue = 0
+            opacity.beginTime = overlay.convertTime(now + delay, from: nil)
+            opacity.duration = fade.duration - delay
+            opacity.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.28, 1)
+            overlay.add(opacity, forKey: "liveChange")
+        }
     }
 
     func markFullRedraw() {
@@ -198,6 +277,7 @@ class MonochromeLayerView: NSView {
         let reqBPR = (pw + 63) & ~63
 
         if surface == nil || pw != surfaceW || ph != surfaceH || scale != surfaceScale {
+            cancelDissolve()
             let props: [CFString: Any] = [
                 kIOSurfaceWidth: pw,
                 kIOSurfaceHeight: ph,
@@ -263,6 +343,14 @@ class MonochromeLayerView: NSView {
 
         guard IOSurfaceLock(surf, [], nil) == kIOReturnSuccess else { return }
         let base = IOSurfaceGetBaseAddress(surf)
+        var previous: [(CGRect, CGImage)] = []
+        if dissolve != nil {
+            for rect in alignedRects {
+                if let image = snapshot(rect, base: base, stride: bpr, scale: scale) {
+                    previous.append((rect, image))
+                }
+            }
+        }
         // Each clip gets an independent graphics state, including Core Graphics'
         // gradient sampling state. Otherwise the result depends on earlier clips.
         for rect in drawingRects(alignedRects, width: pw, height: ph, scale: scale) {
@@ -297,6 +385,7 @@ class MonochromeLayerView: NSView {
         CATransaction.setDisableActions(true)
         layer?.contents = nil
         layer?.contents = surf
+        if dissolve != nil { blend(previous, scale: scale) }
         layer?.contentsScale = scale
         layer?.isOpaque = true
         CATransaction.commit()

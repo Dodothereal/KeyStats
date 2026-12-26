@@ -1,4 +1,5 @@
 import AppKit
+import SQLite3
 
 // Run in a separate accessory test application. No system events are posted.
 @MainActor
@@ -25,19 +26,22 @@ private func requireUI(_ condition: @autoclosure () -> Bool, _ label: String) {
 }
 
 @MainActor
-private func sendKey(_ keyCode: UInt16, _ characters: String, to view: NSResponder, in window: NSWindow) {
+private func sendKey(_ keyCode: UInt16, _ characters: String, to view: NSResponder? = nil, in window: NSWindow) {
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                                 timestamp: ProcessInfo.processInfo.systemUptime,
                                 windowNumber: window.windowNumber, context: nil,
                                 characters: characters, charactersIgnoringModifiers: characters,
                                 isARepeat: false, keyCode: keyCode)!
-    view.keyDown(with: event)
+    if let view { view.keyDown(with: event) }
+    else { window.sendEvent(event) } // SwiftUI key presses are routed by NSWindow.
 }
 
 @MainActor
 func testWindows() throws {
-    requireUI(Bundle.main.bundleIdentifier == "app.devved.keystats.uitests" && !Channel.isDashboard,
+    let domain = Bundle.main.bundleIdentifier ?? ""
+    requireUI(domain.hasPrefix("app.devved.keystats.uitests.") && !Channel.isDashboard,
               "Window tests require the isolated test app")
+    defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
     NSApp.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
     let delegate = DashboardAppDelegate()
@@ -47,7 +51,9 @@ func testWindows() throws {
         requireUI(items.contains { $0.keyEquivalent == key && $0.keyEquivalentModifierMask == .command
             && $0.action != nil }, "Missing Command-\(key)")
     }
-    let store = try Store(path: ":memory:")
+    let path = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("windows.sqlite").path
+    requireUI(!FileManager.default.fileExists(atPath: path), "Use a fresh window test database")
+    let store = try Store(path: path)
     let h = Clock.hour()
     let chord = (15 << 7) | 0
     var row: Bucket = [0: Counts(presses: 1200), 8: Counts(presses: 400),
@@ -103,6 +109,41 @@ func testWindows() throws {
     requireUI(activity.accessibilityChildren()?.count == 24, "Chart exposes 24 hourly bars")
     let hand = descendants(root).compactMap { $0 as? HandBalanceNSView }.first!
     requireUI(hand.accessibilityChildren()?.count == 12, "Hand and finger filters")
+    pump(0.55)
+    update(1201)
+    pump(0.05)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        for view in [keyboard, activity, hand] as [NSView] {
+            let transitions = view.layer?.sublayers?.filter { $0.animation(forKey: "liveChange") != nil } ?? []
+            requireUI(!transitions.isEmpty, "A live change animates in \(type(of: view))")
+        }
+    }
+    pump(0.55)
+    for view in [keyboard, activity, hand] as [NSView] {
+        requireUI(view.layer?.sublayers?.isEmpty != false, "Finished live transitions release their temporary images")
+    }
+    requireUI(button("Relief").accessibilityPerformPress(), "Enter Relief")
+    pump(0.7)
+    update(1202)
+    pump(0.05)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        requireUI(keyboard.layer?.sublayers?.contains { $0.animation(forKey: "liveChange") != nil } == true,
+                  "Subpixel changes in Relief blend the affected keys")
+    }
+    pump(0.5)
+    let scale = win.backingScaleFactor
+    checkIncremental(keyboard, scale, "settled Relief after subpixel motion")
+    update(6100)
+    pump(0.14)
+    let intermediate = pixels(keyboard, scale)
+    pump(0.48)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        requireUI(pixels(keyboard, scale) != intermediate, "Larger changes still interpolate Relief geometry")
+    }
+    checkIncremental(keyboard, scale, "settled Relief after projected motion")
+    requireUI(button("Heatmap").accessibilityPerformPress(), "Return to Heatmap from Relief")
+    update(1201)
+    pump(0.7)
     requireUI(win.makeFirstResponder(list), "Ranking accepts focus")
     sendKey(125, "\u{f701}", to: list, in: win)
     sendKey(36, "\r", to: list, in: win)
@@ -167,9 +208,20 @@ func testWindows() throws {
         requireUI(button("All").accessibilityPerformPress(), "Select all time")
         pump(0.08)
         requireUI(table.numberOfRows == 91 && days.activity.days.first == h / 24 - 1, "List sorted by count")
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        let selectedDay = days.activity.days[0]
+        requireUI(table.selectedRow == 0, "Daily table has an initial keyboard selection")
+        update(5200)
+        requireUI(days.activity.days.first == h / 24, "Today moves to the top after a press change")
+        requireUI(table.selectedRow == 1 && days.activity.days[table.selectedRow] == selectedDay,
+                  "Live reordering follows the selected date (index=\(table.selectedRow), need 1)")
+        update(1203)
+        requireUI(table.selectedRow == 0, "Selection survives a downward count correction")
         let sort = descendants(days).first { $0.accessibilityLabel() == "Date" }!
         requireUI(sort.accessibilityPerformPress() && days.activity.days.first == h / 24, "Newest day first")
         requireUI(sort.accessibilityPerformPress() && days.activity.days.first == h / 24 - 90, "Oldest day first")
+        requireUI(table.selectedRow == 89 && days.activity.days[table.selectedRow] == selectedDay,
+                  "Manual sorting follows the selected date")
         table.scrollRowToVisible(90)
         pump(0.08)
         let cell = table.view(atColumn: 0, row: 90, makeIfNecessary: true)!
@@ -190,7 +242,122 @@ func testWindows() throws {
     print("PASS. Statistics totals, pace, graphs, independent brushing, daily sorting and drilldown.")
     print("PASS. Menu shortcuts, keyboard focus, toggles, ranking actions and hidden view updates.")
 
-    for _ in 1...2 {
+    // Exercise a live crossing, including a second sort in mid-transition.
+    autoreleasepool {
+        let rank = RankingListNSView(frame: CGRect(x: 0, y: 0, width: 270, height: 97))
+        root.addSubview(rank)
+        let feed = LiveFeed()
+        var report = Report()
+        report.maxAmount = 100
+        report.total.presses = 210
+        report.amounts = [0: 100, 8: 80, 49: 30]
+        feed.currentReport = report
+        rank.configure(liveFeed: feed, metric: .presses, board: .cached(.us), group: "All",
+                       query: "", sortByName: false, descending: true, hover: nil, selection: nil)
+        var picked: Int?
+        rank.onSelect = { picked = $0 }
+        @MainActor func click(_ p: CGPoint) {
+            let e = NSEvent.mouseEvent(with: .leftMouseDown, location: rank.convert(p, to: nil),
+                                       modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: win.windowNumber, context: nil,
+                                       eventNumber: 1, clickCount: 1, pressure: 1)!
+            rank.mouseDown(with: e)
+        }
+        let top = CGPoint(x: 10, y: 21)
+        click(top)
+        requireUI(picked == 0, "Initial top-ranked key")
+        pump(0.06)
+        report.maxAmount = 101
+        report.total.presses = 231
+        report.amounts[8] = 101
+        feed.pushReport(report, liveTick: true)
+        pump(0.04)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let tiles = rank.layer?.sublayers?.first?.sublayers?.filter { $0.animation(forKey: "reorder") != nil } ?? []
+            requireUI(tiles.count == 2, "Slide only the two reordered rows")
+            let tile = tiles.last!
+            let visible = (tile.presentation() ?? tile).frame
+            click(CGPoint(x: visible.midX, y: visible.midY))
+            requireUI(picked == 0, "Click the visible key while the rows cross")
+        }
+        report.maxAmount = 150
+        report.total.presses = 351
+        report.amounts[49] = 150
+        feed.pushReport(report, liveTick: true)
+        pump(0.55)
+        requireUI(rank.layer?.sublayers?.isEmpty != false, "Release temporary row layers after rapid reordering")
+        click(top)
+        requireUI(picked == 49, "Click the new top key when motion settles")
+        report.maxAmount = 200
+        report.total.presses = 451
+        report.amounts[0] = 200
+        feed.pushReport(report, liveTick: true)
+        rank.isHidden = true
+        requireUI(rank.layer?.sublayers?.isEmpty != false, "Hiding the ranking immediately stops motion")
+        rank.removeFromSuperview()
+    }
+    print("PASS. Animated ranking clicks, rapid reordering, cleanup and partial rows.")
+
+    // A viewport shorter than the full ten-finger list, at minimum size.
+    autoreleasepool {
+        let bars = BreakdownBarsNSView(frame: CGRect(x: 0, y: 0, width: 290, height: 157))
+        root.addSubview(bars)
+        let feed = LiveFeed()
+        feed.currentReport.fingers = Array(1...10)
+        feed.currentReport.total.presses = 55
+        var selected: String?
+        bars.onFilter = { selected = $0 }
+        bars.configure(liveFeed: feed, lens: 3, metric: .presses)
+        let actions = bars.accessibilityChildren() as! [CanvasAction]
+        requireUI(actions.count == 10 && bars.accessibilityVisibleChildren()!.count < 10, "All filters have actions")
+        requireUI(actions.last!.accessibilityFrame().isEmpty, "Last finger starts offscreen")
+        actions.last!.setAccessibilityFocused(true)
+        requireUI(!actions.last!.accessibilityFrame().isEmpty &&
+                  (bars.accessibilityVisibleChildren()?.last as? CanvasAction) === actions.last!,
+                  "Accessibility focus reveals the offscreen filter")
+        requireUI(actions.last!.accessibilityPerformPress() && selected == fingerNames[0], "Offscreen filter activates")
+        requireUI(win.makeFirstResponder(bars), "Breakdown accepts keyboard navigation")
+        sendKey(115, "\u{f729}", to: bars, in: win)
+        sendKey(49, " ", to: bars, in: win)
+        requireUI(selected == fingerNames[9], "Home and Space activate the first row")
+        sendKey(119, "\u{f72b}", to: bars, in: win)
+        var reordered = feed.currentReport
+        reordered.fingers[0] = 100
+        reordered.total.presses = 154
+        feed.pushReport(reordered, liveTick: true)
+        sendKey(36, "\r", to: bars, in: win)
+        requireUI(selected == fingerNames[0], "Follow the focused filter as its ranking changes")
+        bars.setFrameSize(CGSize(width: 290, height: 300))
+        requireUI(bars.accessibilityVisibleChildren()?.count == 10, "All filters visible after resize")
+        bars.removeFromSuperview()
+    }
+    print("PASS. Keyboard and accessibility focus reach all ten breakdown rows.")
+
+    // A cold read can fail between selecting a new data source and the
+    // next live tick. Never label sample data as personal, even transiently.
+    controller.changeSource(.sample)
+    let sample = try controller.exportData(.keys)
+    var lock: OpaquePointer?
+    requireUI(sqlite3_open(path, &lock) == SQLITE_OK, "Open independent writer")
+    requireUI(sqlite3_exec(lock, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK, "Hold read lock")
+    controller.changeSource(.mine)
+    let beforeTick = try? controller.exportData(.keys)
+    update(1204)
+    pump(0.35)
+    requireUI(win.attachedSheet != nil, "Report a locked history")
+    if let alert = win.attachedSheet { win.endSheet(alert) }
+    requireUI(sqlite3_exec(lock, "ROLLBACK", nil, nil, nil) == SQLITE_OK, "Unlock saved counts")
+    sqlite3_close(lock)
+    let whileLocked = try? controller.exportData(.keys)
+    requireUI(beforeTick == nil && whileLocked == nil,
+              "Block stale CSV after a failed source switch (sample before tick=\(beforeTick == sample))")
+    pump(1.35)
+    let recovered = try controller.exportData(.keys)
+    requireUI(recovered == Backup.csv(row, shortcuts: false, board: .cached(.us)),
+              "Idle retry restores only personal counts including in-flight updates")
+    print("PASS. Locked source changes suppress stale CSV and recover without another key.")
+
+    for length in [30, 60] {
         weak var popover: NSPopover?
         weak var dateView: NSViewController?
         autoreleasepool {
@@ -230,7 +397,7 @@ func testWindows() throws {
         weak var practice: NSWindow?
         weak var host: NSViewController?
         autoreleasepool {
-            controller.showPracticeSheet(seconds: 30)
+            controller.showPracticeSheet(seconds: length)
             pump(0.35)
             practice = win.attachedSheet
             host = practice?.contentViewController
@@ -243,6 +410,46 @@ func testWindows() throws {
         requireUI(PracticeScore.history.count == 500 && PracticeScore.history.first?.wpm == 1, "Cancel leaves scores intact")
     }
     print("PASS. Repeated date, About, 1,001-row History and Practice presentation and release.")
+    // Use the real timer and scoring path. The short check exercises both
+    // pause paths, and --full-practice also runs both advertised durations.
+    let durations = CommandLine.arguments.contains("--full-practice") ? [1, 30, 60] : [1]
+    for duration in durations {
+        let old = PracticeScore.history
+        controller.showPracticeSheet(seconds: duration)
+        pump(0.35)
+        let sheet = win.attachedSheet!
+        func state(_ name: Notification.Name, _ object: Any) {
+            NotificationCenter.default.post(name: name, object: object)
+        }
+        // Uppercase is always wrong against the all-lowercase prompt.
+        sendKey(0, "A", in: sheet)
+        pump(0.25)
+        state(NSWindow.didResignKeyNotification, sheet)
+        pump(1.1)
+        requireUI(PracticeScore.history.first?.id == old.first?.id, "Leaving the sheet pauses the timer")
+        state(NSWindow.didBecomeKeyNotification, sheet)
+        pump(0.1)
+        sendKey(0, "A", in: sheet)
+        pump(0.15)
+        state(NSApplication.didResignActiveNotification, NSApplication.shared)
+        pump(1.1)
+        requireUI(PracticeScore.history.first?.id == old.first?.id, "Leaving the app pauses the timer")
+        state(NSApplication.didBecomeActiveNotification, NSApplication.shared)
+        pump(0.1)
+        sendKey(0, "A", in: sheet)
+        state(NSWindow.didResignKeyNotification, win)
+        pump(Double(duration) + 0.4)
+        let history = PracticeScore.history
+        requireUI(history.count == 500 && history[1].id == old[0].id &&
+                  history[0].seconds == duration && history[0].wpm == 0 && history[0].accuracy == 0,
+                  "A resumed test finishes once and ignores an unrelated window losing focus")
+        sendKey(53, "\u{1b}", to: sheet.firstResponder ?? sheet, in: sheet)
+        pump(0.45)
+        requireUI(win.attachedSheet == nil, "Dismiss the finished typing test")
+        PracticeScore.history = old
+    }
+    print("PASS. Practice focus loss, pause, resume, completion and score retention \(durations) s.")
+
     @MainActor func clearResult(_ committed: Bool) {
         tracker.apply(Snapshot(listening: true, paused: false, reset: committed,
                                fullLiveHours: committed, timeChanged: false,
