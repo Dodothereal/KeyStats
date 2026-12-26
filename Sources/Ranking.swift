@@ -3,7 +3,7 @@ import CoreGraphics
 import QuartzCore
 
 /// Draw only the rows intersecting the viewport.
-final class RankingListNSView: MonochromeLayerView {
+final class RankingListNSView: ReadoutCanvas {
     var onHover: ((Int?) -> Void)?
     var onSelect: ((Int) -> Void)?
     var onEmptyChanged: ((Bool) -> Void)?
@@ -29,7 +29,9 @@ final class RankingListNSView: MonochromeLayerView {
     private var selection: Int?
 
     private var rows = [Int]()
-    private var scrollOffset: CGFloat = 0
+    private var scrollOffset: CGFloat = 0 {
+        didSet { if scrollOffset != oldValue { resetReadouts() } }
+    }
     private let rowHeight: CGFloat = 43
     private var trackingArea: NSTrackingArea?
     private var lastEmpty: Bool?
@@ -280,6 +282,7 @@ final class RankingListNSView: MonochromeLayerView {
             || descending != self.descending || liveFeed.currentReport.revision != self.report.revision
         let oldHover = self.hover
         let oldSelection = self.selection
+        if metric != self.metric { resetReadouts() }
 
         self.metric = metric
         self.board = board
@@ -328,11 +331,13 @@ final class RankingListNSView: MonochromeLayerView {
             }
         }
         if let keyboardRow, !rows.contains(keyboardRow) { self.keyboardRow = rows.first }
+        if first != lastFirstIdx || vis.count != lastVisibleSnapshot.count { resetReadouts() }
         if liveTick && first == lastFirstIdx && vis == lastVisibleSnapshot {
             return
         }
         if first == lastFirstIdx && !vis.isEmpty && !lastVisibleSnapshot.isEmpty
             && !vis.elementsEqual(lastVisibleSnapshot, by: { $0.id == $1.id }) {
+            resetReadouts()
             animateReordering(to: vis, first: first)
         } else {
             stopReordering()
@@ -415,7 +420,7 @@ final class RankingListNSView: MonochromeLayerView {
         ctx.scaleBy(x: scale, y: -scale)
         ctx.setAllowsFontSmoothing(false)
         ctx.setShouldSmoothFonts(false)
-        drawRows(in: ctx, indices: index...index, offset: CGFloat(index) * rowHeight)
+        drawRows(in: ctx, indices: index...index, offset: CGFloat(index) * rowHeight, tile: true)
         return ctx.makeImage()
     }
 
@@ -492,7 +497,7 @@ final class RankingListNSView: MonochromeLayerView {
         drawRows(in: ctx, indices: first...last, offset: scrollOffset)
     }
 
-    private func drawRows(in ctx: CGContext, indices: ClosedRange<Int>, offset: CGFloat) {
+    private func drawRows(in ctx: CGContext, indices: ClosedRange<Int>, offset: CGFloat, tile: Bool = false) {
         let chords = metric == .shortcuts
         let high = Double(max(1, report.maxAmount))
         let metricTotal = report.total.value(metric)
@@ -511,7 +516,6 @@ final class RankingListNSView: MonochromeLayerView {
         let hlBg = PlyArt.grayCG(35)
         let capFill = PlyArt.grayCG(39)
         let capStroke = PlyArt.grayCG(65)
-        let trackFill = PlyArt.grayCG(31)
 
         for idx in indices {
             let k = rows[idx]
@@ -580,20 +584,13 @@ final class RankingListNSView: MonochromeLayerView {
             // Gauge bar
             let ratio = unit(Double(n) / high)
             let trackRect = CGRect(x: gaugeX, y: midY - 2, width: gaugeW, height: 4)
-            ctx.setFillColor(trackFill)
-            ctx.addPath(CGPath(roundedRect: trackRect, cornerWidth: 2, cornerHeight: 2, transform: nil))
-            ctx.fillPath()
-            let fillW = max(1, gaugeW * CGFloat(ratio))
-            let fillRect = CGRect(x: gaugeX, y: midY - 2, width: fillW, height: 4)
-            ctx.setFillColor(PlyArt.grayCG(164 + ratio * 71))
-            let fr = min(2, fillW * 0.5)
-            ctx.addPath(CGPath(roundedRect: fillRect, cornerWidth: fr, cornerHeight: fr, transform: nil))
-            ctx.fillPath()
+            drawGauge(in: ctx, rect: trackRect, ratio: ratio, row: idx, id: k, record: !tile)
 
-            // Value & share
             let formatted = metric.format(n)
-            let vSize: CGFloat = formatted.count > 8 ? 10.5 : 12.5
-            PlyArt.drawText(formatted, in: ctx, at: CGPoint(x: valX, y: midY), anchor: .trailing, size: vSize, color: fg)
+            let field = CGRect(x: valX - valW, y: midY - 10, width: valW, height: 20)
+            drawNumber(in: ctx, rect: field, text: formatted, value: n,
+                       size: formatted.count > 8 ? 10.5 : 12.5, row: idx, id: k,
+                       background: hover == k || selection == k ? 35 : backgroundGray, record: !tile)
             PlyArt.drawText(
                 share(n, metricTotal), in: ctx, at: CGPoint(x: shareX, y: midY),
                 anchor: .trailing, size: 12.5, color: softCG)

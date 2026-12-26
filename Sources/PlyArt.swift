@@ -416,11 +416,11 @@ enum PlyArt {
     }()
     private static var registeredProcessFont = false
 
-    static func ctFont(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil) -> CTFont {
+    static func ctFont(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tabular: Bool = false) -> CTFont {
         let w = axis ?? (weight == .medium ? 500 : weight == .semibold ? 580 : weight == .bold ? 660 : 400)
         // Quantize to 0.5pt steps so resizes/dynamic labels never accumulate unbounded font + glyph caches.
         let qSize = max(1, (size * 2).rounded() / 2)
-        let key = "\(Int(qSize * 2))-\(w)" as NSString
+        let key = "\(Int(qSize * 2))-\(w)\(tabular ? "-tnum" : "")" as NSString
         if let f = fonts.object(forKey: key) { return f }
         let font: CTFont
         if let cg = geistCGFont {
@@ -440,8 +440,16 @@ enum PlyArt {
             font = CTFontCreateWithFontDescriptor(
                 CTFontDescriptorCreateWithAttributes(attributes as CFDictionary), qSize, nil)
         }
-        fonts.setObject(font, forKey: key)
-        return font
+        let result: CTFont
+        if tabular {
+            let descriptor = CTFontDescriptorCreateCopyWithFeature(
+                CTFontCopyFontDescriptor(font), kNumberSpacingType as NSNumber, kMonospacedNumbersSelector as NSNumber)
+            result = CTFontCreateCopyWithAttributes(font, qSize, nil, descriptor)
+        } else {
+            result = font
+        }
+        fonts.setObject(result, forKey: key)
+        return result
     }
 
     static func nsFont(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil) -> NSFont {
@@ -475,10 +483,11 @@ enum PlyArt {
     static func drawText(
         _ text: String, in ctx: CGContext, at point: CGPoint, anchor: UnitPoint = .center,
         size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tracking: CGFloat = 0,
-        color: CGColor, maxWidth: CGFloat = .infinity, shortForm: @autoclosure () -> String? = nil
+        color: CGColor, maxWidth: CGFloat = .infinity, tabular: Bool = false,
+        shortForm: @autoclosure () -> String? = nil
     ) -> CGFloat {
         guard !text.isEmpty, maxWidth > 0 else { return 0 }
-        let font = ctFont(size: size, weight: weight, axis: axis)
+        let font = ctFont(size: size, weight: weight, axis: axis, tabular: tabular)
         var attrs: [CFString: Any] = [
             kCTFontAttributeName: font,
             kCTForegroundColorAttributeName: color,
@@ -496,7 +505,7 @@ enum PlyArt {
         // unreadable type. The original text stays available to VoiceOver.
         if natural > maxWidth, let short = shortForm() {
             return drawText(short, in: ctx, at: point, anchor: anchor, size: size, weight: weight,
-                            axis: axis, tracking: tracking, color: color, maxWidth: maxWidth)
+                            axis: axis, tracking: tracking, color: color, maxWidth: maxWidth, tabular: tabular)
         }
         let width = min(natural, maxWidth)
         let scale = natural > width ? width / natural : 1
@@ -512,8 +521,16 @@ enum PlyArt {
         let baselineY = point.y + (ascent - descent) * 0.5 * scale
 
         ctx.saveGState()
-        ctx.textMatrix = CGAffineTransform(scaleX: scale, y: -scale)
-        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        // A text matrix scales each glyph, but Core Text still advances
+        // their origins at the original size. Scale the line as one unit.
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        if scale < 1 {
+            ctx.translateBy(x: x, y: baselineY)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.textPosition = .zero
+        } else {
+            ctx.textPosition = CGPoint(x: x, y: baselineY)
+        }
         CTLineDraw(line, ctx)
         ctx.restoreGState()
         return width

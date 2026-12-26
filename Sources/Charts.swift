@@ -972,7 +972,7 @@ final class HandBalanceNSView: MonochromeLayerView {
     }
 }
 
-final class BreakdownBarsNSView: MonochromeLayerView {
+final class BreakdownBarsNSView: ReadoutCanvas {
     var onFilter: ((String) -> Void)?
 
     private weak var feed: LiveFeed?
@@ -982,7 +982,9 @@ final class BreakdownBarsNSView: MonochromeLayerView {
     private var rows = [(title: String, value: Int)]()
     private var total = 0
     private var maximum = 1
-    private var scrollOffset: CGFloat = 0
+    private var scrollOffset: CGFloat = 0 {
+        didSet { if scrollOffset != oldValue { resetReadouts() } }
+    }
     private var hoverIdx: Int?
     private var focusedTitle: String?
     private var actions = [String: CanvasAction]()
@@ -1161,6 +1163,7 @@ final class BreakdownBarsNSView: MonochromeLayerView {
         {
             return
         }
+        if rows.count != nextRows.count { resetReadouts() }
         rows = nextRows
         total = nextTotal
         maximum = nextMax
@@ -1235,14 +1238,8 @@ final class BreakdownBarsNSView: MonochromeLayerView {
             }
             PlyArt.drawText(item.title, in: ctx, at: CGPoint(x: 2, y: midY), anchor: .leading, size: 12, color: fg)
 
-            let ratio = unit(Double(item.value) / Double(maximum))
-            ctx.setFillColor(PlyArt.grayCG(31))
-            ctx.addPath(CGPath(roundedRect: CGRect(x: gaugeX, y: midY - 2, width: gaugeW, height: 4), cornerWidth: 2, cornerHeight: 2, transform: nil))
-            ctx.fillPath()
-            let fw = max(1, gaugeW * CGFloat(ratio))
-            ctx.setFillColor(PlyArt.grayCG(164 + ratio * 71))
-            ctx.addPath(CGPath(roundedRect: CGRect(x: gaugeX, y: midY - 2, width: fw, height: 4), cornerWidth: min(2, fw * 0.5), cornerHeight: 2, transform: nil))
-            ctx.fillPath()
+            let bar = CGRect(x: gaugeX, y: midY - 2, width: gaugeW, height: 4)
+            drawGauge(in: ctx, rect: bar, ratio: unit(Double(item.value) / Double(maximum)), row: i, id: item.title)
 
             PlyArt.drawText(
                 metric.format(item.value, compact: true), in: ctx,
@@ -1253,5 +1250,3 @@ final class BreakdownBarsNSView: MonochromeLayerView {
         }
     }
 }
-
-/// Zero-GeometryReader gauge bar.

@@ -270,6 +270,34 @@ private func testRanking(_ scale: CGFloat) {
 }
 
 @MainActor
+private func testNarrowLabels(_ scale: CGFloat) {
+    // Core Text advances glyph origins separately from the text matrix.
+    // The full line, including its last glyph, must fit in the reserved slot.
+    let width = Int(160 * scale), height = Int(24 * scale)
+    let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: PlyArt.graySpace, bitmapInfo: 0)!
+    ctx.translateBy(x: 0, y: CGFloat(height))
+    ctx.scaleBy(x: scale, y: -scale)
+    for label in ["1000", "123,456,789", "keys/min"] {
+        ctx.setFillColor(PlyArt.grayCG(0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 24))
+        PlyArt.drawText(label, in: ctx, at: CGPoint(x: 94, y: 12), anchor: .trailing,
+                        size: 14, color: PlyArt.grayCG(255), maxWidth: 29, tabular: true)
+        ctx.flush()
+        let ptr = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        let ink = (0..<width).filter { x in
+            (0..<height).contains { ptr[$0 * ctx.bytesPerRow + x] > 4 }
+        }
+        let fits = ink.first.map { $0 >= Int(65 * scale) - 1 } == true &&
+            ink.last.map { $0 <= Int(94 * scale) } == true
+        if !fits {
+            print("FAIL. Label overflows its column", label, scale, ink.first ?? -1, ink.last ?? -1)
+            failures += 1
+        }
+    }
+}
+
+@MainActor
 private func testSpeed(_ scale: CGFloat) {
     let speed = SpeedState()
     let view = LiveRateNSView(frame: CGRect(x: 0, y: 0, width: 148, height: 22))
@@ -298,6 +326,7 @@ enum RenderingTests {
             testCharts(scale)
             testRanking(scale)
             testSpeed(scale)
+            testNarrowLabels(scale)
         }
         if failures > 0 { print("FAIL. \(failures) incremental renders differed."); exit(1) }
         print("PASS. Partial and full renders at 1x and 2x.")

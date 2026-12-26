@@ -13,7 +13,7 @@ struct QuietButton: ButtonStyle {
 }
 
 /// Update only while the 60-second history is visible and contains presses.
-final class LiveRateNSView: MonochromeLayerView {
+final class LiveRateNSView: ReadoutCanvas {
     private weak var speedState: SpeedState?
     private var listenerId: Int?
     private var timer: DispatchSourceTimer?
@@ -138,15 +138,13 @@ final class LiveRateNSView: MonochromeLayerView {
             ctx.fillPath()
         }
 
-        let numText = "\(total)"
-        let numX: CGFloat = 66
-        let w = PlyArt.drawText(
-            numText, in: ctx, at: CGPoint(x: numX, y: midY), anchor: .leading,
-            size: 14, weight: .medium, color: PlyArt.grayCG(234))
-
+        let number = CGRect(x: 65, y: midY - 10, width: 29, height: 20)
+        drawNumber(in: ctx, rect: number, text: String(total), value: total, size: 14,
+                   row: 0, id: 0, background: backgroundGray, rate: true)
+        let unitX = number.maxX + 5
         PlyArt.drawText(
-            "keys/min", in: ctx, at: CGPoint(x: numX + max(10, w) + 7, y: midY + 0.5), anchor: .leading,
-            size: 12, weight: .regular, color: PlyArt.grayCG(167))
+            "keys/min", in: ctx, at: CGPoint(x: unitX, y: midY + 0.5), anchor: .leading,
+            size: 12, weight: .regular, color: PlyArt.grayCG(167), maxWidth: bounds.width - unitX - 2)
     }
 }
 
@@ -416,7 +414,7 @@ final class StatisticsReadingsNSView: NSScrollView {
     }
 }
 
-final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSource {
+final class DailyRecordsNSView: NSView, NSTableViewDelegate {
     private final class DayTable: NSTableView {
         var openDay: ((Int) -> Void)?
         override func keyDown(with event: NSEvent) {
@@ -427,7 +425,7 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         }
     }
 
-    private final class Cell: MonochromeLayerView {
+    private final class Cell: ReadoutCanvas {
         var data: DailyActivity.Row? { didSet { if data != oldValue { markFullRedraw() } } }
         var selected = false { didSet { if selected != oldValue { markFullRedraw() } } }
         var select: ((Int) -> Void)?
@@ -452,13 +450,8 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
             let bright = PlyArt.grayCG(234), soft = PlyArt.grayCG(167)
             PlyArt.drawText(Clock.label(data.day, "EEE, MMM d"), in: ctx, at: CGPoint(x: 0, y: y),
                             anchor: .leading, size: 13, color: bright)
-            var bar = CGRect(x: 130, y: y - 2, width: max(1, w - 130 - 303), height: 4)
-            for level in [31.0, 164 + data.fraction * 71] {
-                ctx.setFillColor(PlyArt.grayCG(level))
-                ctx.addPath(CGPath(roundedRect: bar, cornerWidth: 2, cornerHeight: 2, transform: nil))
-                ctx.fillPath()
-                bar.size.width = max(1, bar.width * data.fraction)
-            }
+            let bar = CGRect(x: 130, y: y - 2, width: max(1, w - 130 - 303), height: 4)
+            drawGauge(in: ctx, rect: bar, ratio: data.fraction, row: 0, id: data.day)
             PlyArt.drawText(Metric.presses.format(data.presses), in: ctx, at: CGPoint(x: w - 201, y: y),
                             anchor: .trailing, size: 13, color: bright, maxWidth: 94)
             PlyArt.drawText(data.percentage, in: ctx, at: CGPoint(x: w - 125, y: y),
@@ -478,6 +471,19 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
     private let empty = caption("No activity in this period")
     private let scroll = NSScrollView()
     private let table = DayTable()
+    private lazy var rows = NSTableViewDiffableDataSource<Int, Int>(tableView: table) {
+        [weak self] table, _, index, day in
+        let id = NSUserInterfaceItemIdentifier("Day")
+        let cell = table.makeView(withIdentifier: id, owner: self) as? Cell ?? Cell()
+        cell.identifier = id
+        cell.toolTip = "Open this day on the keyboard"
+        if let self, self.activity.days.indices.contains(index), self.activity.days[index] == day {
+            self.populate(cell, index)
+        } else {
+            cell.data = nil
+        }
+        return cell
+    }
     private let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Daily activity"))
     private var brush: ClosedRange<Int>?
     private(set) var activity = DailyActivity()
@@ -526,7 +532,7 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         table.action = #selector(openClickedRow)
         table.openDay = { [weak self] i in self?.open(i) }
         table.delegate = self
-        table.dataSource = self
+        _ = rows
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -561,8 +567,9 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
 
     func replaceLive(_ report: Report, presses: Int, pace: Pace?) {
         let day = selectedDay
+        let previous = activity.liveIndex
         activity.replaceLive(report, presses: presses, pace: pace)
-        refresh(keeping: day)
+        refresh(keeping: day, orderChanged: previous != activity.liveIndex)
     }
 
     func setBrush(_ range: ClosedRange<Int>?) {
@@ -575,7 +582,7 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         return activity.days.indices.contains(i) ? activity.days[i] : nil
     }
 
-    private func refresh(keeping day: Int?) {
+    private func refresh(keeping day: Int?, orderChanged: Bool = true) {
         let n = activity.days.count
         let next = "\(n) active " + (n == 1 ? "day" : "days")
         if count.stringValue != next { count.stringValue = next }
@@ -586,7 +593,19 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         byPresses.isActive = activity.byCount
         empty.isHidden = n > 0
         scroll.isHidden = n == 0
-        if table.numberOfRows != n { table.reloadData() }
+        // Use the date as the table identity. A normal live update changes
+        // only values, so it avoids allocating a new snapshot or diffing days.
+        if orderChanged || table.numberOfRows != n {
+            var nextRows = NSDiffableDataSourceSnapshot<Int, Int>()
+            nextRows.appendSections([0])
+            nextRows.appendItems(activity.days)
+            let animate = window?.isVisible == true && !isHiddenOrHasHiddenAncestor && table.numberOfRows > 0
+                && n > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = animate ? 0.32 : 0
+                rows.apply(nextRows, animatingDifferences: animate)
+            }
+        }
         // NSTableView tracks positions. A live reorder must not change the
         // date that Return opens, even if the row count stays the same.
         if day != selectedDay {
@@ -614,18 +633,6 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         cell.data = activity.row(at: index, brush: brush)
         cell.selected = index == table.selectedRow
         cell.select = select
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { activity.days.count }
-
-    func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-        guard activity.days.indices.contains(row) else { return nil }
-        let id = NSUserInterfaceItemIdentifier("Day")
-        let cell = tableView.makeView(withIdentifier: id, owner: self) as? Cell ?? Cell()
-        cell.identifier = id
-        cell.toolTip = "Open this day on the keyboard"
-        populate(cell, row)
-        return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { refreshRows() }

@@ -522,7 +522,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private var measure = Metric.presses
     private var graph = Graph.activity
     private var expanded = false
-    private var previousLayout: (expanded: Bool, stats: Bool)?
+    private var previousLayout: (expanded: Bool, stats: Bool, selection: Int?, lens: Int, mode: Mode)?
     private var source = DataSource.mine
     private var days = 1
     private var last: Int?
@@ -1217,7 +1217,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     // MARK: - Responsive Layout (Exact Match to SwiftUI Geometry)
 
     private func animateLayoutChange(from keyboardFrame: CGRect) {
-        defer { previousLayout = (expanded, stats) }
+        defer { previousLayout = (expanded, stats, selection, lens, mode) }
         guard let old = previousLayout, window?.isVisible == true, !reduced else { return }
         let timing = CAMediaTimingFunction(controlPoints: 0.18, 0.8, 0.29, 1)
         func move(_ view: NSView, dx: CGFloat = 0, dy: CGFloat = 0, duration: Double = 0.345) {
@@ -1228,6 +1228,14 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             animation.duration = duration
             animation.timingFunction = timing
             view.layer?.add(animation, forKey: "layoutPosition")
+        }
+        func reveal(_ view: NSView, duration: Double) {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = duration
+            fade.timingFunction = timing
+            view.layer?.add(fade, forKey: "reveal")
         }
         if old.stats != stats {
             let fade = CATransition()
@@ -1252,6 +1260,18 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
                 let chartHeight = contentContainer.bounds.height - activityRule.frame.minY
                 for view in [activityRule, activityView, graphDropBtn, brushChip, activityPeakView] + graphBtns {
                     move(view, dy: chartHeight)
+                }
+            }
+        } else if !expanded {
+            if old.mode == .chords && mode != .chords && !stats {
+                reveal(heatLegendView, duration: 0.3)
+            }
+            if old.selection != selection || old.lens != lens {
+                if let detail = keyDetailHostView {
+                    reveal(detail, duration: 0.3)
+                    move(detail, dy: 6, duration: 0.3)
+                } else {
+                    reveal(lens == 0 ? handBalanceView : breakdownBarsView, duration: 0.28)
                 }
             }
         }
@@ -1723,6 +1743,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             } else {
                 teardownKeyDetailHost()
                 let host = NSHostingView(rootView: AnyView(view))
+                host.wantsLayer = true
                 host.frame = handBalanceView.frame
                 sidebarBg.addSubview(host)
                 keyDetailHostView = host

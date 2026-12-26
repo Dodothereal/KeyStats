@@ -149,7 +149,17 @@ func testWindows() throws {
     sendKey(36, "\r", to: list, in: win)
     requireUI((list.accessibilityChildren() as? [CanvasAction])?.contains { $0.isAccessibilitySelected() } == true,
               "Return selects the focused ranking row")
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        requireUI(descendants(root).contains {
+            $0.layer?.animation(forKey: "layoutPosition") != nil && $0.layer?.animation(forKey: "reveal") != nil
+        }, "Selecting a key animates its detail view")
+    }
     win.cancelOperation(nil)
+    requireUI(button("Next breakdown").accessibilityPerformPress(), "Switch breakdown")
+    let filters = descendants(root).compactMap { $0 as? BreakdownBarsNSView }.first!
+    requireUI((filters.layer?.animation(forKey: "reveal") != nil) == !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              "Switching breakdowns respects Reduce Motion")
+    requireUI(button("Previous breakdown").accessibilityPerformPress(), "Return to hand balance")
     requireUI(button("Shortcuts").accessibilityPerformPress(), "Enter shortcut mode")
     requireUI(list.accessibilityChildren()?.count == 2, "Two combinations in the ranking")
     requireUI(descendants(root).contains {
@@ -237,10 +247,15 @@ func testWindows() throws {
         table.selectRowIndexes([0], byExtendingSelection: false)
         let selectedDay = days.activity.days[0]
         requireUI(table.selectedRow == 0, "Daily table has an initial keyboard selection")
+        let selectedView = firstDay()
         update(5200)
         requireUI(days.activity.days.first == h / 24, "Today moves to the top after a press change")
         requireUI(table.selectedRow == 1 && days.activity.days[table.selectedRow] == selectedDay,
                   "Live reordering follows the selected date (index=\(table.selectedRow), need 1)")
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            requireUI(table.view(atColumn: 0, row: 1, makeIfNecessary: true) === selectedView,
+                      "Live sorting moves the visible day instead of relabeling its slot")
+        }
         update(1203)
         requireUI(table.selectedRow == 0, "Selection survives a downward count correction")
         let sort = descendants(days).first { $0.accessibilityLabel() == "Date" }!
@@ -268,6 +283,58 @@ func testWindows() throws {
     print("PASS. Statistics totals, pace, graphs, independent brushing, daily sorting and drilldown.")
     print("PASS. Menu shortcuts, keyboard focus, toggles, ranking actions and hidden view updates.")
 
+    let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    @MainActor func moving(_ view: NSView, _ key: String) -> Bool {
+        view.layer?.sublayers?.contains { layer in
+            layer.animation(forKey: key) != nil || layer.sublayers?.contains { $0.animation(forKey: key) != nil } == true
+        } ?? false
+    }
+
+    // Only the changed digits should move. The sparkline can scroll without
+    // restarting a transition while the last minute's total stays constant.
+    autoreleasepool {
+        let rate = LiveRateNSView(frame: CGRect(x: 0, y: 0, width: 148, height: 22))
+        let speed = SpeedState()
+        let now = Int(Date().timeIntervalSince1970)
+        root.addSubview(rate)
+        rate.attach(speedState: speed)
+        @MainActor func composited() -> Data {
+            let scale = win.backingScaleFactor
+            let w = Int(rate.bounds.width * scale), h = Int(rate.bounds.height * scale)
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                space: PlyArt.graySpace, bitmapInfo: 0)!
+            ctx.scaleBy(x: scale, y: scale)
+            rate.layer!.render(in: ctx)
+            return Data(bytes: ctx.data!, count: w * h)
+        }
+        speed.update(anchorSec: now, entries: [(0, 98)])
+        pump(0.28)
+        requireUI(!moving(rate, "numericText"), "Rate has no idle animation")
+        speed.update(anchorSec: now, entries: [(0, 99)])
+        pump(0.035)
+        requireUI(moving(rate, "numericText") == motion, "Live rate rolls the changed digits")
+        if motion {
+            let strip = rate.layer?.sublayers?.first { $0.animation(forKey: "numericText") != nil }
+            requireUI((strip?.frame.width ?? 100) < 12, "98 to 99 moves just the final digit")
+        }
+        requireUI(rate.accessibilityLabel()?.hasPrefix("99 ") == true, "Rate exposes its new total immediately")
+        let visible = composited()
+        pump(0.23)
+        requireUI(visible == composited(), "The number strip ends on its exact resting pixels")
+        speed.update(anchorSec: now, entries: [(0, 100)])
+        pump(0.28)
+        rate.redrawIfChanged(endingAt: now + 3)
+        rate.renderNowIfNeeded()
+        requireUI(rate.layer?.sublayers?.isEmpty != false, "Sparkline alone does not roll digits")
+        rate.redrawIfChanged(endingAt: now + 60)
+        rate.renderNowIfNeeded()
+        requireUI(moving(rate, "numericText") == motion, "Rate rolls down as older presses expire")
+        rate.isHidden = true
+        requireUI(rate.layer?.sublayers?.isEmpty != false, "Hiding the rate releases transition layers")
+        rate.removeFromSuperview()
+    }
+    print("PASS. Live rate digit transitions, expiry and cleanup.")
+
     // Exercise a live crossing, including a second sort in mid-transition.
     autoreleasepool {
         let rank = RankingListNSView(frame: CGRect(x: 0, y: 0, width: 270, height: 97))
@@ -293,6 +360,12 @@ func testWindows() throws {
         click(top)
         requireUI(picked == 0, "Initial top-ranked key")
         pump(0.06)
+        report.total.presses = 211
+        report.amounts[8] = 81
+        feed.pushReport(report, liveTick: true)
+        pump(0.04)
+        requireUI(moving(rank, "numericText") == motion && moving(rank, "gaugeWidth") == motion,
+                  "A changing value and gauge animate even without a reorder")
         report.maxAmount = 101
         report.total.presses = 231
         report.amounts[8] = 101
@@ -334,10 +407,18 @@ func testWindows() throws {
         var selected: String?
         bars.onFilter = { selected = $0 }
         bars.configure(liveFeed: feed, lens: 3, metric: .presses)
+        pump(0.04)
+        var change = feed.currentReport
+        change.fingers[9] = 11
+        change.total.presses = 56
+        feed.pushReport(change, liveTick: true)
+        pump(0.04)
+        requireUI(moving(bars, "gaugeWidth") == motion, "Filter gauges animate when the highest count changes")
         let actions = bars.accessibilityChildren() as! [CanvasAction]
         requireUI(actions.count == 10 && bars.accessibilityVisibleChildren()!.count < 10, "All filters have actions")
         requireUI(actions.last!.accessibilityFrame().isEmpty, "Last finger starts offscreen")
         actions.last!.setAccessibilityFocused(true)
+        requireUI(!moving(bars, "gaugeWidth"), "Scrolling clears the previous viewport's gauges")
         requireUI(!actions.last!.accessibilityFrame().isEmpty &&
                   (bars.accessibilityVisibleChildren()?.last as? CanvasAction) === actions.last!,
                   "Accessibility focus reveals the offscreen filter")
@@ -349,7 +430,7 @@ func testWindows() throws {
         sendKey(119, "\u{f72b}", to: bars, in: win)
         var reordered = feed.currentReport
         reordered.fingers[0] = 100
-        reordered.total.presses = 154
+        reordered.total.presses = 155
         feed.pushReport(reordered, liveTick: true)
         sendKey(36, "\r", to: bars, in: win)
         requireUI(selected == fingerNames[0], "Follow the focused filter as its ranking changes")

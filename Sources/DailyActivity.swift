@@ -18,7 +18,7 @@ struct DailyActivity {
     private(set) var hourCount = 0
     private var otherPace = Pace()
     private var liveHour: Int?
-    private var liveIndex: Int?
+    private(set) var liveIndex: Int?
     private var hours = [Int: Int]()
     private var daily = [Int: Int]()
     private var plot = Plot(graph: .activity, start: 0, days: 1)
