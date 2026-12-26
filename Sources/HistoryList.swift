@@ -57,6 +57,7 @@ final class HistoryListNSView: NSScrollView, NSTableViewDataSource, NSTableViewD
         let id = NSUserInterfaceItemIdentifier("History-\(fields.count)")
         let cell = tableView.makeView(withIdentifier: id, owner: self) as? Row ?? Row(count: fields.count)
         cell.identifier = id
+        cell.showTopDivider = header && !scores.isEmpty
         for (field, value) in zip(cell.fields, fields) {
             field.stringValue = value
             field.textColor = PlyArt.grayNS(header ? 167 : 234)
@@ -66,12 +67,14 @@ final class HistoryListNSView: NSScrollView, NSTableViewDataSource, NSTableViewD
 
     private final class Row: NSTableCellView {
         let fields: [NSTextField]
+        var showTopDivider = false { didSet { if showTopDivider != oldValue { needsDisplay = true } } }
 
         init(count: Int) {
             fields = (0..<count).map { _ in NSTextField(labelWithString: "") }
             super.init(frame: .zero)
+            let font = PlyArt.ctFont(size: 13, tabular: true) as NSFont
             for (i, label) in fields.enumerated() {
-                label.font = PlyArt.nsFont(size: 13)
+                label.font = font
                 label.alignment = i == 0 || (i == 1 && count == 4) ? .left : .right
                 label.lineBreakMode = .byTruncatingTail
                 addSubview(label)
@@ -79,6 +82,14 @@ final class HistoryListNSView: NSScrollView, NSTableViewDataSource, NSTableViewD
         }
 
         required init?(coder: NSCoder) { fatalError() }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            if showTopDivider {
+                PlyArt.grayNS(41).setFill()
+                NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+            }
+        }
 
         override func layout() {
             super.layout()

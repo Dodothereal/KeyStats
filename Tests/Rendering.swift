@@ -476,6 +476,28 @@ private func testPracticeAndDetailRendering() {
     precondition(redPixels > 5 && brightPixels > 20 && untypedPixels > 20,
                  "PracticePromptView must draw red mistakes (\(redPixels)), bright typed/caret (\(brightPixels)), and untyped glyphs (\(untypedPixels))")
 
+    // Verify PracticeViewController renders its header labels (title, timer, WPM, accuracy) visibly.
+    let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 300),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+    sheet.appearance = NSAppearance(named: .darkAqua)
+    let practiceVC = PracticeViewController(seconds: 30, windowID: ObjectIdentifier(sheet), onDismiss: {})
+    sheet.contentViewController = practiceVC
+    practiceVC.view.layoutSubtreeIfNeeded()
+    let pRep = practiceVC.view.bitmapImageRepForCachingDisplay(in: practiceVC.view.bounds)!
+    practiceVC.view.cacheDisplay(in: practiceVC.view.bounds, to: pRep)
+    var leftHeaderLit = 0, rightHeaderLit = 0
+    let yLo = Int(20 * CGFloat(pRep.pixelsHigh) / practiceVC.view.bounds.height)
+    let yHi = Int(62 * CGFloat(pRep.pixelsHigh) / practiceVC.view.bounds.height)
+    let xMid = pRep.pixelsWide / 2
+    for y in yLo..<yHi {
+        for x in 0..<pRep.pixelsWide {
+            guard let c = pRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.redComponent > 0.5 else { continue }
+            if x < xMid { leftHeaderLit += 1 } else { rightHeaderLit += 1 }
+        }
+    }
+    precondition(leftHeaderLit > 80 && rightHeaderLit > 80,
+                 "Practice header must render title (\(leftHeaderLit)) and metrics (\(rightHeaderLit))")
+
     // Verify KeyDetailNSView renders switch, facts, and top shortcut callback.
     let board = Board.cached(.us)
     let chord = (8 << 7) | 0

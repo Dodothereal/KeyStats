@@ -495,11 +495,16 @@ func testWindows() throws {
                     requireUI(table.rowView(atRow: 1000, makeIfNecessary: true) != nil, "Last session scrolls into view")
                     requireUI(descendants(table).compactMap { $0 as? NSTextField }.count < 150, "History materializes only visible rows")
                 }
-                let done = views.compactMap { $0 as? NSButton }.first { $0.title == "Done" }!
-                done.performClick(nil)
+                if length == 60 {
+                    sendKey(53, "\u{1b}", in: sheet!)
+                } else {
+                    let done = views.compactMap { $0 as? NSButton }.first { $0.title == "Done" }!
+                    done.performClick(nil)
+                }
             }
             pump(0.45)
-            requireUI(win.attachedSheet == nil && content == nil && sheet == nil, "Sheet and content release (history=\(history))")
+            requireUI(win.attachedSheet == nil && content == nil && sheet == nil,
+                      "Sheet and content release (history=\(history), escape=\(length == 60))")
         }
         weak var practice: NSWindow?
         weak var host: NSViewController?

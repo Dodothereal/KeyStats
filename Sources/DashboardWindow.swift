@@ -7,7 +7,15 @@ import UniformTypeIdentifiers
 // MARK: - AppKit controls
 
 private final class FlippedView: NSView {
+    var fillGray: Double?
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { fillGray != nil }
+    override func draw(_ dirtyRect: NSRect) {
+        if let g = fillGray {
+            PlyArt.grayNS(g).setFill()
+            dirtyRect.intersection(bounds).fill()
+        }
+    }
 }
 
 private final class SolidView: NSView {
@@ -380,6 +388,13 @@ private final class DashboardNSWindow: NSWindow {
     var onEscape: (() -> Void)?
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, let onEscape {
+            onEscape()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -2326,13 +2341,18 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func showAboutSheet() {
         guard let win = window else { return }
-        let sheet = NSWindow(
+        let sheet = DashboardNSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 465, height: needAccess ? 340 : 285),
             styleMask: [.titled], backing: .buffered, defer: false)
         sheet.appearance = NSAppearance(named: .darkAqua)
         sheet.backgroundColor = PlyArt.grayNS(24)
+        let dismiss = { [weak win, weak sheet] in
+            if let win, let sheet, sheet.sheetParent === win { win.endSheet(sheet) }
+        }
+        sheet.onEscape = dismiss
 
         let v = FlippedView(frame: sheet.contentView!.bounds)
+        v.fillGray = 24
         let title = NSTextField(labelWithString: "What gets counted")
         title.font = PlyArt.nsFont(size: 18, weight: .bold)
         title.textColor = PlyArt.grayNS(242)
@@ -2372,9 +2392,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let done = NSButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
-        let dbox = MenuActionBox { [weak win, weak sheet] in
-            if let win, let sheet { win.endSheet(sheet) }
-        }
+        let dbox = MenuActionBox(dismiss)
         done.target = dbox
         done.action = #selector(MenuActionBox.run(_:))
         objc_setAssociatedObject(done, "box", dbox, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -2397,13 +2415,18 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let runs = tracker.history()
         let scores = PracticeScore.history
 
-        let sheet = NSWindow(
+        let sheet = DashboardNSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 360),
             styleMask: [.titled], backing: .buffered, defer: false)
         sheet.appearance = NSAppearance(named: .darkAqua)
         sheet.backgroundColor = PlyArt.grayNS(24)
+        let dismiss = { [weak win, weak sheet] in
+            if let win, let sheet, sheet.sheetParent === win { win.endSheet(sheet) }
+        }
+        sheet.onEscape = dismiss
 
         let v = FlippedView(frame: NSRect(x: 0, y: 0, width: 620, height: 360))
+        v.fillGray = 24
         let title = NSTextField(labelWithString: "Typing history")
         title.font = PlyArt.nsFont(size: 18, weight: .bold)
         title.textColor = PlyArt.grayNS(242)
@@ -2413,9 +2436,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let done = NSButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
-        let dbox = MenuActionBox { [weak win, weak sheet] in
-            if let win, let sheet { win.endSheet(sheet) }
-        }
+        let dbox = MenuActionBox(dismiss)
         done.target = dbox
         done.action = #selector(MenuActionBox.run(_:))
         objc_setAssociatedObject(done, "box", dbox, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -2448,7 +2469,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     func showPracticeSheet(seconds: Int) {
         guard let win = window, win.attachedSheet == nil else { return }
         let sheet = DashboardNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 274),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 300),
             styleMask: [.titled], backing: .buffered, defer: false)
         sheet.appearance = NSAppearance(named: .darkAqua)
         sheet.backgroundColor = PlyArt.grayNS(17)

@@ -81,9 +81,7 @@ final class PracticeViewController: NSViewController {
     }
 
     override func loadView() {
-        let root = PracticeRootView(frame: NSRect(x: 0, y: 0, width: 660, height: 274))
-        root.wantsLayer = true
-        root.layer?.backgroundColor = PlyArt.grayCG(17)
+        let root = PracticeRootView(frame: NSRect(x: 0, y: 0, width: 660, height: 300))
         root.onKeyDown = { [weak self] event in self?.handleKey(event) ?? false }
 
         titleLabel.font = PlyArt.nsFont(size: 22, weight: .medium)
@@ -135,7 +133,7 @@ final class PracticeViewController: NSViewController {
         let inner = w - pad * 2
 
         titleLabel.frame = CGRect(x: pad, y: pad, width: 240, height: 28)
-        accLabel.frame = CGRect(x: w - pad - 110, y: pad + 6, width: 110, height: 20)
+        accLabel.frame = CGRect(x: w - pad - 118, y: pad + 6, width: 118, height: 20)
         wpmLabel.frame = CGRect(x: accLabel.frame.minX - 96, y: pad + 6, width: 86, height: 20)
         timeLabel.frame = CGRect(x: wpmLabel.frame.minX - 58, y: pad + 6, width: 48, height: 20)
 
@@ -301,7 +299,13 @@ final class PracticeViewController: NSViewController {
 private final class PracticeRootView: NSView {
     var onKeyDown: ((NSEvent) -> Bool)?
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        PlyArt.grayNS(17).setFill()
+        dirtyRect.intersection(bounds).fill()
+    }
 
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) != true {
@@ -331,13 +335,18 @@ final class PracticePromptView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext, bounds.width > 0 else { return }
+        ctx.saveGState()
+        ctx.clip(to: bounds)
         ctx.setFillColor(bgColor)
-        ctx.fill(dirtyRect)
+        ctx.fill(dirtyRect.intersection(bounds))
 
         let step = bounds.width / 46.0
         let first = (results.count / 46) * 46
         let last = min(first + 138, prompt.count)
-        guard first < last else { return }
+        guard first < last else {
+            ctx.restoreGState()
+            return
+        }
 
         let ascent = CTFontGetAscent(font)
         let descent = CTFontGetDescent(font)
@@ -401,6 +410,7 @@ final class PracticePromptView: NSView {
         drawBatch(correctGlyphs, correctPos, correctColor)
         drawBatch(errorGlyphs, errorPos, errorColor)
         drawBatch(untypedGlyphs, untypedPos, untypedColor)
+        ctx.restoreGState()
         ctx.restoreGState()
     }
 }
