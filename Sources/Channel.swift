@@ -1,39 +1,180 @@
 import AppKit
+import Darwin
 import Foundation
 
-// The background menu owns the only event tap and database writer. A short-lived
-// SwiftUI dashboard connects over inherited pipes, never a socket or shared port.
-// Only aggregated values cross the process boundary.
-struct Snapshot: Codable {
+// Compact binary pipe protocol matching MenuDaemon.m (little-endian).
+let kSnapshotMagic: UInt32 = 0x3153534B  // "KSS1"
+
+struct Snapshot {
     let listening: Bool
     let paused: Bool
-    let speed: [Int: Int]
+    let reset: Bool
+    let fullLiveHours: Bool
+    let timeChanged: Bool
+    let speedAnchorSec: Int
+    let speedEntries: [(offset: Int, count: Int)]
     let pace: [Int: Pace]
     let liveHours: Hours
     let problem: String?
-    let reset: Bool
+
+    static func decodeBinary(_ bytes: UnsafeRawBufferPointer) -> Snapshot? {
+        guard let base = bytes.baseAddress else { return nil }
+        let len = bytes.count
+        var pos = 0
+
+        func read<T>(_ type: T.Type) -> T? {
+            let size = MemoryLayout<T>.size
+            guard pos + size <= len else { return nil }
+            let val = base.advanced(by: pos).loadUnaligned(as: T.self)
+            pos += size
+            return val
+        }
+
+        guard let flags = read(UInt8.self),
+            let anchor = read(Int64.self),
+            let speedCount = read(UInt8.self),
+            flags & ~0x1f == 0, speedCount <= 60,
+            anchor >= Int64(Int32.min) * 3600, anchor <= Int64(Int32.max) * 3600
+        else { return nil }
+
+        var speedEntries = [(offset: Int, count: Int)]()
+        speedEntries.reserveCapacity(Int(speedCount))
+        var seenSeconds: UInt64 = 0
+        for _ in 0..<Int(speedCount) {
+            guard let off = read(UInt8.self), off < 60, let cnt = read(UInt32.self), cnt > 0 else { return nil }
+            let bit = UInt64(1) << off
+            guard seenSeconds & bit == 0 else { return nil }
+            seenSeconds |= bit
+            speedEntries.append((Int(off), Int(cnt)))
+        }
+
+        guard let paceCount = read(UInt16.self), Int(paceCount) <= (len - pos) / 14 else { return nil }
+        var pace = [Int: Pace](minimumCapacity: Int(paceCount))
+        for _ in 0..<Int(paceCount) {
+            guard let h = read(Int32.self),
+                let active = read(UInt16.self), active <= 60, pace[Int(h)] == nil,
+                let peak = read(UInt32.self),
+                let presses = read(UInt32.self)
+            else { return nil }
+            pace[Int(h)] = Pace(active: Int(active), peak: Int(peak), presses: Int(presses))
+        }
+
+        guard let hourCount = read(UInt16.self), Int(hourCount) <= (len - pos) / 6 else { return nil }
+        var liveHours = Hours(minimumCapacity: Int(hourCount))
+        var totalHold: UInt64 = 0
+        for _ in 0..<Int(hourCount) {
+            guard let h = read(Int32.self), liveHours[Int(h)] == nil, let entryCount = read(UInt16.self),
+                entryCount <= 2048, Int(entryCount) <= (len - pos) / 22 else { return nil }
+            var bucket = Bucket(minimumCapacity: Int(entryCount))
+            for _ in 0..<Int(entryCount) {
+                guard let k = read(UInt16.self), k < 2048, bucket[Int(k)] == nil,
+                    let presses = read(UInt32.self),
+                    let ms = read(UInt64.self),
+                    let releases = read(UInt32.self),
+                    let repeats = read(UInt32.self),
+                    ms <= 3_600_000 * UInt64(releases), ms <= UInt64(Int.max) - totalHold
+                else { return nil }
+                totalHold += ms
+                bucket[Int(k)] = Counts(
+                    presses: Int(presses), ms: Int(ms), releases: Int(releases), repeats: Int(repeats))
+            }
+            liveHours[Int(h)] = bucket
+        }
+
+        guard let problemLen = read(UInt16.self), pos + Int(problemLen) <= len else { return nil }
+        let problem: String?
+        if problemLen > 0 {
+            let slice = UnsafeBufferPointer(
+                start: base.advanced(by: pos).assumingMemoryBound(to: UInt8.self), count: Int(problemLen))
+            problem = String(decoding: slice, as: UTF8.self)
+            pos += Int(problemLen)
+        } else {
+            problem = nil
+        }
+        guard pos == len else { return nil }
+
+        return Snapshot(
+            listening: (flags & 1) != 0,
+            paused: (flags & 2) != 0,
+            reset: (flags & 4) != 0,
+            fullLiveHours: (flags & 8) != 0,
+            timeChanged: (flags & 16) != 0,
+            speedAnchorSec: Int(anchor),
+            speedEntries: speedEntries,
+            pace: pace,
+            liveHours: liveHours,
+            problem: problem)
+    }
 }
 
-enum Action: String, Codable {
-    case toggle, clear, enable, check, quit
+enum Action: UInt8 {
+    case toggle = 0x54  // 'T'
+    case clear  = 0x43  // 'C'
+    case enable = 0x45  // 'E'
+    case check  = 0x4B  // 'K'
+    case quit   = 0x51  // 'Q'
+    case resync = 0x52  // 'R'
+    case closing = 0x57 // 'W'
 }
 
-private final class StreamReader<T: Decodable> {
-    private var bytes = Data()
-    func connect(_ handle: FileHandle, message: @escaping (T) -> Void, closed: @escaping () -> Void) {
-        handle.readabilityHandler = { [self] file in
-            let data = file.availableData
-            if data.isEmpty {
-                file.readabilityHandler = nil
-                DispatchQueue.main.async { closed() }
-                return
+/// Keep incomplete frames across reads. After damage, ask once for a full
+/// replacement and ignore incremental state that depended on the missing data.
+struct SnapshotStream {
+    private var bytes: [UInt8] = []
+    private var awaitingFull = false
+    var hasPartialFrame: Bool { !bytes.isEmpty }
+
+    // A plausible but damaged length can otherwise wait for megabytes of
+    // unrelated updates after the writer has already gone idle.
+    mutating func expirePartialFrame(resync: () -> Void) {
+        guard hasPartialFrame else { return }
+        bytes = []
+        awaitingFull = true
+        resync()
+    }
+
+    mutating func receive(
+        _ input: ArraySlice<UInt8>, onSnapshot: (Snapshot) -> Void, resync: () -> Void
+    ) {
+        bytes.append(contentsOf: input)
+        var offset = 0
+        while bytes.count - offset >= 8 {
+            let (magic, size) = bytes.withUnsafeBytes { b in
+                (b.loadUnaligned(fromByteOffset: offset, as: UInt32.self),
+                 Int(b.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self)))
             }
-            bytes.append(data)
-            while let end = bytes.firstIndex(of: 10) {
-                let obj = try? JSONDecoder().decode(T.self, from: bytes[..<end])
-                bytes.removeSubrange(...end)
-                if let obj { DispatchQueue.main.async { message(obj) } }
+            if magic == kSnapshotMagic && (16...4_194_304).contains(size) {
+                guard bytes.count - offset >= size + 8 else { break }
+                let frame = bytes.withUnsafeBytes { b in
+                    Snapshot.decodeBinary(UnsafeRawBufferPointer(rebasing: b[(offset + 8)..<(offset + 8 + size)]))
+                }
+                offset += size + 8
+                if let frame {
+                    if frame.fullLiveHours { awaitingFull = false }
+                    if !awaitingFull || frame.reset {
+                        onSnapshot(frame)
+                    } else if let problem = frame.problem {
+                        // Surface the error without applying deltas whose
+                        // baseline is missing.
+                        onSnapshot(Snapshot(listening: frame.listening, paused: frame.paused,
+                            reset: false, fullLiveHours: false, timeChanged: false,
+                            speedAnchorSec: frame.speedAnchorSec, speedEntries: frame.speedEntries,
+                            pace: [:], liveHours: [:], problem: problem))
+                    }
+                    continue
+                }
+            } else {
+                offset += 1
             }
+            if !awaitingFull {
+                awaitingFull = true
+                resync()
+            }
+        }
+        if offset == bytes.count {
+            bytes.removeAll(keepingCapacity: bytes.capacity <= 16_384)
+        } else if offset > 0 {
+            bytes.removeFirst(offset)
         }
     }
 }
@@ -41,80 +182,65 @@ private final class StreamReader<T: Decodable> {
 final class Channel {
     static let isDashboard = CommandLine.arguments.contains("--dashboard")
     static let shared = Channel()
-    private var process: Process?
-    private var incoming: FileHandle?
-    private var outgoing: FileHandle?
-    private let queue = DispatchQueue(label: "app.devved.keystats.snapshot", qos: .userInitiated)
-    var connected: Bool { outgoing != nil }
+    private var readSource: DispatchSourceRead?
+    private var stream = SnapshotStream()
+    private var incompleteRead: DispatchWorkItem?
+    private weak var tracker: Tracker?
+
     private init() { signal(SIGPIPE, SIG_IGN) }
 
     func attach(_ tracker: Tracker) {
         guard Self.isDashboard else { return }
-        outgoing = .standardOutput
-        StreamReader<Snapshot>().connect(
-            .standardInput,
-            message: { [weak tracker] value in
-                tracker?.apply(value)
-            }, closed: { NSApp.terminate(nil) })
-        send(Action.check)
-    }
-    func open() {
-        let tracker = Tracker.shared
-        if let process, process.isRunning {
-            NSRunningApplication(processIdentifier: process.processIdentifier)?.activate(options: [
-                .activateAllWindows
-            ])
+        self.tracker = tracker
+        guard fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) == 0,
+              fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) == 0 else {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
             return
         }
-        let child = Process()
-        let state = Pipe()
-        let commands = Pipe()
-        child.executableURL = Bundle.main.bundleURL.appendingPathComponent(
-            "Contents/Helpers/Key Stats Dashboard.app/Contents/MacOS/KeyStatsDashboard")
-        child.arguments = ["--dashboard"]
-        child.standardInput = state
-        child.standardOutput = commands
-        child.terminationHandler = { [weak self] task in
-            DispatchQueue.main.async {
-                guard let self, self.process === task else { return }
-                self.incoming?.readabilityHandler = nil
-                self.incoming = nil
-                self.outgoing = nil
-                self.process = nil
-                tracker.visible(false)
+        // Drain one bounded chunk per turn. A busy main thread now pushes
+        // back on the writer instead of queueing arbitrarily many snapshots.
+        let src = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
+        var temp = [UInt8](repeating: 0, count: 16_384)
+        src.setEventHandler { [weak self, weak tracker] in
+            guard let self else { return }
+            let n = Darwin.read(STDIN_FILENO, &temp, temp.count)
+            if n > 0 {
+                self.stream.receive(temp[0..<n], onSnapshot: { tracker?.apply($0) }, resync: { self.send(.resync) })
+                self.incompleteRead?.cancel()
+                self.incompleteRead = nil
+                if self.stream.hasPartialFrame {
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.stream.expirePartialFrame { self.send(.resync) }
+                    }
+                    self.incompleteRead = timeout
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: timeout)
+                }
+            } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+                self.incompleteRead?.cancel()
+                self.readSource?.cancel()
+                NSApp.terminate(nil)
             }
         }
-        do {
-            try child.run()
-            process = child
-            outgoing = state.fileHandleForWriting
-            incoming = commands.fileHandleForReading
-            StreamReader<Action>().connect(
-                commands.fileHandleForReading,
-                message: { [weak self] action in
-                    guard self?.process === child else { return }
-                    switch action {
-                    case .toggle: tracker.toggleTracking()
-                    case .clear: tracker.clear()
-                    case .enable: tracker.enable()
-                    case .check: tracker.recheck()
-                    case .quit:
-                        NSApp.terminate(nil)
-                        return
-                    }
-                    tracker.publish(reset: action == .clear)
-                }, closed: {})
-            tracker.visible(true)
-            tracker.publish()
-        } catch { tracker.problem = error.localizedDescription }
+        readSource = src
+        src.resume()
+        send(.check)
     }
 
-    func send<T: Encodable>(_ message: T) {
-        guard let file = outgoing else { return }
-        queue.async {
-            guard var bytes = try? JSONEncoder().encode(message) else { return }
-            bytes.append(10)
-            try? file.write(contentsOf: bytes)
+    // One atomic byte. Send before returning so an immediate window close
+    // cannot discard a confirmed clear or quit command queued on another thread.
+    func send(_ action: Action) {
+        guard Self.isDashboard else { return }
+        var byte = action.rawValue
+        while true {
+            let result = Darwin.write(STDOUT_FILENO, &byte, 1)
+            if result == 1 { return }
+            if result < 0 && errno == EINTR { continue }
+            if action != .closing {
+                tracker?.problem = "Could not send the command to Key Stats. Reopen the dashboard and try again."
+                tracker?.onStateChange?()
+            }
+            return
         }
     }
 }

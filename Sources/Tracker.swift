@@ -1,314 +1,243 @@
-import CoreGraphics
-import SwiftUI
+import AppKit
+import Foundation
 
-// Main run loop, passive delivery. No text conversion, event mutation or event log.
-private let keyCallback: CGEventTapCallBack = { _, type, event, context in
-    if let context {
-        let tracker = Unmanaged<Tracker>.fromOpaque(context).takeUnretainedValue()
-        tracker.receive(type, event)
+/// The live rate subscribes independently of report and status changes.
+final class SpeedState {
+    private(set) var version = 0
+    private(set) var anchorSec: Int = 0
+    private(set) var ring = [Int](repeating: 0, count: 60)
+    private(set) var hasData = false
+    private var nextToken = 1
+    private var listeners = [Int: () -> Void]()
+
+    @discardableResult
+    func addListener(_ fn: @escaping () -> Void) -> Int {
+        let id = nextToken
+        nextToken += 1
+        listeners[id] = fn
+        return id
     }
-    return Unmanaged.passUnretained(event)
+
+    func removeListener(_ id: Int) {
+        listeners.removeValue(forKey: id)
+    }
+
+    func update(anchorSec: Int, entries: [(offset: Int, count: Int)]) {
+        if entries.isEmpty {
+            if !hasData { return }
+            self.anchorSec = 0
+            for i in 0..<60 { ring[i] = 0 }
+            hasData = false
+            version &+= 1
+            for fn in listeners.values { fn() }
+            return
+        }
+        for i in 0..<60 { ring[i] = 0 }
+        for e in entries where e.offset >= 0 && e.offset < 60 {
+            let s = anchorSec - e.offset
+            ring[((s % 60) + 60) % 60] = e.count
+        }
+        self.anchorSec = anchorSec
+        hasData = true
+        version &+= 1
+        for fn in listeners.values { fn() }
+    }
+
+    func clear() {
+        update(anchorSec: 0, entries: [])
+    }
+
+    @inline(__always)
+    func count(at second: Int) -> Int {
+        guard hasData, second <= anchorSec, second > anchorSec - 60 else { return 0 }
+        return ring[((second % 60) + 60) % 60]
+    }
+
+    func total(endingAt now: Int) -> Int {
+        guard hasData, now >= anchorSec, now - anchorSec < 60 else { return 0 }
+        var sum = 0
+        let lo = max(now - 59, anchorSec - 59)
+        let hi = min(now, anchorSec)
+        guard lo <= hi else { return 0 }
+        var s = lo
+        while s <= hi {
+            sum += ring[((s % 60) + 60) % 60]
+            s += 1
+        }
+        return sum
+    }
+
+    func isActive(at now: Int) -> Bool {
+        hasData && now >= anchorSec && (now - anchorSec) < 60
+    }
 }
 
-final class Tracker: ObservableObject {
+struct LiveUpdate {
+    let full: Bool
+    let reset: Bool
+    let timeChanged: Bool
+    let hours: Hours
+    let pace: [Int: Pace]
+}
+
+final class Tracker {
     static let shared = Tracker()
+    let speedState = SpeedState()
+
     private var db: Store?
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var counter = Counter()
-    private var pending = Hours()
-    private var saveTimer: Timer?
-    private var refreshTimer: Timer?
-    private var viewing = false
+    private let ownsStore: Bool
     private var dayTimer: Timer?
-    private var wallHour = Clock.hour()
-    private var boundary = Date.distantPast
-    @Published private(set) var listening = false
-    @Published private(set) var paused = UserDefaults.standard.bool(forKey: "paused")
-    @Published var problem: String?
-    @Published private(set) var revision = 0
-    private(set) var speed = [Int: Int]()
+    private var viewing = false
     private var pace = [Int: Pace]()
-    private var minute = -1
-    private var minuteCount = 0
+    private var liveHours = Hours()
+
+    // Rare state changes only; live typing updates go through `onLiveUpdate` & `speedState`.
+    private(set) var listening = false
+    private(set) var paused = false
+    var problem: String?
+    private(set) var resets = 0
+
+    var onLiveUpdate: ((LiveUpdate) -> Void)?
+    var onStateChange: (() -> Void)?
+
+    var status: String { paused ? "Paused" : listening ? "Tracking" : "Input Monitoring needed" }
+
+    init(store: Store) {
+        db = store
+        ownsStore = false
+    }
+
+    private init() {
+        ownsStore = true
+        if Channel.isDashboard {
+            Channel.shared.attach(self)
+            let nc = NotificationCenter.default
+            nc.addObserver(
+                self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemTimeZoneDidChange,
+                object: nil)
+            nc.addObserver(
+                self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemClockDidChange,
+                object: nil)
+            nc.addObserver(
+                self, selector: #selector(recheck), name: NSApplication.didBecomeActiveNotification, object: nil)
+        }
+    }
+
+    func apply(_ value: Snapshot) {
+        var stateChanged = false
+        if listening != value.listening { listening = value.listening; stateChanged = true }
+        if paused != value.paused { paused = value.paused; stateChanged = true }
+        if let message = value.problem { problem = message; stateChanged = true }
+
+        speedState.update(anchorSec: value.speedAnchorSec, entries: value.speedEntries)
+
+        // A slow reader may receive the reset and fresh activity in one frame.
+        // Install both before notifying the controller, which may reload immediately.
+        if value.reset {
+            resets += 1
+            stateChanged = true
+        }
+        if value.reset || value.fullLiveHours {
+            liveHours = value.liveHours
+            pace = value.pace
+        } else {
+            for (h, p) in value.pace { pace[h] = p }
+            for (h, deltaRow) in value.liveHours {
+                if var existing = liveHours[h] {
+                    for (k, c) in deltaRow { existing[k] = c }
+                    liveHours[h] = existing
+                } else {
+                    liveHours[h] = deltaRow
+                }
+            }
+        }
+
+        if stateChanged { onStateChange?() }
+        if value.timeChanged { scheduleDay() }
+        if value.reset || !value.liveHours.isEmpty || !value.pace.isEmpty || value.fullLiveHours || value.timeChanged {
+            onLiveUpdate?(
+                LiveUpdate(
+                    full: value.fullLiveHours,
+                    reset: value.reset,
+                    timeChanged: value.timeChanged,
+                    hours: value.liveHours,
+                    pace: value.pace))
+        }
+    }
+
+    @objc func timeChanged() {
+        scheduleDay()
+        onLiveUpdate?(LiveUpdate(full: true, reset: false, timeChanged: true, hours: [:], pace: [:]))
+    }
+
+    @objc func recheck() {
+        Channel.shared.send(.check)
+    }
+
+    func enable() {
+        Channel.shared.send(.enable)
+    }
+
+    func toggleTracking() {
+        Channel.shared.send(.toggle)
+    }
+
+    func clear() {
+        Channel.shared.send(.clear)
+    }
+
+    func visible(_ showing: Bool) {
+        viewing = showing
+        scheduleDay()
+    }
+
+    private func scheduleDay() {
+        dayTimer?.invalidate()
+        dayTimer = nil
+        guard viewing, let next = Calendar.current.dateInterval(of: .day, for: Date())?.end else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: max(1, next.timeIntervalSinceNow + 0.1), repeats: false)
+        { [weak self] _ in self?.timeChanged() }
+        timer.tolerance = 1
+        dayTimer = timer
+    }
+
+    private func withStorage<T>(_ work: (Store) throws -> T) throws -> T {
+        if let db { return try work(db) }
+        let opened = try Store(readOnly: true)
+        if !ownsStore { db = opened }
+        return try work(opened)
+    }
+
+    // Pace and key counts must describe the same SQLite commit. Both overlays
+    // are applied on the main queue before another live frame can arrive.
+    func readHistory(from: Int, through: Int) throws -> (Hours, [Int: Pace]) {
+        try withStorage { store in
+            try store.readSnapshot {
+                var hours = try store.read(from: from, through: through)
+                for (h, row) in liveHours where h >= from && h <= through { hours[h] = row }
+                var paces = try store.readPace(from: from, through: through)
+                for (h, p) in pace where h >= from && h <= through { paces[h] = p }
+                return (hours, paces)
+            }
+        }
+    }
 
     func readPace(from: Int, through: Int) throws -> [Int: Pace] {
-        var result = try db?.readPace(from: from, through: through) ?? [:]
+        var result = try withStorage { try $0.readPace(from: from, through: through) }
         for (h, p) in pace where h >= from && h <= through { result[h] = p }
         return result
     }
-    private func countPace(_ now: Date) {
-        let second = Int(now.timeIntervalSince1970)
-        if speed[second] == nil { speed = speed.filter { $0.key > second - 60 && $0.key < second } }
-        speed[second, default: 0] += 1
-        let current = second / 60
-        if pace[wallHour] == nil {
-            pace[wallHour] = (try? db?.readPace(from: wallHour, through: wallHour)[wallHour]) ?? Pace()
-            minute = -1
-        }
-        var currentPace = pace[wallHour] ?? Pace()
-        if current != minute {
-            minute = current
-            minuteCount = 0
-            currentPace.active = min(60, currentPace.active + 1)
-        }
-        minuteCount += 1
-        currentPace.peak = max(currentPace.peak, minuteCount)
-        currentPace.presses += 1
-        pace[wallHour] = currentPace
-    }
-    var status: String { paused ? "Paused" : listening ? "Tracking" : "Input Monitoring needed" }
 
-    private var liveHours = Hours()
-    @Published private(set) var resets = 0
-
-    func publish(reset: Bool = false) {
-        guard !Channel.isDashboard, Channel.shared.connected else { return }
-        // Replace entire affected hours, so a flush racing a reader can't
-        // count the same batch twice.
-        var hot = Hours()
-        do {
-            if let db {
-                for (h, delta) in pending {
-                    var b = try db.read(from: h, through: h)[h] ?? [:]
-                    b.add(delta)
-                    hot[h] = b
-                }
-            }
-        } catch { problem = error.localizedDescription }
-        Channel.shared.send(
-            Snapshot(
-                listening: listening, paused: paused, speed: speed, pace: pace, liveHours: hot,
-                problem: problem, reset: reset))
-        if problem != nil { problem = nil }
-    }
-    func apply(_ value: Snapshot) {
-        if listening != value.listening { listening = value.listening }
-        if paused != value.paused { paused = value.paused }
-        pace = value.pace
-        speed = value.speed
-        liveHours = value.liveHours
-        if let message = value.problem { problem = message }
-        if value.reset { resets += 1 }
-        revision += 1
-    }
-    private init() {
-        do { db = try Store(readOnly: Channel.isDashboard) } catch { problem = error.localizedDescription }
-        if Channel.isDashboard {
-            Channel.shared.attach(self)
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemTimeZoneDidChange,
-                object: nil)
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemClockDidChange,
-                object: nil)
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(recheck), name: NSApplication.didBecomeActiveNotification, object: nil)
-            return
-        }
-        let workspace = NSWorkspace.shared.notificationCenter
-        for name in [
-            NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
-            NSWorkspace.willPowerOffNotification,
-        ] {
-            workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
-        }
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            workspace.addObserver(self, selector: #selector(wake), name: name, object: nil)
-        }
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(stop), name: NSApplication.willTerminateNotification, object: nil)
-        nc.addObserver(
-            self, selector: #selector(recheck), name: NSApplication.didBecomeActiveNotification, object: nil)
-        nc.addObserver(
-            self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemTimeZoneDidChange,
-            object: nil)
-        nc.addObserver(
-            self, selector: #selector(timeChanged), name: NSNotification.Name.NSSystemClockDidChange, object: nil)
-        recheck()
-    }
-    @objc func timeChanged() {
-        boundary = .distantPast
-        revision += 1
-        scheduleDay()
-    }
-    @objc func suspend() {
-        detach()
-        flush()
-        publish()
-    }
-    @objc func wake() {
-        timeChanged()
-        recheck()
-        publish()
-    }
-    @objc func stop() {
-        detach()
-        flush()
-    }
-    @objc func recheck() {
-        if Channel.isDashboard {
-            Channel.shared.send(Action.check)
-            return
-        }
-        guard db != nil, !paused, CGPreflightListenEventAccess() else {
-            if tap != nil { detach() }
-            return
-        }
-        if let tap, CFMachPortIsValid(tap) {
-            CGEvent.tapEnable(tap: tap, enable: true)
-            return
-        }
-        detach()
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
-            | (1 << CGEventType.flagsChanged.rawValue)
-        guard
-            let port = CGEvent.tapCreate(
-                tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-                eventsOfInterest: mask, callback: keyCallback, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        else { return }
-        tap = port
-        source = CFMachPortCreateRunLoopSource(nil, port, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        listening = true
-    }
-    func enable() {
-        if Channel.isDashboard {
-            Channel.shared.send(Action.enable)
-            return
-        }
-        if paused { toggleTracking() }
-        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
-        recheck()
-        if !listening {
-            NSWorkspace.shared.open(
-                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
-        }
-    }
-    private func detach() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        source = nil
-        tap = nil
-        if listening { listening = false }
-        counter.interrupt()
-    }
-    func toggleTracking() {
-        if Channel.isDashboard {
-            Channel.shared.send(Action.toggle)
-            return
-        }
-        paused.toggle()
-        UserDefaults.standard.set(paused, forKey: "paused")
-        if paused { suspend() } else { recheck() }
-    }
-    private static let flags: [Int: UInt64] = [
-        59: 1, 62: 0x2000, 56: 2, 60: 4, 55: 8, 54: 16, 58: 32, 61: 64, 63: 0x800000,
-    ]
-    fileprivate func receive(_ type: CGEventType, _ event: CGEvent) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            counter.interrupt()
-            if let tap, listening { CGEvent.tapEnable(tap: tap, enable: true) }
-            return
-        }
-        guard listening, !paused else { return }
-        let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
-        guard (0..<128).contains(key) else { return }
-        let flags = event.flags
-        var down = type == .keyDown
-        if type == .flagsChanged {
-            if key == 57 {
-                down = true
-            }  // Each Caps Lock state change is one toggle.
-            else if let bit = Self.flags[key] {
-                down = flags.rawValue & bit != 0
-            } else {
-                return
-            }
-        }
-        let repeating = down && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        var mask = 0
-        if flags.contains(.maskControl) { mask |= 1 }
-        if flags.contains(.maskAlternate) { mask |= 2 }
-        if flags.contains(.maskShift) { mask |= 4 }
-        if flags.contains(.maskCommand) { mask |= 8 }
-        let now = Date()
-        if now >= boundary || now < boundary.addingTimeInterval(-3600) {
-            wallHour = Clock.hour(now)
-            boundary = Calendar.current.dateInterval(of: .hour, for: now)?.end ?? now
-        }
-        let tick = event.timestamp
-        counter.input(
-            key, down: down, repeating: repeating, mask: mask, tick: tick, hour: wallHour, into: &pending)
-        if down && !repeating { countPace(now) }
-        if saveTimer == nil && !pending.isEmpty {
-            saveTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in self?.flush()
-            }
-            saveTimer?.tolerance = 1
-        }
-        if viewing && refreshTimer == nil {
-            refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
-                self?.refreshTimer = nil
-                self?.publish()
-            }
-        }
-    }
-    func visible(_ showing: Bool) {
-        viewing = showing
-        if Channel.isDashboard {
-            scheduleDay()
-            return
-        }
-        if showing {
-            recheck()
-        } else {
-            refreshTimer?.invalidate()
-            refreshTimer = nil
-            flush()
-        }
-    }
-    private func scheduleDay() {
-        dayTimer?.invalidate()
-        guard viewing, let next = Calendar.current.dateInterval(of: .day, for: Date())?.end else { return }
-        dayTimer = Timer.scheduledTimer(withTimeInterval: max(1, next.timeIntervalSinceNow + 0.1), repeats: false)
-        { [weak self] _ in self?.timeChanged() }
-    }
-    func flush() {
-        saveTimer?.invalidate()
-        saveTimer = nil
-        guard let db, !pending.isEmpty else { return }
-        do {
-            try db.save(pending, pace: pace)
-            pace = pace.filter { $0.key == wallHour }
-            pending.removeAll(keepingCapacity: true)
-        } catch { problem = "Couldn't save stats. " + error.localizedDescription }
-    }
     func read(from: Int = 0, through: Int = Int.max) throws -> Hours {
-        guard let db else { throw StatsError("Stats storage unavailable.") }
-        var result = try db.read(from: from, through: through)
-        for (h, row) in pending where h >= from && h <= through { result[h, default: [:]].add(row) }
+        var result = try withStorage { try $0.read(from: from, through: through) }
+        // Every cached row started from a full combined baseline. Replacing
+        // the entire hour avoids mixing two snapshots when SQLite commits.
         for (h, row) in liveHours where h >= from && h <= through { result[h] = row }
         return result
     }
-    func clear() {
-        if Channel.isDashboard {
-            Channel.shared.send(Action.clear)
-            return
-        }
-        do {
-            try db?.clear()
-            pending = [:]
-            counter.interrupt()
-            pace = [:]
-            speed = [:]
-            minute = -1
-            revision += 1
-        } catch { problem = error.localizedDescription }
-    }
+
     func history() -> [Run] {
-        do { return try db?.history() ?? [] } catch {
+        do { return try withStorage { try $0.history() } } catch {
             problem = error.localizedDescription
             return []
         }
