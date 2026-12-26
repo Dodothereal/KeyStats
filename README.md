@@ -70,9 +70,9 @@ python3 Tools/benchmark.py --mode all --rounds 3 --warmup 6 --idle 15 --active 2
 python3 Tools/benchmark.py --mode sheets --rounds 3 --warmup 5 --idle 5 --cycles 3
 ```
 
-The first command compares the menu alone, the keyboard heatmap, Statistics, Relief and Shortcuts. Each run starts with 90 previous days of synthetic activity plus the current hour. The driver sends eight press/release pairs per second, with a 49 ms hold and a shortcut every sixteenth press. It checks saved counts, pace and, for open windows, the final report. The active interval includes the final flush and a display pass. The second command repeatedly presents About, History and Practice with 500 practice results and 500 legacy sessions.
+The first command compares the menu alone, the keyboard heatmap, Statistics, Relief and Shortcuts. Each run starts with 90 previous days of synthetic activity plus the current hour. The driver schedules eight presses per second, sends releases separately after 49 ms and adds a shortcut once every 16 presses. It checks saved counts, pace and, for open windows, the final report. The active interval includes the final flush and a display pass. The second command repeatedly presents About, History and Practice with 500 practice results and 500 legacy sessions.
 
-The script alternates build order, uses disposable data and writes per-run JSON under `.build/benchmark/`. CPU is expressed as a percentage of one core. Memory is the median summed physical footprint in MiB across the menu and any open helper. RSS and sampled peaks are also recorded. The isolated builds have no system event tap. Measurements include the synthetic driver and exclude Input Monitoring, WindowServer and other processes.
+The script alternates build order and uses disposable data. Each JSON file in `.build/benchmark/` contains individual runs and combined medians. Check the report update count and CPU time per press alongside the CPU percentage. CPU is expressed as a percentage of one core. Memory is the median summed physical footprint in MiB across the menu and any open helper. RSS and sampled peaks are also recorded. The isolated builds have no system event tap. Measurements include the synthetic driver and exclude Input Monitoring, WindowServer and other processes.
 
 ## Uninstall
 

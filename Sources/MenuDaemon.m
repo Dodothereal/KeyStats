@@ -969,8 +969,10 @@ static BOOL save_counts(sqlite3_stmt *stmt, int32_t hour, uint16_t key, const Ke
     if (!_viewing || _refreshTimer || _writeFd < 0) return;
     __weak typeof(self) weakSelf = self;
     _refreshTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    // Match the dashboard's original one-shot deadline. Extra tolerance
+    // here can fold a third press into a two-press update at 8 presses/sec.
     dispatch_source_set_timer(_refreshTimer, dispatch_time(DISPATCH_TIME_NOW, millis * NSEC_PER_MSEC),
-                              DISPATCH_TIME_FOREVER, 20LL * NSEC_PER_MSEC);
+                              DISPATCH_TIME_FOREVER, 0);
     dispatch_source_set_event_handler(_refreshTimer, ^{
         MenuDaemon *s = weakSelf;
         if (!s) return;

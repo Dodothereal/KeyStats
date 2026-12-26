@@ -9,7 +9,7 @@ static inline void startBenchmarkFeed(void (^ _Nonnull receive)(CGEventType, CGE
                                       void (^ _Nonnull flush)(void)) {
     static dispatch_source_t commands;
     static dispatch_source_t timer;
-    static int index;
+    static int index, releases;
     const int count = atoi(getenv("KS_FIXTURE_COUNT"));
     commands = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(commands, ^{
@@ -30,14 +30,20 @@ static inline void startBenchmarkFeed(void (^ _Nonnull receive)(CGEventType, CGE
                 uint64_t stamp = NSEC_PER_SEC + index * 125ULL * NSEC_PER_MSEC;
                 CGEventSetTimestamp(event, stamp);
                 receive(kCGEventKeyDown, event);
-                CGEventSetType(event, kCGEventKeyUp);
-                CGEventSetTimestamp(event, stamp + 49 * NSEC_PER_MSEC);
-                receive(kCGEventKeyUp, event);
-                CFRelease(event);
+                // A report may be published between down and up. Keep the
+                // timestamps deterministic as well as scheduling the release
+                // separately so both apps pay for both event-loop wakeups.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 49 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    CGEventSetType(event, kCGEventKeyUp);
+                    CGEventSetTimestamp(event, stamp + 49 * NSEC_PER_MSEC);
+                    receive(kCGEventKeyUp, event);
+                    CFRelease(event);
+                    if (++releases == count) (void)write(STDOUT_FILENO, "D", 1);
+                });
                 if (++index == count) {
                     dispatch_source_cancel(timer);
                     timer = nil;
-                    (void)write(STDOUT_FILENO, "D", 1);
                 }
             });
             dispatch_resume(timer);

@@ -366,10 +366,12 @@ def run(executable, work, mode, args, candidate=False):
 
         active = sample(pids, args.active + 15, step)
         details = json.loads(marker.read_text()) if opened else {}
-        if opened and details.get("presses") != target:
-            raise RuntimeError(f"The dashboard did not report all {target} physical presses")
+        if opened and (details.get("presses") != target or details.get("releases") != target):
+            raise RuntimeError(f"The dashboard did not report all {target} press/release pairs")
         for scope in active.values():
             scope["cpu_ms_per_press"] = 1000 * scope["cpu_seconds"] / count
+            if opened:
+                scope["cpu_ms_per_report"] = 1000 * scope["cpu_seconds"] / details["report_updates"]
         delta = tuple(a - b for a, b in zip(totals(work), initial))
         if delta != (count, count, 49 * count, (count + 15) // 16):
             raise RuntimeError(f"Wrong saved totals {delta}")
@@ -391,6 +393,25 @@ def run(executable, work, mode, args, candidate=False):
             reply.close()
 
 
+def summarize(runs):
+    """Report each combined median separately, preserving all raw runs."""
+    groups = {}
+    for run in runs:
+        group = groups.setdefault(run["mode"], {}).setdefault(run["variant"], {})
+        for phase in ("idle", "active", "settled"):
+            if phase not in run:
+                continue
+            metrics = group.setdefault(phase, {})
+            for name, value in run[phase]["combined"].items():
+                metrics.setdefault(name, []).append(value)
+    for variants in groups.values():
+        for phases in variants.values():
+            for metrics in phases.values():
+                for name, values in metrics.items():
+                    metrics[name] = statistics.median(values)
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", default=3, type=int)
@@ -407,23 +428,33 @@ def main():
         parser.error("Use positive durations and round counts")
     OUT.mkdir(exist_ok=True, parents=True)
     names = ["base", "candidate"] if args.variant == "both" else [args.variant]
-    builds = {name: build(name, args.mode == "sheets") for name in names}
-    runs = []
     summary = {"options": vars(args), "baseline": BASE, "machine": platform.machine(),
-               "builds": {name: str(exe.relative_to(OUT).parts[0]) for name, exe in builds.items()},
-               "macOS": platform.mac_ver()[0], "seconds_per_cpu_tick": SECONDS_PER_TICK, "runs": runs}
+               "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
+               "macOS": platform.mac_ver()[0], "seconds_per_cpu_tick": SECONDS_PER_TICK}
+    if "candidate" in names:
+        inputs = [*FILES, Path(__file__).resolve(), FEED, REPORT, WINDOWS]
+        summary["candidate_commit"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        summary["candidate_dirty"] = bool(subprocess.check_output(
+            ["git", "status", "--porcelain", "--", *inputs], cwd=ROOT))
+    builds = {name: build(name, args.mode == "sheets") for name in names}
+    summary["builds"] = {name: str(exe.relative_to(OUT).parts[0]) for name, exe in builds.items()}
+    runs = summary["runs"] = []
     output = OUT / (time.strftime("%Y%m%d-%H%M%S") + ".json")
     modes = tracking_modes if args.mode == "all" else [args.mode]
     for i in range(args.rounds):
         for mode in modes:
             for name in (names if i % 2 == 0 else names[::-1]):
+                started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
                 with tempfile.TemporaryDirectory(dir=OUT) as work:
                     result = run(builds[name], Path(work), mode, args, name == "candidate")
-                runs.append(dict(round=i + 1, mode=mode, variant=name, **result))
+                runs.append(dict(round=i + 1, mode=mode, variant=name, started=started, **result))
                 print(i + 1, mode, name, *(f"{phase} {result[phase]['combined']['cpu_percent']:.4f}% CPU, "
                       f"{result[phase]['combined']['footprint_MiB']:.2f} MiB" for phase in ["idle", "active"]),
                       flush=True)
                 output.write_text(json.dumps(summary, indent=2) + "\n")
+    summary["medians"] = summarize(runs)
+    output.write_text(json.dumps(summary, indent=2) + "\n")
     print(output)
 
 

@@ -7,16 +7,19 @@ import QuartzCore
 private let fixtureTotal = Int(String(cString: getenv("KS_FIXTURE_TOTAL")))!
 private let fixtureCount = Int(String(cString: getenv("KS_FIXTURE_COUNT")))!
 private var lastTotal = fixtureTotal - fixtureCount
+private var lastReleases = fixtureTotal - fixtureCount
 private var visibleUpdates = 0
 
 @MainActor
 func checkFixtureTotal(_ report: Report) {
     let n = report.counted.presses
-    guard n > lastTotal else { return }
+    let releases = report.counted.releases
+    guard n > lastTotal || releases > lastReleases else { return }
     lastTotal = n
+    lastReleases = releases
     visibleUpdates += 1
-    guard n == fixtureTotal else { return }
-    precondition(report.counted.releases == n && report.counted.ms == 49 * n)
+    guard n == fixtureTotal && releases == fixtureTotal else { return }
+    precondition(report.counted.ms == 49 * n)
     precondition(report.shortcuts == (fixtureCount + 15) / 16)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
         let window = NSApp.windows.first { $0.isVisible && $0.frame.width >= 1000 }!
@@ -24,7 +27,7 @@ func checkFixtureTotal(_ report: Report) {
         CATransaction.flush()
         let path = String(cString: getenv("KS_FIXTURE_DIR")) + "/reported"
         let details: [String: Any] = [
-            "presses": n, "report_updates": visibleUpdates,
+            "presses": n, "releases": releases, "report_updates": visibleUpdates,
             "width": window.frame.width, "height": window.frame.height,
             "scale": window.backingScaleFactor,
         ]
