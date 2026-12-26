@@ -378,7 +378,14 @@ def run(executable, work, mode, args, candidate=False):
         with sqlite3.connect(work / "Stats.sqlite") as db:
             if db.execute("SELECT SUM(presses) FROM pace").fetchone()[0] != count:
                 raise RuntimeError("Wrong saved pace")
-        return {"idle": idle, "active": active, "saved": delta, "dashboard": details}
+        result = {"idle": idle, "active": active, "saved": delta, "dashboard": details}
+        if args.post_idle:
+            # The live graph legitimately keeps moving until the last press
+            # ages out of the 60-second window. Account for this separately,
+            # then measure steady idle again in the very same processes.
+            result["cooldown"] = sample(pids, 62)
+            result["settled"] = sample(pids, args.idle)
+        return result
     finally:
         if proc.poll() is None:
             try:
@@ -393,12 +400,15 @@ def run(executable, work, mode, args, candidate=False):
             reply.close()
 
 
+PHASES = ("idle", "active", "cooldown", "settled")
+
+
 def summarize(runs):
     """Report each combined median separately, preserving all raw runs."""
     groups = {}
     for run in runs:
         group = groups.setdefault(run["mode"], {}).setdefault(run["variant"], {})
-        for phase in ("idle", "active", "settled"):
+        for phase in PHASES:
             if phase not in run:
                 continue
             metrics = group.setdefault(phase, {})
@@ -418,6 +428,8 @@ def main():
     parser.add_argument("--warmup", default=5, type=int)
     parser.add_argument("--idle", default=8, type=int)
     parser.add_argument("--active", default=15, type=int)
+    parser.add_argument("--post-idle", action="store_true",
+                        help="After tracking, measure the 62-second cooldown and another idle interval")
     tracking_modes = ["menu", "window", "statistics", "relief", "shortcuts"]
     parser.add_argument("--mode", choices=[*tracking_modes, "sheets", "all"], default="all",
                         help="all tests the five tracking modes. Run sheets separately to exercise modal windows")
@@ -450,7 +462,7 @@ def main():
                     result = run(builds[name], Path(work), mode, args, name == "candidate")
                 runs.append(dict(round=i + 1, mode=mode, variant=name, started=started, **result))
                 print(i + 1, mode, name, *(f"{phase} {result[phase]['combined']['cpu_percent']:.4f}% CPU, "
-                      f"{result[phase]['combined']['footprint_MiB']:.2f} MiB" for phase in ["idle", "active"]),
+                      f"{result[phase]['combined']['footprint_MiB']:.2f} MiB" for phase in PHASES if phase in result),
                       flush=True)
                 output.write_text(json.dumps(summary, indent=2) + "\n")
     summary["medians"] = summarize(runs)
