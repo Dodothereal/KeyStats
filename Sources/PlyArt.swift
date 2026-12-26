@@ -475,9 +475,9 @@ enum PlyArt {
     static func drawText(
         _ text: String, in ctx: CGContext, at point: CGPoint, anchor: UnitPoint = .center,
         size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tracking: CGFloat = 0,
-        color: CGColor, maxWidth: CGFloat = .infinity
+        color: CGColor, maxWidth: CGFloat = .infinity, shortForm: @autoclosure () -> String? = nil
     ) -> CGFloat {
-        guard !text.isEmpty else { return 0 }
+        guard !text.isEmpty, maxWidth > 0 else { return 0 }
         let font = ctFont(size: size, weight: weight, axis: axis)
         var attrs: [CFString: Any] = [
             kCTFontAttributeName: font,
@@ -492,6 +492,12 @@ enum PlyArt {
         var descent: CGFloat = 0
         var leading: CGFloat = 0
         let natural = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        // Use familiar key symbols before shrinking a long shortcut to
+        // unreadable type. The original text stays available to VoiceOver.
+        if natural > maxWidth, let short = shortForm() {
+            return drawText(short, in: ctx, at: point, anchor: anchor, size: size, weight: weight,
+                            axis: axis, tracking: tracking, color: color, maxWidth: maxWidth)
+        }
         let width = min(natural, maxWidth)
         let scale = natural > width ? width / natural : 1
 

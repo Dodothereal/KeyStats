@@ -1316,14 +1316,13 @@ final class KeyboardNSView: MonochromeLayerView {
 
         PlyArt.drawText(
             name, in: ctx, at: CGPoint(x: r.minX + r.width * 0.065, y: y), anchor: .leading,
-            size: min(size, r.width * widthFactor * 1.7 / CGFloat(max(1, name.count))),
-            weight: .semibold, color: color)
+            size: size, weight: .semibold, color: color, maxWidth: r.width * widthFactor,
+            shortForm: k >= 128 ? keys.name(k) : nil)
         if k != -1 {
             let value = label + unitStr
             PlyArt.drawText(
                 value, in: ctx, at: CGPoint(x: r.minX + r.width * 0.53, y: y), anchor: .center,
-                size: min(size, r.width * 0.655 / CGFloat(max(1, value.count))),
-                weight: .medium, color: color)
+                size: size, weight: .medium, color: color, maxWidth: r.width * 0.29)
         }
         PlyArt.drawText(
             k == -1 ? "N" : share(state.reading, state.total),

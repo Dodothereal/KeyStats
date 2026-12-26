@@ -194,11 +194,6 @@ final class OverviewStatsNSView: MonochromeLayerView {
         let heroSize: CGFloat = compact ? 36 : 46
         let fittedHeroSize = min(heroSize, heroText.count > 7 ? heroSize * 0.72 : heroSize)
         let heroY: CGFloat = 28
-
-        let heroW = PlyArt.drawText(
-            heroText, in: ctx, at: CGPoint(x: 0, y: heroY), anchor: .leading,
-            size: fittedHeroSize, axis: 500, tracking: -0.75, color: PlyArt.grayCG(245))
-
         let softCG = PlyArt.grayCG(167)
         let subText: String?
         if selection != nil {
@@ -208,29 +203,43 @@ final class OverviewStatsNSView: MonochromeLayerView {
         } else {
             subText = nil
         }
+        // Reserve room for each readout before drawing the large total.
+        let spacing: CGFloat = compact ? 18 : 32
+        let right = bounds.width - 2
+        let lastWidth: CGFloat = 94
+        let leadingLimit = max(64, right - lastWidth - spacing - (compact ? 0 : 82 + spacing))
+        let subReserve = subText == nil ? 0 : min(78, leadingLimit * 0.39)
+        let heroW = PlyArt.drawText(
+            heroText, in: ctx, at: CGPoint(x: 0, y: heroY), anchor: .leading,
+            size: fittedHeroSize, axis: 500, tracking: -0.75, color: PlyArt.grayCG(245),
+            maxWidth: leadingLimit - subReserve)
         var subW: CGFloat = 0
         if let subText {
             subW = PlyArt.drawText(
                 subText, in: ctx, at: CGPoint(x: heroW + 12, y: heroY + 8), anchor: .leading,
-                size: 15, color: softCG) + 12
+                size: 15, color: softCG, maxWidth: leadingLimit - heroW - 12) + 12
         }
 
-        var rx = max(compact ? 170 : 255, heroW + subW + (compact ? 18 : 32))
-        let spacing: CGFloat = compact ? 18 : 32
+        var rx = min(leadingLimit + spacing, max(compact ? 170 : 255, heroW + subW + spacing))
         let valColor = PlyArt.grayCG(221)
-
-        func drawReadout(_ label: String, _ val: String) {
-            guard rx + 50 < bounds.width else { return }
-            let lw = PlyArt.drawText(label, in: ctx, at: CGPoint(x: rx, y: 10), anchor: .leading, size: 13, color: softCG)
+        var columns = compact ? 1 : 2
+        func drawReadout(_ label: String, _ val: String, shortcut: Int? = nil) {
+            columns -= 1
+            let available = right - rx - (columns == 0 ? 0 : spacing + lastWidth)
+            let lw = PlyArt.drawText(
+                label, in: ctx, at: CGPoint(x: rx, y: 10), anchor: .leading,
+                size: 13, color: softCG, maxWidth: available)
             let vw = PlyArt.drawText(
                 val, in: ctx, at: CGPoint(x: rx, y: 34), anchor: .leading,
-                size: 19.5, axis: 500, tracking: -0.35, color: valColor)
+                size: 19.5, axis: 500, tracking: -0.35, color: valColor,
+                maxWidth: available, shortForm: shortcut.map { board.name($0) })
             rx += max(72, max(lw, vw)) + spacing
         }
 
         if metric == .shortcuts {
             if !compact { drawReadout("Combinations", String(report.amounts.count)) }
-            drawReadout("Top shortcut", report.topShortcutKey.map { board.description($0) } ?? "—")
+            drawReadout("Top shortcut", report.topShortcutKey.map { board.description($0) } ?? "—",
+                        shortcut: report.topShortcutKey)
         } else if let k = selection {
             let val = report.amounts[k] ?? 0
             let rank = report.amounts.values.reduce(1) { $0 + ($1 > val ? 1 : 0) }

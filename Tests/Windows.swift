@@ -152,9 +152,17 @@ func testWindows() throws {
     win.cancelOperation(nil)
     requireUI(button("Shortcuts").accessibilityPerformPress(), "Enter shortcut mode")
     requireUI(list.accessibilityChildren()?.count == 2, "Two combinations in the ranking")
+    requireUI(descendants(root).contains {
+        $0.accessibilityLabel() == "Shortcuts" && $0.accessibilityRole() == .staticText &&
+            !$0.isHiddenOrHasHiddenAncestor && !$0.canBecomeKeyView
+    }, "The Shortcuts heading is readable without adding a nonfunctional button")
     let first = list.accessibilityChildren()?.first as! NSAccessibilityElement
     requireUI(first.accessibilityLabel()?.contains("Cmd") == true, "Four-modifier chord label")
     requireUI(first.accessibilityPerformPress(), "Select first shortcut")
+    requireUI(descendants(root).contains {
+        $0.accessibilityLabel() == Board.cached(.us).name(chord) && $0.accessibilityRole() == .staticText &&
+            !$0.isHiddenOrHasHiddenAncestor && !$0.canBecomeKeyView
+    }, "The shortcut detail title is a heading")
     let before = descendants(root).filter { !$0.isHiddenOrHasHiddenAncestor }
         .compactMap { $0.accessibilityTitle() }.filter { $0.contains("Cmd") }
     requireUI(!before.isEmpty && button("Shortcuts").accessibilityPerformPress(), "Shortcut selection")
@@ -186,6 +194,24 @@ func testWindows() throws {
         requireUI(days.activity.pace == Pace(active: 4, peak: 700, presses: 2037), "Live pace uses current replacement")
         requireUI(descendants(readings).contains { $0.accessibilityLabel() == "Active minutes, 4" }, "Pace readout")
         requireUI(readings.documentView!.bounds.height > readings.contentSize.height, "Highlights scroll")
+        @MainActor func checkDailyAlignment() {
+            let viewport = table.enclosingScrollView!.contentView
+            let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true)!
+            let row = cell.convert(cell.bounds, to: viewport)
+            requireUI(abs(row.minX - viewport.bounds.minX) <= 1 && abs(row.maxX - viewport.bounds.maxX) <= 1,
+                      "Daily row starts at its Date header and fits its chevron (row=\(row), clip=\(viewport.bounds))")
+        }
+        checkDailyAlignment()
+        win.setContentSize(NSSize(width: 1370, height: 860))
+        pump(0.1)
+        checkDailyAlignment()
+        let bottom = descendants(readings).compactMap { $0 as? NSTextField }.first {
+            $0.stringValue == "Most used shortcut"
+        }!
+        let frame = bottom.convert(bottom.bounds, to: readings.contentView)
+        requireUI(frame.maxY + 6 <= readings.contentView.bounds.maxY, "Last highlight clears the divider at default size")
+        win.setContentSize(NSSize(width: 1090, height: 705))
+        pump(0.1)
         requireUI(!activity.isHiddenOrHasHiddenAncestor && !hand.isHiddenOrHasHiddenAncestor, "Stats chart and hand visible")
         let controls = descendants(root).filter {
             $0.accessibilityLabel() == "Week pattern" && $0.isAccessibilityEnabled() && !$0.isHiddenOrHasHiddenAncestor
@@ -443,12 +469,26 @@ func testWindows() throws {
         requireUI(history.count == 500 && history[1].id == old[0].id &&
                   history[0].seconds == duration && history[0].wpm == 0 && history[0].accuracy == 0,
                   "A resumed test finishes once and ignores an unrelated window losing focus")
+        if duration == 1 {
+            // Return activates SwiftUI's default Try again action. The next
+            // score must be distinct, and the original should survive once.
+            sendKey(36, "\r", in: sheet)
+            pump(0.18)
+            requireUI(win.attachedSheet === sheet && PracticeScore.history.first?.id == history.first?.id,
+                      "Try again stays in the same sheet without creating an empty result")
+            sendKey(0, "A", in: sheet)
+            pump(1.35)
+            let repeated = PracticeScore.history
+            requireUI(repeated.count == 500 && repeated[0].id != history[0].id &&
+                      repeated[1].id == history[0].id && repeated[2].id == old[0].id,
+                      "Try again completes once while retaining both results")
+        }
         sendKey(53, "\u{1b}", in: sheet)
         pump(0.45)
         requireUI(win.attachedSheet == nil, "Dismiss the finished typing test")
         PracticeScore.history = old
     }
-    print("PASS. Practice focus loss, pause, resume, completion and score retention \(durations) s.")
+    print("PASS. Practice focus loss, pause, resume, retry, completion and score retention \(durations) s.")
 
     @MainActor func clearResult(_ committed: Bool) {
         tracker.apply(Snapshot(listening: true, paused: false, reset: committed,

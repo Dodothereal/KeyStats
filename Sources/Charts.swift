@@ -177,6 +177,10 @@ final class ActivityNSView: MonochromeLayerView {
         dragStart = nil
     }
 
+    private var plotBounds: CGRect {
+        CGRect(x: 36, y: 4, width: max(0, bounds.width - 36), height: max(0, bounds.height - 34))
+    }
+
     private func ceiling(_ values: [Int]) -> Double {
         let n = Double(values.max() ?? 0)
         if n < 5 { return max(1, n) }
@@ -272,7 +276,7 @@ final class ActivityNSView: MonochromeLayerView {
                     let step = (bounds.width - 43) / CGFloat(columns)
                     for i in bars.indices where bars[i] != prevBars[i] {
                         let x = 39 + CGFloat(i % columns) * step
-                        markDirty(CGRect(x: x - 1, y: 4, width: step + 2, height: bounds.height - 34))
+                        markDirty(CGRect(x: x - 1, y: plotBounds.minY, width: step + 2, height: plotBounds.height))
                     }
                 }
                 return
@@ -343,8 +347,12 @@ final class ActivityNSView: MonochromeLayerView {
             oldBars = bars
             oldMatrix = plot.graph == .week
             stopDisplayLink()
+            markFullRedraw()
+        } else {
+            // The first complete frame installs the new labels. Only the plot
+            // area changes while the bars interpolate between the two layouts.
+            markDirty(plotBounds)
         }
-        markFullRedraw()
         renderNowIfNeeded()
     }
 
@@ -846,11 +854,12 @@ final class HandBalanceNSView: MonochromeLayerView {
         let high = Double(max(1, fingers.max() ?? 0))
         // Neighboring finger paths overlap. Keep the clip in the gap between
         // the two hands to preserve their antialiasing and painting order.
+        let contours = handsRect().insetBy(dx: -1, dy: -2)
         for start in [0, 5] where (start..<(start + 5)).contains(where: {
             Double(previous[$0]) / oldHigh != Double(fingers[$0]) / high
         }) {
-            markDirty(CGRect(x: start == 0 ? 0 : bounds.midX, y: 0,
-                            width: bounds.midX, height: bounds.height - 14))
+            markDirty(CGRect(x: start == 0 ? contours.minX : contours.midX, y: contours.minY,
+                            width: contours.width / 2, height: contours.height))
         }
         if leftFraction(previous) != leftFraction(fingers) {
             markDirty(CGRect(x: 0, y: bounds.height - 6, width: bounds.width, height: 6))
@@ -881,7 +890,8 @@ final class HandBalanceNSView: MonochromeLayerView {
         let fg = PlyArt.grayCG(234)
         let softCG = PlyArt.grayCG(167)
 
-        if dirtyRect.minY < midY + 28 && dirtyRect.maxY > midY - 28 {
+        if (dirtyRect.minX < hr.minX - 1 || dirtyRect.maxX > hr.maxX + 1)
+            && dirtyRect.minY < midY + 28 && dirtyRect.maxY > midY - 28 {
             let (left, right) = sideLabels(fingers)
             PlyArt.drawText(
                 left, in: ctx, at: CGPoint(x: 0, y: midY - 8), anchor: .leading,

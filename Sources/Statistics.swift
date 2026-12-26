@@ -344,6 +344,7 @@ final class StatisticsReadingsNSView: NSScrollView {
             body.addSubview(value)
             values.append(value)
         }
+        note.cell?.usesSingleLineMode = false
         note.maximumNumberOfLines = 0
         note.lineBreakMode = .byWordWrapping
         body.addSubview(note)
@@ -356,17 +357,24 @@ final class StatisticsReadingsNSView: NSScrollView {
     override func layout() {
         super.layout()
         let w = max(1, contentSize.width - 54)
-        body.frame.size = CGSize(width: contentSize.width, height: 575)
         headings[0].frame = CGRect(x: 27, y: 24, width: w, height: 22)
-        note.frame = CGRect(x: 27, y: 137, width: w, height: 42)
-        line.frame = CGRect(x: 27, y: 185, width: w, height: 1)
-        headings[1].frame = CGRect(x: 27, y: 200, width: w, height: 22)
+        // The personal pace explanation wraps onto two lines. Use its actual
+        // height so the last highlight fits the normal window and short
+        // windows scroll only as far as the final row.
+        let limit = CGRect(x: 0, y: 0, width: w, height: CGFloat.greatestFiniteMagnitude)
+        let noteHeight = max(16, ceil(note.cell?.cellSize(forBounds: limit).height ?? 30))
+        note.frame = CGRect(x: 27, y: 137, width: w, height: noteHeight)
+        line.frame = CGRect(x: 27, y: note.frame.maxY + 10, width: w, height: 1)
+        headings[1].frame = CGRect(x: 27, y: line.frame.maxY + 12, width: w, height: 22)
+        let first = headings[1].frame.maxY + 8
         for i in labels.indices {
-            let y = CGFloat(i < 3 ? 57 + 27 * i : 232 + 27 * (i - 3))
+            let y = i < 3 ? CGFloat(57 + 27 * i) : first + CGFloat(26 * (i - 3))
             let lw = min(w, ceil(labels[i].intrinsicContentSize.width) + 6)
             labels[i].frame = CGRect(x: 27, y: y, width: lw, height: 21)
             values[i].frame = CGRect(x: 27 + lw, y: y, width: w - lw, height: 21)
         }
+        let height = (labels.last?.frame.maxY ?? first) + 12
+        body.frame.size = CGSize(width: contentSize.width, height: max(height, contentSize.height))
     }
 
     func update(_ r: Report, board: Board, activity: DailyActivity, personal: Bool) {
@@ -376,7 +384,10 @@ final class StatisticsReadingsNSView: NSScrollView {
         let explanation = personal
             ? "An active minute contains at least one press. Pace starts with this version."
             : "Minute statistics are available for live tracking only."
-        if note.stringValue != explanation { note.stringValue = explanation }
+        if note.stringValue != explanation {
+            note.stringValue = explanation
+            needsLayout = true
+        }
         let pace = p.active > 0 ? Metric.presses.format(Int((Double(p.presses) / Double(p.active)).rounded())) : "—"
         let streak = String(r.topStreak) + (r.topStreak == 1 ? " day" : " days")
         let peakHour = r.topHour.map { Clock.label($0 / 24) + String(format: " · %02d:00", $0 % 24) }
@@ -501,6 +512,9 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
                 self.refresh(keeping: day)
             }
         }
+        // The automatic inset style shifts the dates relative to the header
+        // and clips the disclosure chevrons at the right edge.
+        table.style = .plain
         table.headerView = nil
         table.backgroundColor = .clear
         table.rowHeight = 38
@@ -514,6 +528,8 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         table.delegate = self
         table.dataSource = self
         scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.documentView = table
         for view in [title, count, byDate, byPresses, shareLabel, peakLabel, scroll, empty] as [NSView] {
             addSubview(view)
@@ -526,12 +542,13 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         let w = bounds.width
         title.frame = CGRect(x: 0, y: 19, width: w / 2, height: 22)
         count.frame = CGRect(x: w / 2, y: 21, width: w / 2, height: 21)
-        byDate.frame = CGRect(x: 0, y: 48, width: 100, height: 20)
-        byPresses.frame = CGRect(x: w - 286, y: 48, width: 85, height: 20)
-        shareLabel.frame = CGRect(x: w - 193, y: 50, width: 68, height: 20)
-        peakLabel.frame = CGRect(x: w - 117, y: 50, width: 96, height: 20)
         scroll.frame = CGRect(x: 0, y: 77, width: w, height: max(1, bounds.height - 93))
-        column.width = max(1, scroll.contentSize.width)
+        let usable = max(1, scroll.contentSize.width)
+        column.width = usable
+        byDate.frame = CGRect(x: 0, y: 48, width: 100, height: 20)
+        byPresses.frame = CGRect(x: usable - 286, y: 48, width: 85, height: 20)
+        shareLabel.frame = CGRect(x: usable - 193, y: 50, width: 68, height: 20)
+        peakLabel.frame = CGRect(x: usable - 117, y: 50, width: 96, height: 20)
         empty.frame = CGRect(x: 0, y: 102, width: w, height: 22)
     }
 

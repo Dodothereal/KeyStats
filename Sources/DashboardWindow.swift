@@ -865,7 +865,6 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         metricDropBtn.iconSize = 12
         metricDropBtn.spacing = 6
         metricDropBtn.alignment = .leading
-        metricDropBtn.onClick = { [weak self] in self?.showMetricMenu() }
         contentContainer.addSubview(metricDropBtn)
         contentContainer.addSubview(overviewStatsView)
 
@@ -1128,7 +1127,6 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         breakdownTitleBtn.iconSize = 13
         breakdownTitleBtn.spacing = 6
         breakdownTitleBtn.alignment = .leading
-        breakdownTitleBtn.onClick = { [weak self] in self?.showLensMenu() }
         sidebarBg.addSubview(breakdownTitleBtn)
 
         configureIconBtn(handInfoBtn, .info, "How hand use is estimated", surface: 21) { [weak self] in self?.showHandInfoPopover() }
@@ -1606,7 +1604,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             "Keyboard \(metric.rawValue.lowercased()). Select keys in the ranking for details.")
         metricDropBtn.title = mode == .chords ? "Shortcuts" : metric.rawValue
         metricDropBtn.trailingGlyph = mode == .chords ? nil : .chevronDown
-        metricDropBtn.isEnabled = mode != .chords
+        // In Shortcuts this is a heading, just as a selected key becomes
+        // the title above its details. Neither is a disabled menu button.
+        metricDropBtn.onClick = mode == .chords ? nil : { [weak self] in self?.showMetricMenu() }
 
         modeButtons[0].isActive = mode == .heat
         modeButtons[1].isActive = mode == .relief
@@ -1644,11 +1644,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         if let k = selection {
             breakdownTitleBtn.title = board.name(k)
             breakdownTitleBtn.trailingGlyph = nil
-            breakdownTitleBtn.isEnabled = false
+            breakdownTitleBtn.onClick = nil
         } else {
             breakdownTitleBtn.title = names[lens]
             breakdownTitleBtn.trailingGlyph = .chevronDown
-            breakdownTitleBtn.isEnabled = true
+            breakdownTitleBtn.onClick = { [weak self] in self?.showLensMenu() }
         }
     }
 

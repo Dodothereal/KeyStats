@@ -116,6 +116,31 @@ private func testKeyboard(_ scale: CGFloat) {
 }
 
 @MainActor
+private func testShortcutHeading(_ scale: CGFloat) {
+    for width: CGFloat in [364, 472, 552] {
+        let board = Board.cached(.us)
+        let feed = LiveFeed()
+        let view = OverviewStatsNSView(frame: CGRect(x: 0, y: 0, width: width, height: 52))
+        func heading(_ key: Int) -> [UInt8] {
+            let code = (15 << 7) | key
+            let row = [code: Counts(presses: 112), key: Counts(presses: 112)]
+            feed.currentReport = Report([480000: row], board: board, start: 20000, end: 20000,
+                                        metric: .shortcuts, graph: .hours, key: nil, brush: nil)
+            view.configure(liveFeed: feed, board: board, metric: .shortcuts, selection: code,
+                           hasBrush: false, days: 1, compact: width < 400, reduced: true, initial: true)
+            precondition(view.accessibilityLabel()?.contains(board.description(code)) == true)
+            return pixels(view, scale)
+        }
+        // Only the last letter changes. The counts and modifier prefix
+        // alone cannot distinguish these two combinations.
+        if heading(0) == heading(8) {
+            print("DIFF. Missing the final shortcut key at \(width) pt @\(scale)x")
+            failures += 1
+        }
+    }
+}
+
+@MainActor
 private func testShortcutPaths(_ scale: CGFloat) {
     for pc in [false, true] {
         let board = Board.cached(.us, pc: pc)
@@ -183,6 +208,10 @@ private func testCharts(_ scale: CGFloat) {
         report.bars[4] += 1
         feed.pushReport(report, liveTick: true)
         checkIncremental(chart, scale, "small increment \(graph.rawValue)")
+        // The intermediate animation redraws only the plot. A settled
+        // frame with the same clip must leave all grid lines intact.
+        chart.markDirty(CGRect(x: 36, y: 4, width: 744, height: 161))
+        checkIncremental(chart, scale, "plot area \(graph.rawValue)")
     }
 
     var report = Report()
@@ -265,6 +294,7 @@ enum RenderingTests {
         for scale: CGFloat in [1, 2] {
             testKeyboard(scale)
             testShortcutPaths(scale)
+            testShortcutHeading(scale)
             testCharts(scale)
             testRanking(scale)
             testSpeed(scale)
