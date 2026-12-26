@@ -251,10 +251,6 @@ class MonochromeLayerView: NSView {
         }
     }
 
-    func drawingRects(_ aligned: [CGRect], width: Int, height: Int, scale: CGFloat) -> [CGRect] {
-        aligned
-    }
-
     /// Optional fast-path background prefill directly in raw IOSurface bytes (returns true if handled).
     func prefillSurfaceRect(
         base: UnsafeMutableRawPointer, bpr: Int, pw: Int, ph: Int, rect: CGRect, scale: CGFloat
@@ -353,7 +349,7 @@ class MonochromeLayerView: NSView {
         }
         // Each clip gets an independent graphics state, including Core Graphics'
         // gradient sampling state. Otherwise the result depends on earlier clips.
-        for rect in drawingRects(alignedRects, width: pw, height: ph, scale: scale) {
+        for rect in alignedRects {
             guard let ctx = CGContext(
                 data: base, width: pw, height: ph,
                 bitsPerComponent: 8, bytesPerRow: bpr,

@@ -403,7 +403,7 @@ func testWindows() throws {
             host = practice?.contentViewController
             requireUI(host != nil, "Practice is hosted")
             let sheet = practice!
-            sendKey(53, "\u{1b}", to: sheet.firstResponder ?? sheet, in: sheet)
+            sendKey(53, "\u{1b}", in: sheet)
         }
         pump(0.5)
         requireUI(win.attachedSheet == nil && host == nil && practice == nil, "Escape dismisses and releases Practice")
@@ -443,7 +443,7 @@ func testWindows() throws {
         requireUI(history.count == 500 && history[1].id == old[0].id &&
                   history[0].seconds == duration && history[0].wpm == 0 && history[0].accuracy == 0,
                   "A resumed test finishes once and ignores an unrelated window losing focus")
-        sendKey(53, "\u{1b}", to: sheet.firstResponder ?? sheet, in: sheet)
+        sendKey(53, "\u{1b}", in: sheet)
         pump(0.45)
         requireUI(win.attachedSheet == nil, "Dismiss the finished typing test")
         PracticeScore.history = old

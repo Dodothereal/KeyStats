@@ -68,17 +68,23 @@ private struct Projection {
         return CGRect(x: cap.x * u + gap / 2 + transform.c * z, y: y, width: cap.w * u - gap, height: h)
     }
 
-    // Include the complete stroke, bevel and pressed travel in both states.
-    func paintBounds(_ cap: Cap, _ level: Double) -> CGRect {
-        let r = rect(cap, level)
+    // Project the cap and its foot separately. Projecting their union
+    // first adds a strip on either side under shear, reaching adjacent keys.
+    func faceBounds(_ rect: CGRect) -> CGRect {
         let margin = max(1.2, u * 0.036)
-        var painted = r.insetBy(dx: -margin, dy: -margin)
-        if relief > 0 {
-            let z = rise(cap, level) / (1 - transform.b * transform.c)
-            painted = painted.union(painted.offsetBy(dx: -transform.c * z, dy: z))
-        }
-        painted.size.height += edge * (0.865 + CGFloat(q) * 0.62) + relief * v * CGFloat(level) * 0.315
-        return painted.applying(transform)
+        return rect.insetBy(dx: -margin, dy: -margin).applying(transform)
+    }
+
+    func capBounds(_ face: CGRect, _ cap: Cap, _ level: Double) -> CGRect {
+        guard relief > 0 else { return face }
+        let foot = face.offsetBy(dx: transform.c * edge, dy: rise(cap, level))
+        return face.union(foot)
+    }
+
+    func paintBounds(_ cap: Cap, _ level: Double) -> CGRect {
+        let painted = capBounds(faceBounds(rect(cap, level)), cap, level)
+        let travel = edge * (0.865 + CGFloat(q) * 0.62) + relief * v * CGFloat(level) * 0.315
+        return painted.union(painted.offsetBy(dx: transform.c * travel, dy: travel))
     }
 
     func cgPath(_ cap: Cap, _ rect: CGRect) -> CGPath {
@@ -108,6 +114,54 @@ private struct Projection {
         p.addArc(tangent1End: p5, tangent2End: p0, radius: r)
         p.closeSubpath()
         return p
+    }
+}
+
+// Core Graphics shading and antialiasing depend on both clip and drawing
+// state. Give each resting key one stable pixel grid, independent of which
+// neighbors changed. Copy only the affected pixels, in the board's draw
+// order so overlapping raised keys see the right background.
+private struct KeyRaster {
+    let context: CGContext
+    private let parent: UnsafeMutableRawPointer
+    private let local: UnsafeMutableRawPointer
+    private let stride: Int
+    private let width: Int
+    private let height: Int
+
+    init?(_ canvas: CGContext, _ bounds: CGRect, _ dirty: CGRect, _ scale: CGFloat) {
+        let device = CGAffineTransform(scaleX: scale, y: scale)
+        let grid = bounds.applying(device).integral.intersection(
+            CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height))
+        let changed = grid.intersection(dirty.applying(device).integral)
+        guard !changed.isEmpty, let base = canvas.data,
+              let ctx = CGContext(data: nil, width: Int(grid.width), height: Int(grid.height),
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: PlyArt.graySpace, bitmapInfo: 0),
+              let pixels = ctx.data else { return nil }
+        context = ctx
+        stride = canvas.bytesPerRow
+        width = Int(changed.width)
+        height = Int(changed.height)
+        let x = Int(changed.minX), y = Int(changed.minY)
+        parent = base + y * stride + x
+        local = pixels + (y - Int(grid.minY)) * ctx.bytesPerRow + x - Int(grid.minX)
+        let rowBytes = ctx.bytesPerRow
+        for row in 0..<height {
+            memcpy(local + row * rowBytes, parent + row * stride, width)
+        }
+        ctx.translateBy(x: -grid.minX, y: grid.maxY)
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.setAllowsFontSmoothing(false)
+        ctx.setShouldSmoothFonts(false)
+    }
+
+    func commit() {
+        context.flush()
+        let rowBytes = context.bytesPerRow
+        for row in 0..<height {
+            memcpy(parent + row * stride, local + row * rowBytes, width)
+        }
     }
 }
 
@@ -306,12 +360,14 @@ final class KeyboardNSView: MonochromeLayerView {
     private struct CaseCacheKey: Equatable {
         let width: Int
         let height: Int
-        let scale: Int
+        let size: CGSize
+        let scale: CGFloat
         let pad: Bool
-        let tiltQ: Int
-        let qQ: Int
+        let tilt: Double
+        let shortcuts: Bool
         let pc: Bool
-        let columnsQ: Int
+        let layout: Legend
+        let routeKeys: [Int]
     }
 
     private weak var feed: LiveFeed?
@@ -347,7 +403,9 @@ final class KeyboardNSView: MonochromeLayerView {
     private var casePixels: [UInt8]?
     private var caseKey: CaseCacheKey?
     private var caseEvictWork: DispatchWorkItem?
+    private var lastEvictionRequest: CFTimeInterval = 0
     private var casePrefilledCurrentRect = false
+    private var tracePrefilledCurrentRect = false
 
     override var backgroundGray: Double { 17.0 }
 
@@ -750,9 +808,14 @@ final class KeyboardNSView: MonochromeLayerView {
     }
 
     private func scheduleCaseEviction() {
+        // Several regions and animation frames may all use the same case.
+        let now = CACurrentMediaTime()
+        guard caseEvictWork == nil || now - lastEvictionRequest >= 1 else { return }
+        lastEvictionRequest = now
         caseEvictWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.caseEvictWork = nil
             self.casePixels = nil
             self.caseKey = nil
             malloc_zone_pressure_relief(nil, 0)
@@ -761,55 +824,29 @@ final class KeyboardNSView: MonochromeLayerView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
-    // Core Graphics gradient sampling and antialiasing can depend on the clip.
-    // Use the same device-pixel tiles for a settled full frame and its updates.
-    // During a transition the whole keyboard changes, so paint it in one pass.
-    override func drawingRects(_ aligned: [CGRect], width: Int, height: Int, scale: CGFloat) -> [CGRect] {
-        guard priorPose == nil, !tiltAnimating else { return aligned }
-        if !board.pc || tilt > 0 { scheduleCaseEviction() }
-        // Place horizontal cuts in the gaps between rows. A single flat key
-        // normally needs only one tile, even while the press is animating.
-        let g = Projection(bounds.size, board.width + (pad ? 4.36 : 0), CGFloat(unit(tilt)))
-        let flat = tilt == 0
-        let rows = flat ? 6 : 5
-        let columns = flat ? Int(ceil(g.width / (2 * g.u))) : 8
-        func cuts(_ count: Int, _ extent: Int, _ step: CGFloat, _ start: CGFloat) -> [CGFloat] {
-            var points: [CGFloat] = [0]
-            for i in 1..<count {
-                let x = (scale * (start + CGFloat(i) * step)).rounded()
-                if x > 0 && x < CGFloat(extent) { points.append(x / scale) }
-            }
-            points.append(CGFloat(extent) / scale)
-            return points
-        }
-        let xs = cuts(columns, width, flat ? 2 * g.u : bounds.width / CGFloat(columns), flat ? g.transform.tx : 0)
-        let ys = cuts(rows, height, flat ? g.v : bounds.height / CGFloat(rows),
-                      flat ? g.transform.ty + g.edge * 0.5 : 0)
-        var result: [CGRect] = []
-        for (y, bottom) in zip(ys, ys.dropFirst()) {
-            for (x, right) in zip(xs, xs.dropFirst()) {
-                let tile = CGRect(x: x, y: y, width: right - x, height: bottom - y)
-                if aligned.contains(where: { !$0.intersection(tile).isEmpty }) { result.append(tile) }
-            }
-        }
-        return result
-    }
-
     override func prefillSurfaceRect(
         base: UnsafeMutableRawPointer, bpr: Int, pw: Int, ph: Int, rect: CGRect, scale: CGFloat
     ) -> Bool {
         casePrefilledCurrentRect = false
-        guard let nowPose = currentPose, priorPose == nil, !tiltAnimating else { return false }
-        let isPartial = rect.width < bounds.width - 1 || rect.height < bounds.height - 1
-        let drawShell = !board.pc || tilt > 0
-        guard isPartial && drawShell else { return false }
+        tracePrefilledCurrentRect = false
+        guard let nowPose = currentPose, !tiltAnimating else { return false }
+        // A live count or selection can animate against the same case.
+        // Layout transitions still paint their own shell.
+        if let priorPose, priorPose.pc != nowPose.pc || priorPose.pad != nowPose.pad
+            || priorPose.layout != nowPose.layout || priorPose.metric != nowPose.metric { return false }
+        let hasCase = !board.pc || tilt > 0
+        // Stroke a settled route once in full. Core Graphics rounds the
+        // antialiased curves differently when clipped to arbitrary patches.
+        let hasTrace = nowPose.route != nil && (priorPose == nil ||
+            (priorPose?.route == nowPose.route && priorPose?.routeKeys == nowPose.routeKeys))
+        guard hasCase || hasTrace else { return false }
+        scheduleCaseEviction()
 
         let q: Double = nowPose.metric == .shortcuts ? 1 : 0
         let key = CaseCacheKey(
-            width: pw, height: ph, scale: Int((scale * 10).rounded()),
-            pad: nowPose.pad, tiltQ: Int((unit(tilt) * 1000).rounded()),
-            qQ: Int((q * 1000).rounded()), pc: board.pc,
-            columnsQ: Int((board.width * 100).rounded()))
+            width: pw, height: ph, size: bounds.size, scale: scale,
+            pad: nowPose.pad, tilt: unit(tilt), shortcuts: nowPose.metric == .shortcuts,
+            pc: board.pc, layout: nowPose.layout, routeKeys: hasTrace ? nowPose.routeKeys : [])
 
         if caseKey != key || casePixels == nil {
             var buf = [UInt8](repeating: UInt8(backgroundGray), count: pw * ph)
@@ -824,7 +861,8 @@ final class KeyboardNSView: MonochromeLayerView {
                     cctx.scaleBy(x: scale, y: -scale)
                     cctx.setShouldAntialias(true)
                     cctx.concatenate(g.transform)
-                    drawCase(cctx, g)
+                    if hasCase { drawCase(cctx, g) }
+                    if hasTrace { drawTrace(cctx, board, g, nowPose.routeKeys, q) }
                     return true
                 }
                 return false
@@ -850,6 +888,7 @@ final class KeyboardNSView: MonochromeLayerView {
             }
         }
         casePrefilledCurrentRect = true
+        tracePrefilledCurrentRect = hasTrace
         return true
     }
 
@@ -868,7 +907,7 @@ final class KeyboardNSView: MonochromeLayerView {
 
         if (!keys.pc || tilt > 0) && !casePrefilledCurrentRect { drawCase(ctx, g) }
         if old.route != now.route && old.route != nil && t < 1 { drawTrace(ctx, keys, g, old.routeKeys, 1 - t) }
-        if now.route != nil {
+        if now.route != nil && !tracePrefilledCurrentRect {
             drawTrace(ctx, keys, g, now.routeKeys, old.route == now.route ? q : min(q, 1 - pow(1 - phase, 4)))
         }
 
@@ -876,6 +915,8 @@ final class KeyboardNSView: MonochromeLayerView {
         let swap = old.layout != now.layout && old.pc == now.pc
         let was = swap ? Board.cached(old.layout, pc: old.pc) : keys
         let isSettled = phase >= 1.0
+        let stable = isSettled && priorPose == nil && !tiltAnimating
+        let canvas = ctx
 
         // Reject distant caps before any per-key lookup or exponentiation. The margin
         // covers the full relief travel, bevel, legend and tilted side wall.
@@ -929,13 +970,13 @@ final class KeyboardNSView: MonochromeLayerView {
                 CGFloat(press) * (g.edge * 0.865 + g.relief * g.v * CGFloat(level) * 0.315)
                 + CGFloat(lit * q) * g.edge * 0.62
 
-            let margin = max(1.2, g.u * 0.036)
-            var painted = r.insetBy(dx: -margin, dy: -margin)
-            if g.relief > 0 {
-                let z = g.rise(c, level) / (1 - g.transform.b * g.transform.c)
-                painted = painted.union(painted.offsetBy(dx: -g.transform.c * z, dy: z))
-            }
-            if !painted.intersects(localDirty) { continue }
+            let faceBounds = g.faceBounds(r)
+            let projected = g.capBounds(faceBounds, c, level)
+            if !projected.intersects(dirtyRect) { continue }
+            let raster = stable ? KeyRaster(canvas, projected, dirtyRect, scale) : nil
+            let ctx = raster?.context ?? canvas
+            if raster != nil { ctx.concatenate(g.transform) }
+            defer { raster?.commit() }
 
             ctx.saveGState()
             if c.row == 7 && extent < 1 {
@@ -949,8 +990,11 @@ final class KeyboardNSView: MonochromeLayerView {
             tone = mix(
                 max(27, min(240, tone + (tone > 135 ? 4 : 10) * lit + press * (tone > 148 ? -18 : 19))), 31, faded)
 
+            if g.relief > 0 { drawWall(ctx, g, c, r, tone, level) }
+            // A dirty region can intersect just the exposed side of a raised key.
+            guard faceBounds.intersects(dirtyRect) else { ctx.restoreGState(); continue }
             let face = g.cgPath(c, r)
-            drawCap(ctx, g, c, r, face, tone, max(lit, press), level, keys.pc)
+            drawCap(ctx, g, c, r, face, tone, max(lit, press), keys.pc)
 
             if k == -1 {
                 drawSensor(ctx, r, digits)
@@ -1070,9 +1114,8 @@ final class KeyboardNSView: MonochromeLayerView {
         _ = shellGrad(0.106, 0.221, KeyboardGradients.caseWell)
     }
 
-    private func drawCap(
-        _ ctx: CGContext, _ g: Projection, _ cap: Cap, _ r: CGRect, _ face: CGPath,
-        _ tone: Double, _ emph: Double, _ level: Double, _ pc: Bool
+    private func drawWall(
+        _ ctx: CGContext, _ g: Projection, _ cap: Cap, _ r: CGRect, _ tone: Double, _ level: Double
     ) {
         let u = g.u
         let depth = g.rise(cap, level) / (1 - g.transform.b * g.transform.c) - g.edge
@@ -1107,7 +1150,13 @@ final class KeyboardNSView: MonochromeLayerView {
                         width: r.width - u * 0.158, height: min(1.45, pitch * 0.235)))
             }
         }
+    }
 
+    private func drawCap(
+        _ ctx: CGContext, _ g: Projection, _ cap: Cap, _ r: CGRect, _ face: CGPath,
+        _ tone: Double, _ emph: Double, _ pc: Bool
+    ) {
+        let u = g.u
         ctx.saveGState()
         ctx.translateBy(x: 0, y: u * 0.0075)
         ctx.addPath(face)

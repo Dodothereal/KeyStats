@@ -359,14 +359,14 @@ final class ActivityNSView: MonochromeLayerView {
         let columns = matrix ? 24 : plot.count
         let step = w / Double(columns)
         let scaleCeil = ceiling(bars)
-        let former = ceiling(oldBars)
+        let former = stepTime < 1 ? ceiling(oldBars) : scaleCeil
         let previousCols = oldMatrix ? 24 : max(1, oldBars.count)
         let previousStep = w / Double(previousCols)
         let previousWidth = max(1, previousStep - min(4, previousStep * 0.27))
         let previousMatrixHeight = h / 7
 
         if matrix {
-            for i in 0..<7 {
+            for i in 0..<7 where dirtyRect.minX < 36 {
                 PlyArt.drawText(
                     Plot.weekdays[i], in: ctx, at: CGPoint(x: 32, y: 6 + h * (Double(i) + 0.5) / 7),
                     anchor: .trailing, size: 11, color: softCG)
@@ -384,7 +384,7 @@ final class ActivityNSView: MonochromeLayerView {
             ctx.strokePath()
             ctx.restoreGState()
 
-            for i in 0...2 where peak > 0 || i == 0 {
+            for i in 0...2 where dirtyRect.minX < 36 && (peak > 0 || i == 0) {
                 let y = 6 + h * Double(2 - i) / 2
                 let level = scaleCeil * Double(i) / 2
                 let text =
@@ -402,6 +402,9 @@ final class ActivityNSView: MonochromeLayerView {
         for i in 0..<barCount {
             let n = bars[i]
             let x = 39 + Double(i % columns) * step
+            // Bars may cross column boundaries while changing graph type.
+            // At rest the live update can skip all unrelated columns.
+            if stepTime >= 1 && (x + step + 1 <= dirtyRect.minX || x - 1 >= dirtyRect.maxX) { continue }
             let intense = Double(n) / scaleCeil
             let selected = brush?.contains(i) ?? true
             let shade: Double
@@ -447,8 +450,9 @@ final class ActivityNSView: MonochromeLayerView {
             }
         }
 
+        let drawsLabels = dirtyRect.maxY >= h + 9
         if graph != .activity || plot.days == 1 {
-            for i in stride(from: 0, to: 24, by: 3) {
+            for i in stride(from: 0, to: 24, by: 3) where drawsLabels {
                 let label = i < 10 ? "0\(i):00" : "\(i):00"
                 PlyArt.drawText(
                     label, in: ctx, at: CGPoint(x: 39 + (Double(i) + 0.5) * step, y: h + 23),
@@ -463,6 +467,7 @@ final class ActivityNSView: MonochromeLayerView {
                     ctx.setFillColor(divColor)
                     ctx.fill(CGRect(x: x, y: 6, width: 0.65, height: h))
                 }
+                guard drawsLabels else { continue }
                 let text = Clock.label(plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d")
                 PlyArt.drawText(
                     text, in: ctx, at: CGPoint(x: min(w + 14, x + Double(every) * step / 2), y: h + 23),
@@ -565,6 +570,9 @@ private enum FingerGeometry {
     }
 
     static let strokes: [[Polyline]] = (0..<10).map { i in [0.88, 0.525, 0.17].map { buildTrace(i, $0) } }
+    static let strokeBounds = strokes.map { paths in
+        paths.reduce(CGRect.null) { $0.union($1.path.boundingBox) }.insetBy(dx: -1, dy: -1)
+    }
     static let hitPaths: [CGPath] = (0..<10).map { i in
         let poly = buildTrace(i, 1.0)
         let m = CGMutablePath()
@@ -656,10 +664,7 @@ final class HandBalanceNSView: MonochromeLayerView {
     override func accessibilityLabel() -> String? { "Estimated hand and finger use" }
     override func accessibilityChildren() -> [Any]? {
         guard window != nil else { return [] }
-        let hr = handsRect()
-        let scale = min(hr.width / 315, hr.height / 181)
-        let transform = CGAffineTransform(translationX: hr.midX - 154.5 * scale, y: hr.midY - 87 * scale)
-            .scaledBy(x: scale, y: scale)
+        let transform = fingerTransform(handsRect())
         let total = fingers.reduce(0, +)
         var actions: [CanvasAction] = []
         func add(_ name: String, _ amount: Int, _ frame: CGRect) {
@@ -677,10 +682,9 @@ final class HandBalanceNSView: MonochromeLayerView {
     }
 
     private func hitFinger(_ p: CGPoint) -> Int? {
-        let hr = handsRect()
-        let s = min(hr.width / 315, hr.height / 181)
-        guard s > 0 else { return nil }
-        let q = CGPoint(x: (p.x - hr.midX) / s + 154.5, y: (p.y - hr.midY) / s + 87)
+        let transform = fingerTransform(handsRect())
+        guard transform.a > 0 else { return nil }
+        let q = p.applying(transform.inverted())
         for i in 0..<10 where FingerGeometry.hitPaths[i].contains(q) { return i }
         return nil
     }
@@ -778,13 +782,20 @@ final class HandBalanceNSView: MonochromeLayerView {
                 animStart = CACurrentMediaTime()
                 animating = true
                 startDisplayLink()
+                markFullRedraw()
             } else {
-                if !reduced && liveTick { dissolveChanges(over: 0.4) }
+                let partial = liveTick && !animating && !forceRedraw && hoveredFinger == nil
                 oldFingers = newFingers
                 animating = false
                 stopDisplayLink()
+                if partial && sideLabels(prev) == sideLabels(newFingers) {
+                    guard maxDelta != 0 || leftBefore != leftAfter else { return }
+                    invalidateContours(from: prev)
+                } else {
+                    markFullRedraw()
+                }
+                if !reduced && liveTick { dissolveChanges(over: 0.4) }
             }
-            markFullRedraw()
         } else if forceRedraw {
             markFullRedraw()
         }
@@ -817,20 +828,51 @@ final class HandBalanceNSView: MonochromeLayerView {
         }
     }
 
+    private func fingerTransform(_ rect: CGRect) -> CGAffineTransform {
+        let scale = min(rect.width / 315, rect.height / 181)
+        return CGAffineTransform(translationX: rect.midX - 154.5 * scale, y: rect.midY - 87 * scale)
+            .scaledBy(x: scale, y: scale)
+    }
+
+    private func sideLabels(_ counts: [Int]) -> (String, String) {
+        let total = counts.reduce(0, +)
+        let left = counts.prefix(5).reduce(0, +)
+        return (share(left, total), share(total - left, total))
+    }
+
+    private func invalidateContours(from previous: [Int]) {
+        guard bounds.width >= 180, bounds.height >= 80 else { markFullRedraw(); return }
+        let oldHigh = Double(max(1, previous.max() ?? 0))
+        let high = Double(max(1, fingers.max() ?? 0))
+        // Neighboring finger paths overlap. Keep the clip in the gap between
+        // the two hands to preserve their antialiasing and painting order.
+        for start in [0, 5] where (start..<(start + 5)).contains(where: {
+            Double(previous[$0]) / oldHigh != Double(fingers[$0]) / high
+        }) {
+            markDirty(CGRect(x: start == 0 ? 0 : bounds.midX, y: 0,
+                            width: bounds.midX, height: bounds.height - 14))
+        }
+        if leftFraction(previous) != leftFraction(fingers) {
+            markDirty(CGRect(x: 0, y: bounds.height - 6, width: bounds.width, height: 6))
+        }
+    }
+
     @objc private func onDisplayLink(_ link: CADisplayLink) {
         if CACurrentMediaTime() - animStart >= 0.4 {
             animating = false
             oldFingers = fingers
             stopDisplayLink()
+            markFullRedraw()
+        } else {
+            // Labels are already current during the animation.
+            invalidateContours(from: oldFingers)
         }
-        markFullRedraw()
         renderNowIfNeeded()
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
         guard fingers.count == 10, bounds.width > 20, bounds.height > 20 else { return }
         let total = fingers.reduce(0, +)
-        let left = fingers.prefix(5).reduce(0, +)
         let tick = (!reduced && animating) ? settle(unit((CACurrentMediaTime() - animStart) / 0.4)) : 1.0
         let split = mix(leftFraction(oldFingers), leftFraction(fingers), tick)
 
@@ -839,28 +881,28 @@ final class HandBalanceNSView: MonochromeLayerView {
         let fg = PlyArt.grayCG(234)
         let softCG = PlyArt.grayCG(167)
 
-        // Left percentage
-        PlyArt.drawText(
-            share(left, total), in: ctx, at: CGPoint(x: 0, y: midY - 8), anchor: .leading,
-            size: 19, weight: .medium, tracking: -0.55, color: fg)
-        PlyArt.drawText(
-            "Left", in: ctx, at: CGPoint(x: 0, y: midY + 11), anchor: .leading,
-            size: 12, color: softCG)
-
-        // Right percentage
-        PlyArt.drawText(
-            share(total - left, total), in: ctx, at: CGPoint(x: bounds.width, y: midY - 8), anchor: .trailing,
-            size: 19, weight: .medium, tracking: -0.55, color: fg)
-        PlyArt.drawText(
-            "Right", in: ctx, at: CGPoint(x: bounds.width, y: midY + 11), anchor: .trailing,
-            size: 12, color: softCG)
+        if dirtyRect.minY < midY + 28 && dirtyRect.maxY > midY - 28 {
+            let (left, right) = sideLabels(fingers)
+            PlyArt.drawText(
+                left, in: ctx, at: CGPoint(x: 0, y: midY - 8), anchor: .leading,
+                size: 19, weight: .medium, tracking: -0.55, color: fg)
+            PlyArt.drawText(
+                "Left", in: ctx, at: CGPoint(x: 0, y: midY + 11), anchor: .leading,
+                size: 12, color: softCG)
+            PlyArt.drawText(
+                right, in: ctx, at: CGPoint(x: bounds.width, y: midY - 8), anchor: .trailing,
+                size: 19, weight: .medium, tracking: -0.55, color: fg)
+            PlyArt.drawText(
+                "Right", in: ctx, at: CGPoint(x: bounds.width, y: midY + 11), anchor: .trailing,
+                size: 12, color: softCG)
+        }
 
         // 10-finger contour drawing
-        let s = min(hr.width / 315, hr.height / 181)
-        if s > 0 {
+        let transform = fingerTransform(hr)
+        if transform.a > 0 && hr.insetBy(dx: -1, dy: -1).intersects(dirtyRect) {
+            let local = dirtyRect.applying(transform.inverted())
             ctx.saveGState()
-            ctx.translateBy(x: hr.midX - 154.5 * s, y: hr.midY - 87 * s)
-            ctx.scaleBy(x: s, y: s)
+            ctx.concatenate(transform)
             ctx.setLineWidth(1.96)
             ctx.setLineCap(.butt)
 
@@ -870,7 +912,7 @@ final class HandBalanceNSView: MonochromeLayerView {
             let litBaseStroke = PlyArt.grayCG(220)
             let litFillStroke = PlyArt.grayCG(255)
 
-            for i in 0..<10 {
+            for i in 0..<10 where FingerGeometry.strokeBounds[i].intersects(local) {
                 let prior = oldFingers.indices.contains(i) ? Double(oldFingers[i]) / oldHigh : 0.0
                 let progress = pow(mix(prior, Double(fingers[i]) / high, tick), 0.72)
                 let part = progress == 0 ? 0.0 : 0.04 + 0.39 * progress

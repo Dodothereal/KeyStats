@@ -101,9 +101,61 @@ private func testKeyboard(_ scale: CGFloat) {
                     feed.pushReport(report(), liveTick: true)
                     checkIncremental(view, scale, "key \(key) " + label)
                 }
+                // Include overlaps at the numpad boundary, the ISO return
+                // key, wide modifiers, split arrows and changing maxima.
+                for (i, key) in [36, 76, 82, 65, 56, 49, 126, 125, 53, 38].enumerated() {
+                    row[key, default: Counts()].presses += (i + 1) * 157
+                    feed.pushReport(report(), liveTick: true)
+                    checkIncremental(view, scale, "overlap \(key) " + label)
+                }
                 // A scale-only move must redraw even with unchanged geometry.
                 checkIncremental(view, scale == 1 ? 2 : 1, "migration " + label)
             }
+        }
+    }
+}
+
+@MainActor
+private func testShortcutPaths(_ scale: CGFloat) {
+    for pc in [false, true] {
+        let board = Board.cached(.us, pc: pc)
+        let feed = LiveFeed()
+        let view = KeyboardNSView(frame: CGRect(x: 0, y: 0, width: 895, height: 397))
+        let chord = (15 << 7) | 8
+        var row: Bucket = [chord: Counts(presses: 120), 8: Counts(presses: 150),
+                           (8 << 7) | 38: Counts(presses: 78), 38: Counts(presses: 95)]
+        func report() -> Report {
+            Report([480000: row], board: board, start: 20000, end: 20000,
+                   metric: .shortcuts, graph: .hours, key: nil, brush: nil)
+        }
+        feed.currentReport = report()
+        view.configure(liveFeed: feed, board: board, pad: false, numeric: false, metric: .shortcuts,
+                       hover: nil, selected: chord, targetTilt: 0, group: "All",
+                       pulseEnabled: true, reduced: false, initial: true)
+        let first = pixels(view, scale)
+        // Comparing against a fresh view also detects a stale trace that
+        // a full redraw using the same cached background would reproduce.
+        var previous = first
+        for selected in [(8 << 7) | 38, 61, 58, 2, chord] {
+            func choose(_ target: KeyboardNSView) -> [UInt8] {
+                target.configure(liveFeed: feed, board: board, pad: false, numeric: false, metric: .shortcuts,
+                                 hover: nil, selected: selected, targetTilt: 0, group: "All",
+                                 pulseEnabled: true, reduced: false, initial: true)
+                return pixels(target, scale)
+            }
+            let updated = choose(view)
+            precondition(updated == choose(KeyboardNSView(frame: view.frame)), "Stale shortcut route")
+            precondition(updated != previous, "Changing the shortcut must update the keyboard")
+            previous = updated
+        }
+        precondition(previous == first, "Restoring the shortcut must restore the keyboard")
+        for key in [8, 38, 8, 38] {
+            row[key]!.presses += 1
+            row[key == 8 ? chord : (8 << 7) | key]!.presses += 1
+            feed.pushReport(report(), liveTick: true)
+            checkIncremental(view, scale, "pressed shortcut \(key) pc=\(pc)")
+            view.markDirty(CGRect(x: 227.2, y: 50, width: 98, height: 305))
+            checkIncremental(view, scale, "four-modifier trace pc=\(pc)")
         }
     }
 }
@@ -142,6 +194,22 @@ private func testCharts(_ scale: CGFloat) {
     report.fingers[4] += 1
     feed.pushReport(report, liveTick: true)
     checkIncremental(hand, scale, "hand")
+    for counts in [Array(repeating: 0, count: 10), [1,0,0,0,0,0,0,0,0,1],
+                   [0,1,1,0,0,0,0,1,1,0], [1,0,0,0,0,0,0,0,0,3025]] {
+        report.fingers = counts
+        feed.pushReport(report, liveTick: true)
+        checkIncremental(hand, scale, "hand split")
+    }
+    // Keep the side percentages and maximum steady while one contour
+    // grows at a time, then change the maximum on the last update.
+    report.fingers = [0,0,0,0,30000,0,0,0,0,30000]
+    feed.pushReport(report, liveTick: true)
+    checkIncremental(hand, scale, "balanced hands")
+    for i in [0, 1, 2, 3, 5, 6, 7, 8, 4, 9] {
+        report.fingers[i] += 3
+        feed.pushReport(report, liveTick: true)
+        checkIncremental(hand, scale, "finger \(i)")
+    }
 }
 
 @MainActor
@@ -196,6 +264,7 @@ enum RenderingTests {
         try testLegends()
         for scale: CGFloat in [1, 2] {
             testKeyboard(scale)
+            testShortcutPaths(scale)
             testCharts(scale)
             testRanking(scale)
             testSpeed(scale)
