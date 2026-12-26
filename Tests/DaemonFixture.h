@@ -31,4 +31,8 @@
 - (pid_t)child { return _childPid; }
 - (BOOL)closing { return _childClosing; }
 - (sqlite3 *)database { return _db; }
+- (void)markPendingOpenUpdates:(BOOL)open statusChanged:(BOOL)changed {
+    _pendingOpenUpdates = open;
+    _pendingUpdateStatusChanged = changed;
+}
 @end

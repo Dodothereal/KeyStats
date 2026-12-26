@@ -95,6 +95,9 @@ func integrationTests(directory: URL) throws {
     let repeated = Clock.hour(Date(timeIntervalSince1970: 1729990800), zone: TimeZone(identifier: "Europe/Berlin")!)
     precondition(dst.liveHours[repeated]?[2]?.presses == 2 && dst.pace[repeated]?.active == 2)
 
+    let updateFlags = try decode("update-flags.kss")[0]
+    precondition(updateFlags.openUpdates && updateFlags.updateStatusChanged)
+
     tracker.apply(try decode("negative.kss")[0])
     precondition(tracker.speedState.total(endingAt: 1) == 2)
     tracker.apply(try decode("backward.kss")[0])

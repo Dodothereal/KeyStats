@@ -179,6 +179,7 @@ import Foundation
 
         checkDailyActivity()
         try integrationTests(directory: URL(fileURLWithPath: CommandLine.arguments[1]))
+        try updaterTests(directory: URL(fileURLWithPath: CommandLine.arguments[1]))
         print("PASS. Reports and storage. 1,000,000 Swift reference updates in \(elapsed).")
     }
 }

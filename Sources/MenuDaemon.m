@@ -24,11 +24,13 @@ extern char **environ;
 static const size_t kMaxPayload = 4 * 1024 * 1024;
 static const uint32_t kSnapshotMagic = 0x3153534Bu; // "KSS1"
 enum {
-    kFlagListening     = 1u << 0,
-    kFlagPaused        = 1u << 1,
-    kFlagReset         = 1u << 2,
-    kFlagFullLiveHours = 1u << 3,
-    kFlagTimeChanged   = 1u << 4,
+    kFlagListening           = 1u << 0,
+    kFlagPaused              = 1u << 1,
+    kFlagReset               = 1u << 2,
+    kFlagFullLiveHours       = 1u << 3,
+    kFlagTimeChanged         = 1u << 4,
+    kFlagOpenUpdates         = 1u << 5,
+    kFlagUpdateStatusChanged = 1u << 6,
 };
 
 typedef struct {
@@ -375,6 +377,14 @@ static void release_allocator_memory(void) {
     BOOL _pendingPubReset;
     BOOL _pendingPubFull;
     BOOL _pendingPubTimeChanged;
+
+    // Auto-update scheduler (delegates network/apply to short-lived KeyStatsUpdater helper)
+    dispatch_source_t _updateTimer;
+    pid_t _updaterPid;
+    dispatch_source_t _updaterProcSource;
+    NSString *_availableUpdateVersion;
+    BOOL _pendingOpenUpdates;
+    BOOL _pendingUpdateStatusChanged;
 }
 
 static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -394,6 +404,7 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     _writeFd = -1;
     _readFd = -1;
     _childPid = -1;
+    _updaterPid = -1;
     _hourStartSec = 0;
     _hourEndSec = 0;
     _wallHour = wall_hour_for_sec(time(NULL), &_hourStartSec, &_hourEndSec);
@@ -412,6 +423,7 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     [self detachTap];
     [self cancelSaveTimer];
     [self cancelRefreshTimer];
+    [self cancelUpdateScheduler];
     [self teardownPipeSources];
     [self closeDatabase];
     bucket_free(&_pendingMain);
@@ -1058,12 +1070,16 @@ static void append_pace(ByteBuf *buf, const HourBucket *bucket) {
     buf_u32(&buf, kSnapshotMagic);
     buf_u32(&buf, 0);
 
+    BOOL consumedOpenUpdates = _pendingOpenUpdates;
+    BOOL consumedUpdateStatus = _pendingUpdateStatusChanged;
     uint8_t flags = 0;
     if (_listening) flags |= kFlagListening;
     if (_paused) flags |= kFlagPaused;
     if (reset) flags |= kFlagReset;
     if (full && ready) flags |= kFlagFullLiveHours;
     if (ready && (timeChanged || _reloadHistory)) flags |= kFlagTimeChanged;
+    if (consumedOpenUpdates) flags |= kFlagOpenUpdates;
+    if (consumedUpdateStatus) flags |= kFlagUpdateStatusChanged;
     buf_u8(&buf, flags);
 
     // Compact 60s speed window (only non-zero recent seconds).
@@ -1162,6 +1178,8 @@ static void append_pace(ByteBuf *buf, const HourBucket *bucket) {
         _dirtyChordCount = 0;
     }
     if (consumedProblem) _problem = nil;
+    if (consumedOpenUpdates) _pendingOpenUpdates = NO;
+    if (consumedUpdateStatus) _pendingUpdateStatusChanged = NO;
     *outBuf = buf;
 }
 
@@ -1611,10 +1629,233 @@ static BOOL reap_child(pid_t pid, int options) {
     [self publishWithReset:NO full:YES timeChanged:NO];
 }
 
+#pragma mark - Auto-Update Scheduling (Out-of-Process Helper)
+
+static BOOL parse_semver_parts(NSString *raw, int parts[4], BOOL *hasPre) {
+    if (![raw isKindOfClass:[NSString class]]) return NO;
+    NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) return NO;
+    if ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) s = [s substringFromIndex:1];
+    NSRange plus = [s rangeOfString:@"+"];
+    if (plus.location != NSNotFound) s = [s substringToIndex:plus.location];
+    NSRange dash = [s rangeOfString:@"-"];
+    *hasPre = (dash.location != NSNotFound);
+    if (dash.location != NSNotFound) s = [s substringToIndex:dash.location];
+    NSArray<NSString *> *items = [s componentsSeparatedByString:@"."];
+    if (items.count < 1 || items.count > 4) return NO;
+    for (int i = 0; i < 4; i++) parts[i] = 0;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSString *piece = items[i];
+        if (piece.length == 0) return NO;
+        const char *c = piece.UTF8String;
+        if (!c || !*c) return NO;
+        int val = 0;
+        for (const char *p = c; *p; p++) {
+            if (*p < '0' || *p > '9') return NO;
+            if (val > 100000000) return NO;
+            val = val * 10 + (*p - '0');
+        }
+        parts[i] = val;
+    }
+    return YES;
+}
+
+static int compare_semver_strings(NSString *a, NSString *b) {
+    int pa[4], pb[4];
+    BOOL preA = NO, preB = NO;
+    if (!parse_semver_parts(a, pa, &preA) || !parse_semver_parts(b, pb, &preB)) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (pa[i] != pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    if (preA != preB) return preA ? -1 : 1;
+    return 0;
+}
+
+- (NSString *)updatesDirectoryPath {
+    const char *override = getenv("KEYSTATS_UPDATE_DIR");
+    if (override && override[0] != '\0') {
+        return [NSString stringWithUTF8String:override];
+    }
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+    return [[base stringByAppendingPathComponent:@"Key Stats"] stringByAppendingPathComponent:@"Updates"];
+}
+
+- (NSDictionary *)readUpdateJSONFile:(NSString *)filename {
+    NSString *path = [[self updatesDirectoryPath] stringByAppendingPathComponent:filename];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+}
+
+- (NSString *)readAvailableUpdateVersion {
+    NSDictionary *state = [self readUpdateJSONFile:@"state.json"];
+    NSDictionary *release = [state[@"latestRelease"] isKindOfClass:[NSDictionary class]] ? state[@"latestRelease"] : nil;
+    NSString *latest = [release[@"version"] isKindOfClass:[NSString class]] ? release[@"version"] : nil;
+    if (latest.length == 0) return nil;
+
+    NSString *installed = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![installed isKindOfClass:[NSString class]] || installed.length == 0) return nil;
+    if (compare_semver_strings(latest, installed) <= 0) return nil;
+
+    NSDictionary *config = [self readUpdateJSONFile:@"config.json"];
+    NSString *skipped = [config[@"skippedVersion"] isKindOfClass:[NSString class]] ? config[@"skippedVersion"] : nil;
+    if (skipped.length > 0 && compare_semver_strings(latest, skipped) == 0) return nil;
+    return latest;
+}
+
+- (BOOL)shouldRunAutoUpdateScheduler {
+#ifdef KEYSTATS_DAEMON_TESTING
+    return NO;
+#else
+    if (getenv("KS_FIXTURE_DIR") != NULL) return NO;
+    if (getenv("KEYSTATS_UPDATE_ALLOW_NONPROD") != NULL) return YES;
+    NSString *bid = [NSBundle mainBundle].bundleIdentifier;
+    return [bid isEqualToString:@"app.devved.keystats"];
+#endif
+}
+
+- (void)cancelUpdateScheduler {
+    if (_updateTimer) {
+        dispatch_source_cancel(_updateTimer);
+        _updateTimer = nil;
+    }
+    if (_updaterProcSource) {
+        dispatch_source_cancel(_updaterProcSource);
+        _updaterProcSource = nil;
+    }
+}
+
+- (void)startUpdateScheduler {
+    if (![self shouldRunAutoUpdateScheduler]) return;
+    if (_updateTimer) return;
+
+    int64_t initialDelay = 60;
+    const char *delayEnv = getenv("KEYSTATS_UPDATE_INITIAL_DELAY");
+    if (delayEnv && delayEnv[0] != '\0') {
+        long parsed = strtol(delayEnv, NULL, 10);
+        if (parsed >= 0 && parsed <= 86400) initialDelay = (int64_t)parsed;
+    }
+    int64_t pollInterval = 6 * 3600;
+    const char *pollEnv = getenv("KEYSTATS_UPDATE_POLL_INTERVAL");
+    if (pollEnv && pollEnv[0] != '\0') {
+        long parsed = strtol(pollEnv, NULL, 10);
+        if (parsed >= 1 && parsed <= 86400 * 7) pollInterval = (int64_t)parsed;
+    }
+    uint64_t initialLeeway = (initialDelay <= 10) ? (100ULL * NSEC_PER_MSEC) : (10ULL * NSEC_PER_SEC);
+    uint64_t pollLeeway = (pollInterval >= 600) ? (300ULL * NSEC_PER_SEC) : (1ULL * NSEC_PER_SEC);
+
+    __weak typeof(self) weakSelf = self;
+    _updateTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        _updateTimer,
+        dispatch_time(DISPATCH_TIME_NOW, initialDelay * NSEC_PER_SEC),
+        DISPATCH_TIME_FOREVER,
+        initialLeeway);
+    dispatch_source_set_event_handler(_updateTimer, ^{
+        MenuDaemon *s = weakSelf;
+        if (!s) return;
+        if (s->_updateTimer) {
+            dispatch_source_set_timer(
+                s->_updateTimer,
+                dispatch_time(DISPATCH_TIME_NOW, pollInterval * NSEC_PER_SEC),
+                (uint64_t)pollInterval * NSEC_PER_SEC,
+                pollLeeway);
+        }
+        [s runBackgroundUpdateCheck];
+    });
+    dispatch_resume(_updateTimer);
+}
+
+- (void)runBackgroundUpdateCheck {
+    if (_updaterPid > 0) return;
+
+    NSDictionary *config = [self readUpdateJSONFile:@"config.json"];
+    if ([config[@"autoCheck"] isKindOfClass:[NSNumber class]] && ![config[@"autoCheck"] boolValue]) {
+        return;
+    }
+
+    NSString *updaterPath = [[NSBundle mainBundle].bundleURL
+        URLByAppendingPathComponent:@"Contents/Helpers/KeyStatsUpdater"].path;
+    const char *execPath = updaterPath.fileSystemRepresentation;
+    if (!execPath || access(execPath, X_OK) != 0) return;
+
+    NSString *bundlePath = [NSBundle mainBundle].bundleURL.path;
+    NSString *pidStr = [NSString stringWithFormat:@"%d", (int)getpid()];
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) return;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return;
+    }
+
+    int setupRC = 0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    setupRC |= posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+    int devNull = open("/dev/null", O_RDWR);
+    if (devNull >= 0) {
+        setupRC |= posix_spawn_file_actions_adddup2(&actions, devNull, STDIN_FILENO);
+        setupRC |= posix_spawn_file_actions_adddup2(&actions, devNull, STDOUT_FILENO);
+        setupRC |= posix_spawn_file_actions_adddup2(&actions, devNull, STDERR_FILENO);
+        if (devNull > STDERR_FILENO) setupRC |= posix_spawn_file_actions_addclose(&actions, devNull);
+    }
+
+    char *argv[9];
+    int argc = 0;
+    argv[argc++] = (char *)execPath;
+    argv[argc++] = (char *)"--background-check";
+    argv[argc++] = (char *)"--app";
+    argv[argc++] = (char *)bundlePath.fileSystemRepresentation;
+    argv[argc++] = (char *)"--daemon-pid";
+    argv[argc++] = (char *)pidStr.UTF8String;
+    if (_viewing) argv[argc++] = (char *)"--dashboard-open";
+    argv[argc] = NULL;
+
+    pid_t pid = -1;
+    int rc = (setupRC == 0) ? posix_spawn(&pid, execPath, &actions, &attr, argv, environ) : setupRC;
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (devNull >= 0) close(devNull);
+    if (rc != 0 || pid <= 0) return;
+
+    _updaterPid = pid;
+    __weak typeof(self) weakSelf = self;
+    _updaterProcSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_updaterProcSource, ^{
+        MenuDaemon *s = weakSelf;
+        if (!s || s->_updaterPid != pid) return;
+        int status = 0;
+        pid_t w;
+        do { w = waitpid(pid, &status, 0); } while (w == -1 && errno == EINTR);
+        s->_updaterPid = -1;
+        if (s->_updaterProcSource) {
+            dispatch_source_cancel(s->_updaterProcSource);
+            s->_updaterProcSource = nil;
+        }
+        s->_availableUpdateVersion = [s readAvailableUpdateVersion];
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 42 && !s->_viewing) {
+            // Detached updater has staged a compatible release and is waiting for a clean quit.
+            [NSApp terminate:nil];
+            return;
+        }
+        if (s->_viewing) {
+            s->_pendingUpdateStatusChanged = YES;
+            [s publishWithReset:NO full:NO timeChanged:NO];
+        }
+        release_allocator_memory();
+    });
+    dispatch_resume(_updaterProcSource);
+}
+
 #pragma mark - AppKit Menu & Notifications
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    _availableUpdateVersion = [self readAvailableUpdateVersion];
     NSMenuItem *status = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Key Stats · %@", [self statusText]]
                                                     action:nil
                                              keyEquivalent:@""];
@@ -1643,6 +1884,16 @@ static BOOL reap_child(pid_t pid, int options) {
     }
 
     [menu addItem:[NSMenuItem separatorItem]];
+    NSString *updateTitle = _availableUpdateVersion.length > 0
+        ? [NSString stringWithFormat:@"Update Available (v%@)…", _availableUpdateVersion]
+        : @"Check for Updates…";
+    NSMenuItem *updateItem = [[NSMenuItem alloc] initWithTitle:updateTitle
+                                                        action:@selector(menuCheckUpdates:)
+                                                 keyEquivalent:@""];
+    updateItem.target = self;
+    [menu addItem:updateItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit Key Stats"
                                                   action:@selector(menuQuit:)
                                            keyEquivalent:@"q"];
@@ -1651,6 +1902,16 @@ static BOOL reap_child(pid_t pid, int options) {
 }
 
 - (void)menuOpen:(id)sender { (void)sender; [self openDashboard]; }
+- (void)menuCheckUpdates:(id)sender {
+    (void)sender;
+    _pendingOpenUpdates = YES;
+    if (_viewing && !_childClosing && _writeFd >= 0) {
+        [self openDashboard];
+        [self publishWithReset:NO full:NO timeChanged:NO];
+    } else {
+        [self openDashboard];
+    }
+}
 - (void)menuToggle:(id)sender {
     (void)sender;
     [self toggleTracking];
@@ -1716,6 +1977,7 @@ static BOOL reap_child(pid_t pid, int options) {
     [self detachTap];
     [self cancelSaveTimer];
     [self cancelRefreshTimer];
+    [self cancelUpdateScheduler];
     [self flush];
     [self cancelSaveTimer];
     [self teardownPipeSources];
@@ -1750,6 +2012,7 @@ static BOOL reap_child(pid_t pid, int options) {
 
     [self recheck];
     if (!_hasBackgroundArg) [self openDashboard];
+    [self startUpdateScheduler];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         release_allocator_memory();

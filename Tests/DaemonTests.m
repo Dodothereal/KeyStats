@@ -341,6 +341,27 @@ static void clocks(void) {
     tzset();
 }
 
+static void updateFlagsAndSemver(void) {
+    assert(compare_semver_strings(@"v1.2.0", @"1.1.1") > 0);
+    assert(compare_semver_strings(@"1.10.0", @"1.2.0") > 0);
+    assert(compare_semver_strings(@"1.2", @"1.2.0") == 0);
+    assert(compare_semver_strings(@"1.2.0", @"1.2.0-rc.1") > 0);
+    assert(compare_semver_strings(@"1.1.1", @"1.1.1") == 0);
+    assert(compare_semver_strings(@"1.1.0", @"1.1.1") < 0);
+
+    MenuDaemon *d = fixture(@"updates.sqlite", YES);
+    [d markPendingOpenUpdates:YES statusChanged:YES];
+    NSData *first = [d frameAt:S full:NO];
+    const uint8_t *bytes = (const uint8_t *)first.bytes;
+    assert((bytes[8] & kFlagOpenUpdates) && (bytes[8] & kFlagUpdateStatusChanged));
+    save(first, @"update-flags.kss");
+
+    // Both update flags are one-shot and clear once encoded.
+    NSData *second = [d frameAt:S full:NO];
+    const uint8_t *bytes2 = (const uint8_t *)second.bytes;
+    assert(!(bytes2[8] & kFlagOpenUpdates) && !(bytes2[8] & kFlagUpdateStatusChanged));
+}
+
 static void childLifecycle(const char *executable) {
     MenuDaemon *d = fixture(@"lifecycle.sqlite", NO);
     for (int i = 0; i < 5; i++) {
@@ -420,6 +441,7 @@ int main(int argc, const char **argv) {
         modifierEvents();
         sleepAndTravel();
         clocks();
+        updateFlagsAndSemver();
         childLifecycle(argv[0]);
         lockedStartup();
         idleRetry();

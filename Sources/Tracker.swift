@@ -99,6 +99,15 @@ final class Tracker {
 
     var onLiveUpdate: ((LiveUpdate) -> Void)?
     var onStateChange: (() -> Void)?
+    var onOpenUpdates: (() -> Void)?
+    var onUpdateStatusChanged: (() -> Void)?
+    private(set) var pendingOpenUpdates = false
+
+    func consumePendingOpenUpdates() -> Bool {
+        let wasPending = pendingOpenUpdates
+        pendingOpenUpdates = false
+        return wasPending
+    }
 
     var status: String { paused ? "Paused" : listening ? "Tracking" : "Input Monitoring needed" }
 
@@ -153,6 +162,14 @@ final class Tracker {
         }
 
         if stateChanged { onStateChange?() }
+        if value.updateStatusChanged { onUpdateStatusChanged?() }
+        if value.openUpdates {
+            if let handler = onOpenUpdates {
+                handler()
+            } else {
+                pendingOpenUpdates = true
+            }
+        }
         if value.timeChanged { scheduleDay() }
         if value.reset || !value.liveHours.isEmpty || !value.pace.isEmpty || value.fullLiveHours || value.timeChanged {
             onLiveUpdate?(

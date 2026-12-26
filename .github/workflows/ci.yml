@@ -20,12 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check shell scripts and benchmark entry point
+      - name: Check shell scripts and helper scripts
         run: |
           for s in ./*.sh; do
             bash -n "$s"
           done
           python3 -B Tools/benchmark.py --help
+          python3 -B -m py_compile Tests/updater_e2e.py
 
       - name: Run unit and synthetic tests
         run: ./test.sh

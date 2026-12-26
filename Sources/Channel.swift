@@ -11,11 +11,41 @@ struct Snapshot {
     let reset: Bool
     let fullLiveHours: Bool
     let timeChanged: Bool
+    let openUpdates: Bool
+    let updateStatusChanged: Bool
     let speedAnchorSec: Int
     let speedEntries: [(offset: Int, count: Int)]
     let pace: [Int: Pace]
     let liveHours: Hours
     let problem: String?
+
+    init(
+        listening: Bool,
+        paused: Bool,
+        reset: Bool,
+        fullLiveHours: Bool,
+        timeChanged: Bool,
+        openUpdates: Bool = false,
+        updateStatusChanged: Bool = false,
+        speedAnchorSec: Int,
+        speedEntries: [(offset: Int, count: Int)],
+        pace: [Int: Pace],
+        liveHours: Hours,
+        problem: String?
+    ) {
+        self.listening = listening
+        self.paused = paused
+        self.reset = reset
+        self.fullLiveHours = fullLiveHours
+        self.timeChanged = timeChanged
+        self.openUpdates = openUpdates
+        self.updateStatusChanged = updateStatusChanged
+        self.speedAnchorSec = speedAnchorSec
+        self.speedEntries = speedEntries
+        self.pace = pace
+        self.liveHours = liveHours
+        self.problem = problem
+    }
 
     static func decodeBinary(_ bytes: UnsafeRawBufferPointer) -> Snapshot? {
         guard let base = bytes.baseAddress else { return nil }
@@ -33,7 +63,7 @@ struct Snapshot {
         guard let flags = read(UInt8.self),
             let anchor = read(Int64.self),
             let speedCount = read(UInt8.self),
-            flags & ~0x1f == 0, speedCount <= 60,
+            flags & ~0x7f == 0, speedCount <= 60,
             anchor >= Int64(Int32.min) * 3600, anchor <= Int64(Int32.max) * 3600
         else { return nil }
 
@@ -99,6 +129,8 @@ struct Snapshot {
             reset: (flags & 4) != 0,
             fullLiveHours: (flags & 8) != 0,
             timeChanged: (flags & 16) != 0,
+            openUpdates: (flags & 32) != 0,
+            updateStatusChanged: (flags & 64) != 0,
             speedAnchorSec: Int(anchor),
             speedEntries: speedEntries,
             pace: pace,
