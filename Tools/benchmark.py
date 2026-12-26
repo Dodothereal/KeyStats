@@ -22,6 +22,8 @@ OUT = ROOT / ".build" / "benchmark"
 BASE = "6fd871574acfe1d2227ffd9343a4776e8f91c050"
 FILES = ["Sources", "Resources", "Tools/Icon.swift", "Info.plist", "build.sh"]
 FEED = ROOT / "Tests/BenchmarkFeed.h"
+WINDOWS = ROOT / "Tests/BenchmarkWindows.swift"
+REPORT = ROOT / "Tests/BenchmarkReport.swift"
 
 
 def edit(file, old, new):
@@ -38,7 +40,37 @@ def section(file, a, b, text):
     file.write_text(contents[:i] + text + contents[j:])
 
 
-def prepare(path, variant):
+def add_sheet_driver(path, variant):
+    src = path / "Sources"
+    shutil.copy(WINDOWS, src)
+    if variant == "base":
+        edit(src / "Dashboard.swift", "        dashboard.onAppear {", """        dashboard.onAppear {
+            benchmarkWindows { sheet, open, _ in
+                switch sheet {
+                case "A": about = open
+                case "H":
+                    if open { openHistory() } else { showHistory = false }
+                case "P": testLength = open ? TestLength(id: 30) : nil
+                default: preconditionFailure()
+                }
+            }""")
+    else:
+        edit(src / "DashboardWindow.swift", "        wc.showWindow(nil)", """        wc.showWindow(nil)
+        benchmarkWindows { sheet, open, window in
+            if !open { window.endSheet(window.attachedSheet!); return }
+            switch sheet {
+            case "A": wc.presentAbout()
+            case "H": wc.showHistorySheet()
+            case "P": wc.showPracticeSheet(seconds: 30)
+            default: preconditionFailure()
+            }
+        }""")
+        edit(path / "BenchmarkFeed.h", "} else if (command == 'F') {", """} else if (command == 'O') {
+            [NSApp.delegate performSelector:@selector(openDashboard)];
+        } else if (command == 'F') {""")
+
+
+def prepare(path, variant, sheets):
     # Work from copies so the installed app and the regular build are never changed.
     if variant == "base":
         with tempfile.TemporaryFile(dir=path) as archive:
@@ -61,17 +93,7 @@ def prepare(path, variant):
     edit(path / "build.sh", "app.devved.keystats.dashboard", identity + ".dashboard")
     edit(src / "Store.swift", 'URL.applicationSupportDirectory.appendingPathComponent("Key Stats", isDirectory: true)',
          'URL(fileURLWithPath: String(cString: getenv("KS_FIXTURE_DIR")), isDirectory: true)')
-    # Record that the dashboard actually calculated the final visible total.
-    with (src / "Report.swift").open("a") as out:
-        out.write(r'''
-private let fixtureTotal = Int(String(cString: getenv("KS_FIXTURE_TOTAL")))!
-func checkFixtureTotal(_ presses: Int) {
-    if presses == fixtureTotal {
-        let path = String(cString: getenv("KS_FIXTURE_DIR")) + "/reported"
-        try! String(presses).write(toFile: path, atomically: true, encoding: .utf8)
-    }
-}
-''')
+    shutil.copy(REPORT, src)
     if variant == "base":
         edit(path / "build.sh", "swift=(xcrun swiftc", "swift=(xcrun swiftc -import-objc-header BenchmarkFeed.h")
         section(src / "Tracker.swift", "        guard db != nil, !paused, CGPreflightListenEventAccess()",
@@ -85,7 +107,7 @@ func checkFixtureTotal(_ presses: Int) {
     }
     @objc func timeChanged""")
         edit(src / "Dashboard.swift", "            brush: brush)\n    }\n    func openHistory()",
-             "            brush: brush)\n        checkFixtureTotal(report.counted.presses)\n    }\n    func openHistory()")
+             "            brush: brush)\n        checkFixtureTotal(report)\n    }\n    func openHistory()")
         edit(src / "Dashboard.swift", "@State private var stats = false",
              '@State private var stats = getenv("KS_SHOW_STATS") != nil')
         edit(src / "KeyStats.swift", "NSApp.activate(ignoringOtherApps: true)", "()")
@@ -95,7 +117,7 @@ func checkFixtureTotal(_ presses: Int) {
         edit(menu, "#import <AppKit/AppKit.h>", '#import "../BenchmarkFeed.h"')
         section(menu, "- (void)openDatabase {", "- (void)closeDatabase {", """- (void)openDatabase {
     NSString *dir = [NSString stringWithUTF8String:getenv("KS_FIXTURE_DIR")];
-    [self openDatabaseAtPath:[dir stringByAppendingPathComponent:@"Stats.sqlite"].fileSystemRepresentation];
+    [self openStorageAtPath:[dir stringByAppendingPathComponent:@"Stats.sqlite"] attempt:0];
 }
 
 """)
@@ -111,11 +133,17 @@ func checkFixtureTotal(_ presses: Int) {
         [self receiveEvent:type event:event];
     }, ^{ [self flush]; });""")
         menu.write_text(menu.read_text().replace("app.devved.keystats.dashboard", identity + ".dashboard"))
-        edit(src / "DashboardWindow.swift", "        report = nextReport\n",
-             "        report = nextReport\n        checkFixtureTotal(nextReport.counted.presses)\n")
+        edit(src / "DashboardWindow.swift", "        updateStatistics(replacing: replaceLive ? liveHour : nil)\n",
+             "        updateStatistics(replacing: replaceLive ? liveHour : nil)\n        checkFixtureTotal(nextReport)\n")
         edit(src / "DashboardWindow.swift", "        wc.showWindow(nil)",
              '        if getenv("KS_SHOW_STATS") != nil { wc.toggleStatistics() }\n        wc.showWindow(nil)')
         edit(src / "DashboardWindow.swift", "NSApp.activate(ignoringOtherApps: true)", "()")
+    dashboard = src / ("Dashboard.swift" if variant == "base" else "DashboardWindow.swift")
+    edit(dashboard, "private var mode = Mode.heat",
+         'private var mode = getenv("KS_RELIEF") != nil ? Mode.relief : '
+         'getenv("KS_CHORDS") != nil ? Mode.chords : Mode.heat')
+    if sheets:
+        add_sheet_driver(path, variant)
     for f in src.iterdir():
         if f.suffix not in (".m", ".swift"):
             continue
@@ -124,16 +152,21 @@ func checkFixtureTotal(_ presses: Int) {
     env = dict(os.environ, KEY_STATS_SIGN_ID="-", TMPDIR=str(path))
     subprocess.run(["bash", "build.sh"], cwd=path, env=env, check=True)
     executable = path / ".build/Key Stats.app/Contents/MacOS/KeyStats"
-    symbols = subprocess.check_output(["nm", "-u", executable], text=True)
+    helper = executable.parents[1] / "Helpers/Key Stats Dashboard.app/Contents/MacOS/KeyStatsDashboard"
+    symbols = subprocess.check_output(["nm", "-u", executable, helper], text=True)
     if "CGEventTapCreate" in symbols or "CGRequestListenEventAccess" in symbols:
         raise RuntimeError("Unsafe benchmark binary")
     return executable
 
 
-def build(variant):
+def build(variant, sheets=False):
     # A content key permits fast repeats while rejecting a stale benchmark binary.
     digest = hashlib.sha256(Path(__file__).read_bytes().split(b"def seed(work):")[0] + FEED.read_bytes() + BASE.encode())
-    digest.update(subprocess.check_output(["xcrun", "swiftc", "-version"], stderr=subprocess.STDOUT))
+    digest.update(REPORT.read_bytes())
+    if sheets:
+        digest.update(WINDOWS.read_bytes())
+    for compiler in ["swiftc", "clang"]:
+        digest.update(subprocess.check_output(["xcrun", compiler, "--version"], stderr=subprocess.STDOUT))
     digest.update(subprocess.check_output(["xcrun", "--show-sdk-version"]))
     if variant == "candidate":
         for name in FILES:
@@ -144,7 +177,7 @@ def build(variant):
     directory = OUT / (variant + "-" + digest.hexdigest()[:16])
     if not directory.exists():
         with tempfile.TemporaryDirectory(dir=OUT) as work:
-            prepare(Path(work), variant)
+            prepare(Path(work), variant, sheets)
             Path(work).rename(directory)
     return directory / ".build/Key Stats.app/Contents/MacOS/KeyStats"
 
@@ -189,15 +222,19 @@ def children(pid):
     return [p for p in values if p > 0]
 
 
-def sample(pids, duration):
+def sample(pids, duration, step=None):
     start = time.monotonic()
     series = []
     while True:
         series.append([usage(p) for p in pids])
         elapsed = time.monotonic() - start
-        if elapsed >= duration:
+        if step is not None and step():
             break
-        time.sleep(min(0.25, duration - elapsed))
+        if elapsed >= duration:
+            if step is not None:
+                raise TimeoutError("Timed out waiting for the benchmark to complete")
+            break
+        time.sleep(min(0.05 if step else 0.25, duration - elapsed))
     result = {}
     for label, scope in [("menu", [0]), ("dashboard", [1]), ("combined", range(len(pids)))]:
         if label == "dashboard" and len(pids) == 1:
@@ -205,6 +242,8 @@ def sample(pids, duration):
         def total(s, metric):
             return sum(s[i][metric] for i in scope)
         result[label] = {
+            "seconds": elapsed,
+            "cpu_seconds": total(series[-1], 0) - total(series[0], 0),
             "cpu_percent": 100 * (total(series[-1], 0) - total(series[0], 0)) / elapsed,
             "footprint_MiB": statistics.median(total(s, 1) for s in series),
             "rss_MiB": statistics.median(total(s, 2) for s in series),
@@ -219,16 +258,71 @@ def totals(work):
         SUM(releases),SUM(ms),SUM(CASE WHEN k>=128 THEN n ELSE 0 END) FROM sums""").fetchone()
 
 
-def run(executable, work, mode, args):
+def exercise_sheets(proc, work, pids, args, candidate):
+    # Both revisions get 500 test scores plus 500 legacy sessions. Time from
+    # the first open command to the last confirmed dismissal, including animation.
+    with open(work / "windows.in", "r+b", buffering=0) as writer, open(work / "windows.out", "r+b", buffering=0) as reader:
+        def expect(letter):
+            if not select.select([reader], [], [], 10)[0] or reader.read(1) != letter:
+                raise RuntimeError(f"Dashboard failed to acknowledge {letter!r}")
+
+        expect(b"R")
+        idle = sample(pids, args.idle)
+        commands = iter([bytes([letter]) for letter in b"AaHhPp" * args.cycles])
+        sent = None
+
+        def step():
+            nonlocal sent
+            if sent is not None:
+                if not select.select([reader], [], [], 0)[0]:
+                    return False
+                expect(sent)
+            sent = next(commands, None)
+            if sent is None:
+                return True
+            writer.write(sent)
+            return False
+
+        active = sample(pids, 30 * args.cycles, step)
+        settled = sample(pids, args.idle)
+        if candidate:
+            # Exercise the actual Command-W and Command-Q menu actions outside
+            # the measurement window. Only the test process receives commands.
+            writer.write(b"w")
+            start = time.monotonic()
+            while children(proc.pid) and time.monotonic() - start < 8:
+                time.sleep(0.05)
+            if children(proc.pid) or proc.poll() is not None:
+                raise RuntimeError("Closing the window failed to leave just the menu")
+            proc.stdin.write(b"O")
+            expect(b"R")
+            if len(children(proc.pid)) != 1 or children(proc.pid) == pids[1:]:
+                raise RuntimeError("Reopening failed to start one new dashboard")
+            writer.write(b"q")
+            if proc.wait(timeout=8) != 0:
+                raise RuntimeError("Command-Q did not quit the test app cleanly")
+        return {"idle": idle, "active": active, "settled": settled, "presentations": 3 * args.cycles}
+
+
+def run(executable, work, mode, args, candidate=False):
     opened = mode != "menu"
     count = args.active * 8
     target = seed(work) + count
     initial = totals(work)
+    if mode == "sheets":
+        for name in ("windows.in", "windows.out"):
+            os.mkfifo(work / name, 0o600)
+        # Hold the reply FIFO open through the test helper's launch.
+        reply = open(work / "windows.out", "r+b", buffering=0)
+        with sqlite3.connect(work / "Stats.sqlite") as db:
+            db.executemany("INSERT INTO runs VALUES(?,?,?,?)",
+                           [(1700000000 + i * 60, 60, i, 12) for i in range(1, 501)])
     env = dict(os.environ, HOME=str(work), CFFIXED_USER_HOME=str(work), TMPDIR=str(work),
                KS_FIXTURE_DIR=str(work), KS_FIXTURE_TOTAL=str(target), KS_FIXTURE_COUNT=str(count))
-    env.pop("KS_SHOW_STATS", None)
-    if mode == "statistics":
-        env["KS_SHOW_STATS"] = "1"
+    for test, name in [("statistics", "KS_SHOW_STATS"), ("relief", "KS_RELIEF"), ("shortcuts", "KS_CHORDS")]:
+        env.pop(name, None)
+        if mode == test:
+            env[name] = "1"
     cmd = [executable] + ([] if opened else ["--background"])
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
 
@@ -245,25 +339,44 @@ def run(executable, work, mode, args):
         pids = [proc.pid] + children(proc.pid)
         if len(pids) != 1 + int(opened):
             raise RuntimeError(f"Unexpected process tree for benchmark {pids}")
+        if mode == "sheets":
+            return exercise_sheets(proc, work, pids, args, candidate)
         idle = sample(pids, args.idle)
-        send(b"A")
-        active = sample(pids, args.active)
-        expect(b"D", 3)
-        if opened:
-            deadline = time.monotonic() + 5
-            while not (work / "reported").exists() and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if not (work / "reported").exists() or (work / "reported").read_text() != str(target):
-                raise RuntimeError(f"The dashboard did not report all {target} physical presses")
-        send(b"F")
-        expect(b"F", 5)
+        # Start the CPU counters before sending the first event. Finish only
+        # after all pairs, the final database flush and the displayed report.
+        state = "start"
+        started = None
+        marker = work / "reported"
+
+        def step():
+            nonlocal state, started
+            if state == "start":
+                started = time.monotonic()
+                send(b"A")
+                state = "typing"
+            elif state in ("typing", "saving") and select.select([proc.stdout], [], [], 0)[0]:
+                if state == "typing":
+                    expect(b"D", 0)
+                    send(b"F")
+                    state = "saving"
+                else:
+                    expect(b"F", 0)
+                    state = "saved"
+            return state == "saved" and time.monotonic() - started >= args.active and (not opened or marker.exists())
+
+        active = sample(pids, args.active + 15, step)
+        details = json.loads(marker.read_text()) if opened else {}
+        if opened and details.get("presses") != target:
+            raise RuntimeError(f"The dashboard did not report all {target} physical presses")
+        for scope in active.values():
+            scope["cpu_ms_per_press"] = 1000 * scope["cpu_seconds"] / count
         delta = tuple(a - b for a, b in zip(totals(work), initial))
         if delta != (count, count, 49 * count, (count + 15) // 16):
             raise RuntimeError(f"Wrong saved totals {delta}")
         with sqlite3.connect(work / "Stats.sqlite") as db:
             if db.execute("SELECT SUM(presses) FROM pace").fetchone()[0] != count:
                 raise RuntimeError("Wrong saved pace")
-        return {"idle": idle, "active": active, "saved": delta}
+        return {"idle": idle, "active": active, "saved": delta, "dashboard": details}
     finally:
         if proc.poll() is None:
             try:
@@ -274,6 +387,8 @@ def run(executable, work, mode, args):
                 proc.wait(timeout=5)
         proc.stdin.close()
         proc.stdout.close()
+        if mode == "sheets":
+            reply.close()
 
 
 def main():
@@ -282,24 +397,28 @@ def main():
     parser.add_argument("--warmup", default=5, type=int)
     parser.add_argument("--idle", default=8, type=int)
     parser.add_argument("--active", default=15, type=int)
-    parser.add_argument("--mode", choices=["menu", "window", "statistics", "all"], default="all")
+    tracking_modes = ["menu", "window", "statistics", "relief", "shortcuts"]
+    parser.add_argument("--mode", choices=[*tracking_modes, "sheets", "all"], default="all",
+                        help="all tests the five tracking modes. Run sheets separately to exercise modal windows")
+    parser.add_argument("--cycles", default=3, type=int, help="About, History and Practice cycles for --mode sheets")
     parser.add_argument("--variant", choices=["base", "candidate", "both"], default="both")
     args = parser.parse_args()
-    if min(args.rounds, args.warmup, args.idle, args.active) < 1:
+    if min(args.rounds, args.warmup, args.idle, args.active, args.cycles) < 1:
         parser.error("Use positive durations and round counts")
     OUT.mkdir(exist_ok=True, parents=True)
     names = ["base", "candidate"] if args.variant == "both" else [args.variant]
-    builds = {name: build(name) for name in names}
+    builds = {name: build(name, args.mode == "sheets") for name in names}
     runs = []
     summary = {"options": vars(args), "baseline": BASE, "machine": platform.machine(),
+               "builds": {name: str(exe.relative_to(OUT).parts[0]) for name, exe in builds.items()},
                "macOS": platform.mac_ver()[0], "seconds_per_cpu_tick": SECONDS_PER_TICK, "runs": runs}
     output = OUT / (time.strftime("%Y%m%d-%H%M%S") + ".json")
-    modes = ["menu", "window", "statistics"] if args.mode == "all" else [args.mode]
+    modes = tracking_modes if args.mode == "all" else [args.mode]
     for i in range(args.rounds):
         for mode in modes:
             for name in (names if i % 2 == 0 else names[::-1]):
                 with tempfile.TemporaryDirectory(dir=OUT) as work:
-                    result = run(builds[name], Path(work), mode, args)
+                    result = run(builds[name], Path(work), mode, args, name == "candidate")
                 runs.append(dict(round=i + 1, mode=mode, variant=name, **result))
                 print(i + 1, mode, name, *(f"{phase} {result[phase]['combined']['cpu_percent']:.4f}% CPU, "
                       f"{result[phase]['combined']['footprint_MiB']:.2f} MiB" for phase in ["idle", "active"]),

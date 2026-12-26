@@ -49,14 +49,30 @@ The menu-bar process uses a listen-only Core Graphics event tap for key down, ke
 
 The database is `~/Library/Application Support/Key Stats/Stats.sqlite` inside a user-only (`0700`) directory. Local wall-clock hours group counts, summed hold milliseconds, measured releases, and auto-repeats by key, plus shortcut counts and three pace totals for each hour. A rolling 60-second count uses one aggregate per second in memory only. The two repeated hours at the end of daylight saving time share a bucket. No typed strings, event sequence, or app identity are recorded. Hourly frequencies and shortcut usage are personal data; exported files should be treated as private.
 
-Pending counts are written together after about 10 seconds of activity and flushed on sleep, pause, dashboard close, and ordinary quit. A force quit or power loss can lose the current batch. The menu process owns the writer. It connects a temporary dashboard helper through compact binary anonymous pipes and emits aggregated updates at most four times a second during typing. Closing the dashboard releases its views, charts, and history. The tracker needs no recurring idle refresh.
+The menu process batches writes for about 10 seconds and flushes on sleep, pause, dashboard close and ordinary quit. If a transaction fails, it keeps the unsaved hours in memory and retries even after typing stops. A failed save cancels an ordinary quit. A force quit or power loss can lose unsaved counts. If storage is unavailable at launch, tracking waits until the database can be opened.
+
+While the dashboard is open, it receives aggregate changes over anonymous pipes up to four times a second during typing. A slow dashboard can receive several changes together. A failed history read clears the previous view and blocks exports until the selected source loads. Closing the window releases the dashboard process. The menu process has no recurring refresh timer in normal idle use.
 
 ## Building, installing, and updating
 
-- `./test.sh` compiles and runs tests for counters, layouts, graphs, SQLite persistence, DST date boundaries, backup parsing, and a 1,000,000-event synthetic counter benchmark.
+- `./test.sh` checks the shipping menu counter against 12,288 synthetic events, plus persistence failures, clock changes, dashboard messages, reports, layouts, date boundaries and backups. Its million-event timer measures only the Swift reference counter.
+- `./test-ui.sh` compares partial and full dashboard renders at 1x and 2x. In a logged-in Mac session, `./test-ui.sh --windows` also exercises window controls, keyboard and accessibility actions, animations, read recovery and sheet cleanup with isolated test data. Append `--full-practice` to run the full 30- and 60-second typing tests with synthetic input.
 - `./build.sh` produces the signed app bundle under `.build/Key Stats.app`. It uses an installed `Apple Development` code-signing identity if present, or ad-hoc signing (`-`) otherwise. Set `KEY_STATS_SIGN_ID` to choose a specific identity (or `KEY_STATS_SIGN_ID=-` to force ad-hoc signing).
 - `./install.sh` performs a fresh installation into `~/Applications/Key Stats.app` and preserves any existing app or login agent. The per-user login agent at `~/Library/LaunchAgents/app.devved.keystats.login.plist` runs `/usr/bin/open -g` once with `--background`; a successful launch leaves that one-shot job idle.
 - `./update.sh` upgrades an existing installation with the same signing team. It archives the old bundle under `~/Library/Application Support/Key Stats/Backups` before requesting a normal quit and replacing the bundle, leaving SQLite history, the login agent, and system permissions intact.
+
+## Comparing resource use
+
+On an Apple Silicon Mac with a desktop session, run these from the repository with commit `6fd8715` available locally.
+
+```sh
+python3 Tools/benchmark.py --mode all --rounds 3 --warmup 6 --idle 15 --active 20
+python3 Tools/benchmark.py --mode sheets --rounds 3 --warmup 5 --idle 5 --cycles 3
+```
+
+The first command compares the menu alone, the keyboard heatmap, Statistics, Relief and Shortcuts. Each run starts with 90 previous days of synthetic activity plus the current hour. The driver sends eight press/release pairs per second, with a 49 ms hold and a shortcut every sixteenth press. It checks saved counts, pace and, for open windows, the final report. The active interval includes the final flush and a display pass. The second command repeatedly presents About, History and Practice with 500 practice results and 500 legacy sessions.
+
+The script alternates build order, uses disposable data and writes per-run JSON under `.build/benchmark/`. CPU is expressed as a percentage of one core. Memory is the median summed physical footprint in MiB across the menu and any open helper. RSS and sampled peaks are also recorded. The isolated builds have no system event tap. Measurements include the synthetic driver and exclude Input Monitoring, WindowServer and other processes.
 
 ## Uninstall
 
