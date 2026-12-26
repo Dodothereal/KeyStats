@@ -544,6 +544,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private var reportRev = 0
     private var board = Board.cached(.us)
     private var loadedDay = Clock.day
+    private var loadFailures = 0
+    private var reloadRetry: DispatchWorkItem?
+    private var historyReady: Bool { loadFailures == 0 }
 
     private var metric: Metric { mode == .chords ? .shortcuts : measure }
     private var end: Int { last ?? Clock.day }
@@ -701,6 +704,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     func windowWillClose(_ notification: Notification) {
         Channel.shared.send(.closing)
+        reloadRetry?.cancel()
         tracker.onLiveUpdate = nil
         tracker.onStateChange = nil
         tracker.visible(false)
@@ -1548,6 +1552,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func syncChrome() {
         sourceBtn.title = source.rawValue
+        exportBtn.isEnabled = historyReady
         dateBtn.title = periodTitle
         prevBtn.isEnabled = days != 0
         nextBtn.isEnabled = days != 0 && end < Clock.day
@@ -1689,7 +1694,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         emptyRankBox.isHidden = stats || !isEmptyRanking
         if isEmptyRanking {
             emptyRankLabel.glyph = query.isEmpty ? .keyboard : .search
-            emptyRankLabel.title =
+            emptyRankLabel.title = !historyReady ? "Waiting for saved statistics" :
                 (query.isEmpty && group == "All")
                 ? "No \(metric.rawValue.lowercased()) yet" : "No matching keys"
             emptyRankClearBtn.isHidden = (group == "All" && query.isEmpty)
@@ -1934,7 +1939,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         setSpan(days, until: min(Clock.day, end + days * direction))
     }
 
-    private func changeSource(_ new: DataSource) {
+    func changeSource(_ new: DataSource) {
         source = new
         autoSample = false
         resetFilters()
@@ -2005,7 +2010,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             changeSource(.mine)
             return
         }
-        guard source == .mine else { return }
+        // Tracker retains the most recent overlay while a cold read retries.
+        // Never fold it into an earlier source or a partially loaded period.
+        guard source == .mine, historyReady else { return }
         if update.reset || update.timeChanged || loadedDay != Clock.day {
             reload()
             syncChrome()
@@ -2060,21 +2067,41 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func reload() {
+        reloadRetry?.cancel()
+        reloadRetry = nil
         do {
-            if source == .imported {
-                inputs = imported
-            } else if source == .mine {
+            if source == .mine {
                 let lo = days == 0 ? 0 : (start - days) * 24
                 let hi = end * 24 + 23
-                pace = try tracker.readPace(from: lo, through: hi)
-                inputs = try tracker.read(from: lo, through: hi)
+                (inputs, pace) = try tracker.readHistory(from: lo, through: hi)
+            } else {
+                if source == .imported { inputs = imported }
+                pace = [:]
             }
+            loadFailures = 0
             loadedDay = Clock.day
             recalculate()
             malloc_zone_pressure_relief(nil, 0)
         } catch {
-            tracker.problem = error.localizedDescription
-            handleTrackerStateChange()
+            // A source or date change has already updated the controls. Drop
+            // the old content and block exports until the new selection loads.
+            inputs = [:]
+            pace = [:]
+            let delay = 1 << min(loadFailures, 5)
+            loadFailures = min(loadFailures + 1, 6)
+            recalculate()
+            let retry = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.reload()
+                self.syncChrome()
+                self.layoutAll()
+            }
+            reloadRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: retry)
+            if loadFailures == 1 {
+                tracker.problem = "Couldn’t load saved statistics. Retrying automatically.\n" + error.localizedDescription
+                handleTrackerStateChange()
+            }
         }
     }
 
@@ -2083,7 +2110,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let s = start
         let e = max(s, end)
         let built: Report
-        if source == .mine && e >= Clock.day {
+        if source == .mine && historyReady && e >= Clock.day {
             let liveHour = Clock.hour()
             let base = ReportBase(
                 inputs, start: s, end: e, metric: metric, graph: graph, key: selection, brush: reportBrush,
@@ -2421,13 +2448,15 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
+    func exportData(_ type: ExportType) throws -> Data {
+        guard historyReady else { throw StatsError("Wait for saved statistics to load before exporting.") }
+        if type == .json { return try Backup.json(source == .mine ? tracker.read() : inputs) }
+        return Backup.csv(liveFeed.currentReport.bucket, shortcuts: type == .shortcuts, board: board)
+    }
+
     private func export(_ type: ExportType) {
         do {
-            let current = liveFeed.currentReport
-            let data =
-                try type == .json
-                ? Backup.json(source == .mine ? tracker.read() : inputs)
-                : Backup.csv(current.bucket, shortcuts: type == .shortcuts, board: board)
+            let data = try exportData(type)
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "Key Stats - " + type.rawValue
             if panel.runModal() == .OK, let url = panel.url {

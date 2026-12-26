@@ -11,7 +11,7 @@ import Foundation
         counter.input(55, down: true, mask: 8, tick: 0, hour: hour, into: &data)
         counter.input(8, down: true, mask: 8, tick: 1_000_000, hour: hour, into: &data)
         counter.input(8, down: true, repeating: true, mask: 8, tick: 10_000_000, hour: hour, into: &data)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("unit.sqlite").path

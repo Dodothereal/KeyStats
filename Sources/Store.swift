@@ -73,11 +73,16 @@ final class Store {
         slot = prepared
         return prepared
     }
-    private func transaction(_ work: () throws -> Void) throws {
-        try execute("BEGIN IMMEDIATE")
+    func readSnapshot<T>(_ work: () throws -> T) throws -> T {
+        try transaction(readOnly: true, work)
+    }
+
+    private func transaction<T>(readOnly: Bool = false, _ work: () throws -> T) throws -> T {
+        try execute(readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE")
         do {
-            try work()
+            let result = try work()
             try execute("COMMIT")
+            return result
         } catch {
             try? execute("ROLLBACK")
             throw error

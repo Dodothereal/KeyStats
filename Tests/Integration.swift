@@ -123,5 +123,43 @@ func integrationTests(directory: URL) throws {
         recovered += 1
     }, resync: { resets += 1 })
     precondition(resets == 2 && recovered == 2)
+    // An intact-looking 4 MiB header can still be followed by a truncated
+    // payload. Simulate the read timeout without relying on wall-clock timing.
+    var truncated = valid
+    truncated.replaceSubrange(4..<8, with: [0, 0, 64, 0])
+    decoder.receive(truncated[...], onSnapshot: { _ in preconditionFailure() }, resync: { resets += 1 })
+    precondition(decoder.hasPartialFrame)
+    decoder.expirePartialFrame { resets += 1 }
+    precondition(!decoder.hasPartialFrame && resets == 3)
+    var errorDelta = Array(valid.dropLast(2)) + [1, 0, 88]
+    errorDelta[8] &= 3
+    errorDelta.replaceSubrange(4..<8, with: withUnsafeBytes(of: UInt32(errorDelta.count - 8).littleEndian, Array.init))
+    var message: Snapshot?
+    decoder.receive(errorDelta[...], onSnapshot: { message = $0 }, resync: { resets += 1 })
+    precondition(message?.problem == "X" && message?.liveHours.isEmpty == true && message?.pace.isEmpty == true)
+    decoder.receive(valid[...], onSnapshot: { _ in recovered += 1 }, resync: { resets += 1 })
+    precondition(recovered == 3 && resets == 3)
+    decoder.expirePartialFrame { preconditionFailure("An intact frame must never trigger the timeout") }
+
+    var excessive = [UInt8]()
+    func append<T: FixedWidthInteger>(_ x: T) {
+        withUnsafeBytes(of: x.littleEndian) { excessive.append(contentsOf: $0) }
+    }
+    append(UInt8(8))
+    append(Int64(0))
+    append(UInt8(0))
+    append(UInt16(0))
+    append(UInt16(1))
+    append(Int32(h))
+    append(UInt16(600))
+    for k in 0..<600 {
+        append(UInt16(k))
+        append(UInt32.max)
+        append(UInt64(UInt32.max) * 3_600_000)
+        append(UInt32.max)
+        append(UInt32(0))
+    }
+    append(UInt16(0))
+    precondition(excessive.withUnsafeBytes(Snapshot.decodeBinary) == nil, "Total hold time must fit in Int")
     print("PASS. 12,288 synthetic events against the Swift reference, KSS1, dashboard overlays and exports.")
 }

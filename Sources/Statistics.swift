@@ -496,8 +496,9 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
             button.iconSize = 10
             button.onClick = { [weak self] in
                 guard let self else { return }
+                let day = self.selectedDay
                 self.activity.sort(byCount: byCount)
-                self.refresh()
+                self.refresh(keeping: day)
             }
         }
         table.headerView = nil
@@ -536,13 +537,15 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
 
     func rebuild(_ report: Report, pace: [Int: Pace], liveHour: Int?, brush: ClosedRange<Int>?) {
         self.brush = brush
+        let day = selectedDay
         activity.rebuild(report, pace: pace, liveHour: liveHour)
-        refresh()
+        refresh(keeping: day)
     }
 
     func replaceLive(_ report: Report, presses: Int, pace: Pace?) {
+        let day = selectedDay
         activity.replaceLive(report, presses: presses, pace: pace)
-        refresh()
+        refresh(keeping: day)
     }
 
     func setBrush(_ range: ClosedRange<Int>?) {
@@ -550,7 +553,12 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         refreshRows()
     }
 
-    private func refresh() {
+    private var selectedDay: Int? {
+        let i = table.selectedRow
+        return activity.days.indices.contains(i) ? activity.days[i] : nil
+    }
+
+    private func refresh(keeping day: Int?) {
         let n = activity.days.count
         let next = "\(n) active " + (n == 1 ? "day" : "days")
         if count.stringValue != next { count.stringValue = next }
@@ -562,6 +570,16 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate, NSTableViewDataSour
         empty.isHidden = n > 0
         scroll.isHidden = n == 0
         if table.numberOfRows != n { table.reloadData() }
+        // NSTableView tracks positions. A live reorder must not change the
+        // date that Return opens, even if the row count stays the same.
+        if day != selectedDay {
+            if let day, let index = activity.days.firstIndex(of: day) {
+                table.selectRowIndexes([index], byExtendingSelection: false)
+                if window?.firstResponder === table { table.scrollRowToVisible(index) }
+            } else {
+                table.deselectAll(nil)
+            }
+        }
         refreshRows()
     }
 

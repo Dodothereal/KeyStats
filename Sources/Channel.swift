@@ -39,8 +39,12 @@ struct Snapshot {
 
         var speedEntries = [(offset: Int, count: Int)]()
         speedEntries.reserveCapacity(Int(speedCount))
+        var seenSeconds: UInt64 = 0
         for _ in 0..<Int(speedCount) {
             guard let off = read(UInt8.self), off < 60, let cnt = read(UInt32.self), cnt > 0 else { return nil }
+            let bit = UInt64(1) << off
+            guard seenSeconds & bit == 0 else { return nil }
+            seenSeconds |= bit
             speedEntries.append((Int(off), Int(cnt)))
         }
 
@@ -57,6 +61,7 @@ struct Snapshot {
 
         guard let hourCount = read(UInt16.self), Int(hourCount) <= (len - pos) / 6 else { return nil }
         var liveHours = Hours(minimumCapacity: Int(hourCount))
+        var totalHold: UInt64 = 0
         for _ in 0..<Int(hourCount) {
             guard let h = read(Int32.self), liveHours[Int(h)] == nil, let entryCount = read(UInt16.self),
                 entryCount <= 2048, Int(entryCount) <= (len - pos) / 22 else { return nil }
@@ -67,8 +72,9 @@ struct Snapshot {
                     let ms = read(UInt64.self),
                     let releases = read(UInt32.self),
                     let repeats = read(UInt32.self),
-                    ms <= 3_600_000 * UInt64(releases)
+                    ms <= 3_600_000 * UInt64(releases), ms <= UInt64(Int.max) - totalHold
                 else { return nil }
+                totalHold += ms
                 bucket[Int(k)] = Counts(
                     presses: Int(presses), ms: Int(ms), releases: Int(releases), repeats: Int(repeats))
             }
@@ -116,6 +122,16 @@ enum Action: UInt8 {
 struct SnapshotStream {
     private var bytes: [UInt8] = []
     private var awaitingFull = false
+    var hasPartialFrame: Bool { !bytes.isEmpty }
+
+    // A plausible but damaged length can otherwise wait for megabytes of
+    // unrelated updates after the writer has already gone idle.
+    mutating func expirePartialFrame(resync: () -> Void) {
+        guard hasPartialFrame else { return }
+        bytes = []
+        awaitingFull = true
+        resync()
+    }
 
     mutating func receive(
         _ input: ArraySlice<UInt8>, onSnapshot: (Snapshot) -> Void, resync: () -> Void
@@ -135,7 +151,16 @@ struct SnapshotStream {
                 offset += size + 8
                 if let frame {
                     if frame.fullLiveHours { awaitingFull = false }
-                    if !awaitingFull || frame.reset || frame.problem != nil { onSnapshot(frame) }
+                    if !awaitingFull || frame.reset {
+                        onSnapshot(frame)
+                    } else if let problem = frame.problem {
+                        // Surface the error without applying deltas whose
+                        // baseline is missing.
+                        onSnapshot(Snapshot(listening: frame.listening, paused: frame.paused,
+                            reset: false, fullLiveHours: false, timeChanged: false,
+                            speedAnchorSec: frame.speedAnchorSec, speedEntries: frame.speedEntries,
+                            pace: [:], liveHours: [:], problem: problem))
+                    }
                     continue
                 }
             } else {
@@ -159,6 +184,7 @@ final class Channel {
     static let shared = Channel()
     private var readSource: DispatchSourceRead?
     private var stream = SnapshotStream()
+    private var incompleteRead: DispatchWorkItem?
     private weak var tracker: Tracker?
 
     private init() { signal(SIGPIPE, SIG_IGN) }
@@ -180,7 +206,18 @@ final class Channel {
             let n = Darwin.read(STDIN_FILENO, &temp, temp.count)
             if n > 0 {
                 self.stream.receive(temp[0..<n], onSnapshot: { tracker?.apply($0) }, resync: { self.send(.resync) })
+                self.incompleteRead?.cancel()
+                self.incompleteRead = nil
+                if self.stream.hasPartialFrame {
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.stream.expirePartialFrame { self.send(.resync) }
+                    }
+                    self.incompleteRead = timeout
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: timeout)
+                }
             } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+                self.incompleteRead?.cancel()
                 self.readSource?.cancel()
                 NSApp.terminate(nil)
             }

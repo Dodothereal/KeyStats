@@ -470,6 +470,33 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     return YES;
 }
 
+// A lock during startup can prevent even the initial schema/statement
+// preparation. No counter is started until storage is usable. Retry only
+// after failure, without requiring the user to relaunch the menu process.
+- (void)openStorageAtPath:(NSString *)path attempt:(unsigned)attempt {
+    if (_db) return;
+    if ([self openDatabaseAtPath:path.fileSystemRepresentation]) {
+        if (attempt) {
+            _problem = nil;
+            _viewedBucketValid = NO;
+            [self recheck];
+            [self updateStatusButton];
+            [self publishWithReset:NO full:YES timeChanged:YES];
+        }
+        return;
+    }
+    if (attempt == 0) {
+        _problem = [NSString stringWithFormat:@"Couldn't open stats. Retrying automatically. %@", _problem ?: @""];
+    } else {
+        _problem = nil; // show the startup alert once
+    }
+    __weak typeof(self) weakSelf = self;
+    int64_t delay = (1LL << MIN(attempt, 5u)) * NSEC_PER_SEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        [weakSelf openStorageAtPath:path attempt:MIN(attempt + 1, 5u)];
+    });
+}
+
 - (void)openDatabase {
     NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
     NSString *base = dirs.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
@@ -477,7 +504,7 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     mkdir(dir.fileSystemRepresentation, 0700);
     chmod(dir.fileSystemRepresentation, 0700);
     NSString *path = [dir stringByAppendingPathComponent:@"Stats.sqlite"];
-    [self openDatabaseAtPath:path.fileSystemRepresentation];
+    [self openStorageAtPath:path attempt:0];
 }
 
 - (void)closeDatabase {
@@ -1251,6 +1278,7 @@ static void append_pace(ByteBuf *buf, const HourBucket *bucket) {
 #pragma mark - Tracking & Permissions
 
 - (NSString *)statusText {
+    if (!_db) return @"Storage unavailable, retrying";
     if (_paused) return @"Paused";
     if (_listening) return @"Tracking";
     return @"Input Monitoring needed";
@@ -1432,7 +1460,10 @@ static void append_pace(ByteBuf *buf, const HourBucket *bucket) {
             _childClosing = YES;
             break;
         case 'Q':
-            [NSApp terminate:nil];
+            // A final command can be read from cleanupChild. Complete teardown
+            // before a failed quit tries to present the save error in a new helper.
+            if (_childPid < 0) dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+            else [NSApp terminate:nil];
             break;
         default:
             break;
@@ -1671,8 +1702,9 @@ static BOOL reap_child(pid_t pid, int options) {
     if ([self flush]) return NSTerminateNow;
     // Do not discard a failed batch on an ordinary quit or during update.
     _problem = @"Couldn't save stats. Key Stats will stay open and retry. Please quit again after saving.";
-    if (_viewing) [self publishWithReset:NO full:NO timeChanged:NO];
-    else [self openDashboard];
+    if (!_viewing) [self openDashboard];
+    else if (_childClosing || _writeFd < 0) _reopenAfterExit = YES;
+    else [self publishWithReset:NO full:NO timeChanged:NO];
     return NSTerminateCancel;
 }
 

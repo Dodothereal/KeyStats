@@ -358,6 +358,26 @@ static void childLifecycle(const char *executable) {
     }
 }
 
+static void lockedStartup(void) {
+    NSString *path = [root stringByAppendingPathComponent:@"startup.sqlite"];
+    sqlite3 *lock;
+    assert(sqlite3_open(path.fileSystemRepresentation, &lock) == SQLITE_OK);
+    sql(lock, "CREATE TABLE sums(h INTEGER,k INTEGER,n INTEGER,ms INTEGER,releases INTEGER,"
+              "repeats INTEGER,PRIMARY KEY(h,k)) WITHOUT ROWID;"
+              "INSERT INTO sums VALUES(480023,4,123,1000,123,0); BEGIN EXCLUSIVE");
+    MenuDaemon *d = [[MenuDaemon alloc] initWithBackground:YES];
+    [d openStorageAtPath:path attempt:0];
+    assert(d.database == NULL);
+    sql(lock, "ROLLBACK");
+    assert(sqlite3_close(lock) == SQLITE_OK);
+    until(^BOOL{ return d.database != NULL; }, 4);
+    [d useTime:S viewing:YES];
+    assert(d.validCache);
+    press(d, 4, S);
+    assert([d flush]);
+    assert(scalar(d.database, "SELECT n FROM sums WHERE k=4") == 124);
+}
+
 static void idleRetry(void) {
     MenuDaemon *d = fixture(@"idle-retry.sqlite", YES);
     sqlite3 *lock = otherWriter(d);
@@ -401,6 +421,7 @@ int main(int argc, const char **argv) {
         sleepAndTravel();
         clocks();
         childLifecycle(argv[0]);
+        lockedStartup();
         idleRetry();
         puts("PASS. Daemon persistence, clock, lifecycle, pipe backpressure and idle retry.");
     }
