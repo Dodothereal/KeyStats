@@ -1,16 +1,14 @@
 import AppKit
-import IOSurface
 
 @MainActor
 func pixels(_ view: MonochromeLayerView, _ scale: CGFloat) -> [UInt8] {
     view.render(at: scale)
-    let surface = view.layer!.contents as! IOSurfaceRef
-    let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
-    let stride = IOSurfaceGetBytesPerRow(surface)
-    precondition(w == Int((view.bounds.width * scale).rounded()) && stride >= w)
-    precondition(IOSurfaceLock(surface, .readOnly, nil) == kIOReturnSuccess)
-    defer { IOSurfaceUnlock(surface, .readOnly, nil) }
-    let base = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+    let image = view.layer!.contents as! CGImage
+    let w = image.width, h = image.height, stride = image.bytesPerRow
+    precondition(image.bitsPerPixel == 8 && w == Int((view.bounds.width * scale).rounded()) && stride >= w)
+    let data = image.dataProvider!.data!
+    defer { withExtendedLifetime(data) {} }
+    let base = CFDataGetBytePtr(data)!
     var result = [UInt8]()
     result.reserveCapacity(w * h)
     for row in 0..<h {
@@ -160,6 +158,50 @@ private func testKeyboardMotion(_ scale: CGFloat) {
 }
 
 @MainActor
+private func testInterruptedKeyboard(_ scale: CGFloat) {
+    let board = Board.cached(.de)
+    let feed = LiveFeed()
+    let row: Bucket = [0: Counts(presses: 1200), 8: Counts(presses: 322), 38: Counts(presses: 120),
+                       (8 << 7) | 0: Counts(presses: 88), (8 << 7) | 8: Counts(presses: 70),
+                       (15 << 7) | 38: Counts(presses: 3)]
+    for metric in [Metric.presses, .shortcuts] {
+        let view = KeyboardNSView(frame: CGRect(x: 0, y: 0, width: 817.25, height: 341.75))
+        feed.currentReport = Report([480000: row], board: board, start: 20000, end: 20000,
+                                    metric: metric, graph: .hours, key: nil, brush: nil)
+        func focus(_ key: Int?, selected: Int? = nil, reduced: Bool = false) {
+            view.configure(liveFeed: feed, board: board, pad: false, numeric: false, metric: metric,
+                           hover: key, selected: selected, targetTilt: 0, group: "All",
+                           pulseEnabled: false, reduced: reduced, initial: false)
+        }
+        focus(nil)
+        let resting = pixels(view, scale)
+        let published = view.layer!.contents as! CGImage
+        let saved = [UInt8](published.dataProvider!.data! as Data)
+        var previous = resting
+        // Rapid motion over keys and gaps must start at the last displayed
+        // frame, including the space bar readout and partly drawn routes.
+        let keys: [Int?] = [8, 0, nil, 38, 8, nil, 0, 38, 8, nil]
+        for (index, key) in keys.enumerated() {
+            focus(key, selected: index == 6 ? 0 : nil)
+            precondition(previous == pixels(view, scale), "Hover discontinuity at \(index) in \(metric)")
+            checkIncremental(view, scale, "interrupted \(metric) restart=\(index)")
+            view.advancePose(to: index.isMultiple(of: 2) ? 0.23 : 0.45)
+            checkIncremental(view, scale, "interrupted \(metric) step=\(index)")
+            previous = pixels(view, scale)
+            if index == 0 { precondition(previous != resting, "Hover must animate") }
+        }
+        precondition(saved.elementsEqual(published.dataProvider!.data! as Data), "A published frame changed under the compositor")
+        view.advancePose(to: 1)
+        checkIncremental(view, scale, "settled \(metric) after interruptions")
+        precondition(pixels(view, scale) == resting, "Old hover marks survived the end of the animation")
+        focus(8)
+        view.advancePose(to: 0.32)
+        focus(nil, reduced: true)
+        precondition(pixels(view, scale) == resting, "Reduce Motion must finish a running transition")
+    }
+}
+
+@MainActor
 private func testOverviewPartial(_ scale: CGFloat) {
     let board = Board.cached(.us)
     let feed = LiveFeed()
@@ -176,7 +218,7 @@ private func testOverviewPartial(_ scale: CGFloat) {
     for n in [1201, 1202, 1299, 1300] {
         row[0]!.presses = n
         push()
-        view.stepDisplayedValue(to: Double(n))
+        feed.pushReport(feed.currentReport, liveTick: true)
         checkIncremental(view, scale, "overview step \(n)")
     }
 }
@@ -526,6 +568,7 @@ enum RenderingTests {
         for scale: CGFloat in [1, 2] {
             testKeyboard(scale)
             testKeyboardMotion(scale)
+            testInterruptedKeyboard(scale)
             testOverviewPartial(scale)
             testShortcutPaths(scale)
             testShortcutHeading(scale)

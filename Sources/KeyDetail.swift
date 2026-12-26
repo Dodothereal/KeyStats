@@ -252,7 +252,7 @@ private final class TopShortcutRowButton: MonochromeLayerView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
             owner: self, userInfo: nil)

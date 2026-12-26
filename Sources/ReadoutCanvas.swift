@@ -4,6 +4,11 @@ import QuartzCore
 /// The bitmap always contains the final values. While a reading changes,
 /// animate just its digits or gauge on the compositor, without a display link.
 class ReadoutCanvas: MonochromeLayerView {
+    enum NumberStyle: Equatable {
+        case row, rate
+        case total(comparison: String?)
+    }
+
     private enum Slot: Hashable { case number(Int), gauge(Int) }
     private struct Reading {
         let id: AnyHashable
@@ -11,6 +16,7 @@ class ReadoutCanvas: MonochromeLayerView {
         let value: Double
         var text: String = ""
         var size: CGFloat = 0
+        var style: NumberStyle = .row
         var background: Double = 0
     }
 
@@ -45,7 +51,7 @@ class ReadoutCanvas: MonochromeLayerView {
             return nil
         }
         guard old.value != next.value, window != nil, bounds.contains(next.rect),
-              !isHiddenOrHasHiddenAncestor, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return nil }
+              !isHiddenOrHasHiddenAncestor, !dashboardReduceMotion else { return nil }
         return old
     }
 
@@ -105,12 +111,29 @@ class ReadoutCanvas: MonochromeLayerView {
     }
 
     func drawNumber(in ctx: CGContext, rect: CGRect, text: String, value: Int, size: CGFloat,
-                    row: Int, id: AnyHashable, background: Double, rate: Bool = false, record: Bool = true) {
-        let reading = Reading(id: id, rect: rect, value: Double(value), text: text, size: size, background: background)
+                    row: Int, id: AnyHashable, background: Double, style: NumberStyle = .row, record: Bool = true) {
+        let reading = Reading(id: id, rect: rect, value: Double(value), text: text,
+                              size: size, style: style, background: background)
         func draw(_ item: Reading, in context: CGContext) {
-            PlyArt.drawText(item.text, in: context, at: CGPoint(x: rect.maxX, y: rect.midY),
-                            anchor: .trailing, size: item.size, weight: rate ? .medium : .regular,
-                            color: PlyArt.grayCG(234), maxWidth: rect.width, tabular: true)
+            if case .total(let comparison) = item.style {
+                // Keep the comparison beside the number, including when a
+                // thousands separator appears or a period has no comparison.
+                let reserve = comparison == nil ? 0 : min(78, rect.width * 0.39)
+                let y = rect.midY + 2
+                let width = PlyArt.drawText(
+                    item.text, in: context, at: CGPoint(x: rect.minX, y: y), anchor: .leading,
+                    size: item.size, axis: 510, tracking: -0.75, color: PlyArt.grayCG(245),
+                    maxWidth: rect.width - reserve, tabular: true)
+                if let comparison {
+                    PlyArt.drawText(comparison, in: context, at: CGPoint(x: rect.minX + width + 12, y: y + 8),
+                                    anchor: .leading, size: 15, color: PlyArt.grayCG(167),
+                                    maxWidth: rect.width - width - 12, tabular: true)
+                }
+            } else {
+                PlyArt.drawText(item.text, in: context, at: CGPoint(x: rect.maxX, y: rect.midY),
+                                anchor: .trailing, size: item.size, weight: style == .rate ? .medium : .regular,
+                                color: PlyArt.grayCG(234), maxWidth: rect.width, tabular: true)
+            }
         }
         draw(reading, in: ctx)
         let slot = Slot.number(row)
@@ -157,8 +180,8 @@ class ReadoutCanvas: MonochromeLayerView {
             let roll = CABasicAnimation(keyPath: "contentsRect")
             roll.fromValue = CGRect(x: 0, y: up ? 0 : 0.5, width: 1, height: 0.5)
             roll.toValue = tile.contentsRect
-            roll.duration = rate ? 0.2 : 0.36
-            roll.timingFunction = rate ? CAMediaTimingFunction(name: .easeOut)
+            roll.duration = style == .rate ? 0.2 : 0.36
+            roll.timingFunction = style == .rate ? CAMediaTimingFunction(name: .easeOut)
                 : CAMediaTimingFunction(controlPoints: 0.18, 0.8, 0.29, 1)
             tile.add(roll, forKey: "numericText")
         }

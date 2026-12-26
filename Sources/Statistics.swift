@@ -10,6 +10,12 @@ final class LiveRateNSView: ReadoutCanvas {
     private var lastTotal = -1
     private var lastHeights = [Int]()
     private var hasDrawn = false
+    var suspended = false {
+        didSet {
+            if suspended { stopTimer() }
+            else { onSpeedChanged() }
+        }
+    }
 
     override var backgroundGray: Double { 19.0 }
 
@@ -72,7 +78,7 @@ final class LiveRateNSView: ReadoutCanvas {
     }
 
     func redrawIfChanged(endingAt now: Int = Int(Date().timeIntervalSince1970)) {
-        guard !isHiddenOrHasHiddenAncestor else { return }
+        guard !suspended, !isHiddenOrHasHiddenAncestor else { return }
         let state = speedState
         let total = state?.total(endingAt: now) ?? 0
         var heights = [Int]()
@@ -102,7 +108,7 @@ final class LiveRateNSView: ReadoutCanvas {
     }
 
     private func syncTimer() {
-        guard window != nil, !isHiddenOrHasHiddenAncestor, let speedState else {
+        guard !suspended, window != nil, !isHiddenOrHasHiddenAncestor, let speedState else {
             stopTimer()
             return
         }
@@ -162,7 +168,7 @@ final class LiveRateNSView: ReadoutCanvas {
         let number = CGRect(x: 65, y: midY - 10, width: 29, height: 20)
         if number.intersects(dirtyRect) {
             drawNumber(in: ctx, rect: number, text: String(total), value: total, size: 14,
-                       row: 0, id: 0, background: backgroundGray, rate: true)
+                       row: 0, id: 0, background: backgroundGray, style: .rate)
         }
         let unitX = number.maxX + 5
         if dirtyRect.maxX > unitX - 1 {
@@ -625,7 +631,7 @@ final class DailyRecordsNSView: NSView, NSTableViewDelegate {
             nextRows.appendSections([0])
             nextRows.appendItems(activity.days)
             let animate = window?.isVisible == true && !isHiddenOrHasHiddenAncestor && table.numberOfRows > 0
-                && n > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                && n > 0 && !dashboardReduceMotion
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = animate ? 0.32 : 0
                 rows.apply(nextRows, animatingDifferences: animate)

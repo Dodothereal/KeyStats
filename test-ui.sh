@@ -15,6 +15,11 @@ plutil -replace CFBundleExecutable -string KeyStatsUITests "$app/Info.plist"
 # cfprefsd can share a process domain even with distinct temporary homes.
 plutil -replace CFBundleIdentifier -string "app.devved.keystats.uitests.${work##*.}" "$app/Info.plist"
 sources=()
+for flag in "$@"; do
+    if [[ "$flag" == --reduce-motion ]]; then
+        sources+=(-DKEY_STATS_TEST_REDUCED_MOTION)
+    fi
+done
 for f in Sources/*.swift; do
     [[ "$f" == Sources/KeyStats.swift ]] || sources+=("$f")
 done

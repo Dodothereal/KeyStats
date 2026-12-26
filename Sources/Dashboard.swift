@@ -8,9 +8,8 @@ enum DataSource: String {
     case imported = "Imported data"
 }
 
-/// Hero total counter + comparison % + 2 summary readouts rendered in a single 8-bit grayscale layer.
-/// Update the number without relaying out the surrounding toolbar.
-final class OverviewStatsNSView: MonochromeLayerView {
+/// The main total rolls independently of the adjacent summary columns.
+final class OverviewStatsNSView: ReadoutCanvas {
     private weak var feed: LiveFeed?
     private var listenerId: Int?
 
@@ -23,44 +22,17 @@ final class OverviewStatsNSView: MonochromeLayerView {
     private var compact = false
     private var reduced = false
 
-    private var displayedValue: Double = 0
-    private var animFrom: Double = 0
-    private var animTo: Double = 0
-    private var animStart: CFTimeInterval = 0
-    private var animating = false
-    private var animDuration: CFTimeInterval = 0.36
-    private var displayLink: CADisplayLink?
-    private var lastRightSignature = ""
-    private var lastHeroMeta = ""
-    private var lastDrawnShown = Int.min
-    private var lastReadoutX: CGFloat = 0
-    private var lastHeroEndX: CGFloat = 0
-
-    override var backgroundGray: Double { 17.0 }
-
-    override func releaseBitmap() {
-        lastReadoutX = 0
-        lastHeroEndX = 0
-        lastDrawnShown = Int.min
-        super.releaseBitmap()
+    private struct Column: Equatable {
+        let label: String
+        let text: String
+        var shortcut: Int?
     }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        if newSize != frame.size {
-            lastReadoutX = 0
-            lastHeroEndX = 0
-        }
-        super.setFrameSize(newSize)
-    }
+    private var columns: [Column] = []
+    private var total = 0
+    private var comparison: String?
 
     deinit {
         if let id = listenerId { feed?.removeReportListener(id) }
-        stopDisplayLink()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { stopDisplayLink() }
     }
 
     func configure(
@@ -85,16 +57,10 @@ final class OverviewStatsNSView: MonochromeLayerView {
         self.days = days
         self.compact = compact
         self.reduced = reduced
+        if configChanged { markFullRedraw() }
         if initial || configChanged || liveFeed.currentReport.revision != self.report.revision {
             applyReport(liveFeed.currentReport, initial: initial, liveTick: false)
         }
-    }
-
-    override func viewDidHide() {
-        super.viewDidHide()
-        displayedValue = animTo
-        animating = false
-        stopDisplayLink()
     }
 
     override func isAccessibilityElement() -> Bool { true }
@@ -114,196 +80,83 @@ final class OverviewStatsNSView: MonochromeLayerView {
         return label
     }
 
-    private func computeSignatures(for r: Report) -> (heroMeta: String, right: String) {
-        let v = r.bucket.total(metric, key: selection)
-        let n = v.value(metric)
-        let sub: String
-        if selection != nil {
-            sub = share(n, r.total.value(metric))
-        } else if r.previous > 0 && !hasBrush && days > 0 {
-            sub = String(format: "%+.1f%%", 100 * (Double(n) / Double(r.previous) - 1))
-        } else {
-            sub = ""
-        }
-        let r1: String
-        let r2: String
+    private func summary(_ counts: Counts) -> [Column] {
+        var result = [Column]()
         if metric == .shortcuts {
-            r1 = compact ? "" : String(r.amounts.count)
-            r2 = r.topShortcutKey.map { board.description($0) } ?? "—"
-        } else if let k = selection {
-            let val = r.amounts[k] ?? 0
-            let rank = r.amounts.values.reduce(1) { $0 + ($1 > val ? 1 : 0) }
-            r1 = compact ? "" : (n > 0 ? "#\(rank)" : "—")
-            r2 = String(r.activeDays)
+            if !compact { result.append(Column(label: "Combinations", text: String(report.amounts.count))) }
+            let top = report.topShortcutKey
+            result.append(Column(label: "Top shortcut", text: top.map { board.description($0) } ?? "—", shortcut: top))
+        } else if let key = selection {
+            if !compact {
+                let value = report.amounts[key] ?? 0
+                let rank = report.amounts.values.reduce(1) { $0 + ($1 > value ? 1 : 0) }
+                result.append(Column(label: "Rank", text: value > 0 ? "#\(rank)" : "—"))
+            }
+            result.append(Column(label: "Active days", text: String(report.activeDays)))
         } else {
-            r1 = compact ? "" : (metric == .presses ? String(r.amounts.count) : Metric.presses.format(v.presses))
-            r2 = v.average
+            if !compact {
+                result.append(metric == .presses
+                    ? Column(label: "Keys used", text: String(report.amounts.count))
+                    : Column(label: "Presses", text: Metric.presses.format(counts.presses)))
+            }
+            result.append(Column(label: "Avg. hold", text: counts.average))
         }
-        return ("\(metric.rawValue)|\(compact ? 1 : 0)|\(sub)", "\(metric.rawValue)|\(compact ? 1 : 0)|\(r1)|\(r2)")
+        return result
     }
 
-    private func invalidateHeroOrFull(shown: Int, rightChanged: Bool) {
-        let spacing: CGFloat = compact ? 18 : 32
-        let minReadoutX: CGFloat = compact ? 170 : 255
-        if !rightChanged && lastReadoutX >= minReadoutX
-            && lastHeroEndX + spacing + 28 <= lastReadoutX
-            && metric.format(shown).count <= 7
-        {
-            markDirty(CGRect(x: 0, y: 0, width: lastReadoutX - 2, height: bounds.height))
-        } else {
-            markFullRedraw()
-        }
+    // The total and comparison have a fixed footprint. Changes in digit
+    // count never move the two readouts or the mode switch next to them.
+    private var totalWidth: CGFloat {
+        let available = bounds.width - 2 - 94 - (compact ? 18 : 32 + 82 + 32)
+        return min(compact ? 200 : 223, max(64, available))
     }
 
     private func applyReport(_ newReport: Report, initial: Bool, liveTick: Bool) {
-        if liveTick && isHiddenOrHasHiddenAncestor {
-            stopDisplayLink()
-            return
-        }
-        self.report = newReport
-        let v = newReport.bucket.total(metric, key: selection)
-        let target = Double(v.value(metric))
-        let canAnimate = !initial && !reduced && window != nil && !isHiddenOrHasHiddenAncestor
-        if canAnimate && target != animTo && target != displayedValue {
-            // A new reading can arrive before the previous transition finishes.
-            // Retarget from the displayed value and keep small increments responsive.
-            animFrom = displayedValue
-            animTo = target
-            animStart = CACurrentMediaTime()
-            animDuration = liveTick ? 0.21 : 0.36
-            animating = true
-            startDisplayLink()
-        } else if !canAnimate || target != animTo {
-            displayedValue = target
-            animFrom = target
-            animTo = target
-            animating = false
-            stopDisplayLink()
-        }
-        let sigs = computeSignatures(for: newReport)
-        let rightChanged = initial || sigs.right != lastRightSignature
-        let heroMetaChanged = initial || sigs.heroMeta != lastHeroMeta
-        let shown = Int(displayedValue.rounded())
-        lastRightSignature = sigs.right
-        lastHeroMeta = sigs.heroMeta
-        if rightChanged {
-            markFullRedraw()
-        } else if heroMetaChanged || shown != lastDrawnShown {
-            invalidateHeroOrFull(shown: shown, rightChanged: false)
-        }
-    }
-
-    func stepDisplayedValue(to value: Double) {
-        let previous = Int(displayedValue.rounded())
-        displayedValue = value
-        let shown = Int(displayedValue.rounded())
-        if shown != previous {
-            invalidateHeroOrFull(shown: shown, rightChanged: false)
-        }
-    }
-
-    private func startDisplayLink() {
-        guard window != nil else { return }
-        if displayLink == nil {
-            let link = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
-            link.add(to: .main, forMode: .common)
-            displayLink = link
+        if liveTick && isHiddenOrHasHiddenAncestor { return }
+        report = newReport
+        if initial || reduced { resetReadouts() }
+        let counts = newReport.bucket.total(metric, key: selection)
+        let next = counts.value(metric)
+        let nextComparison: String?
+        if selection != nil {
+            nextComparison = share(next, newReport.total.value(metric))
+        } else if newReport.previous > 0 && !hasBrush && days > 0 {
+            nextComparison = String(format: "%+.1f%%", 100 * (Double(next) / Double(newReport.previous) - 1))
         } else {
-            displayLink?.isPaused = false
+            nextComparison = nil
         }
-    }
-
-    private func stopDisplayLink() {
-        if let link = displayLink {
-            link.invalidate()
-            displayLink = nil
+        let nextColumns = summary(counts)
+        if initial || nextColumns != columns {
+            markFullRedraw()
+        } else if nextComparison != comparison || next != total {
+            markDirty(CGRect(x: 0, y: 0, width: totalWidth + 2, height: bounds.height))
         }
-    }
-
-    @objc private func onDisplayLink(_ link: CADisplayLink) {
-        let p = unit((CACurrentMediaTime() - animStart) / animDuration)
-        let ease = 1.0 - pow(1.0 - p, 3.0)
-        var next = mix(animFrom, animTo, ease)
-        if p >= 1.0 || next.rounded() == animTo {
-            next = animTo
-            animating = false
-            stopDisplayLink()
-        }
-        stepDisplayedValue(to: next)
+        columns = nextColumns
+        comparison = nextComparison
+        total = next
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
-        let v = report.bucket.total(metric, key: selection)
-        let n = v.value(metric)
-        let shown = Int(displayedValue.rounded())
-        let heroText = metric.format(shown)
-        let heroSize: CGFloat = compact ? 36 : 46
-        let fittedHeroSize = min(heroSize, heroText.count > 7 ? heroSize * 0.72 : heroSize)
-        let heroY: CGFloat = 28
-        let softCG = PlyArt.grayCG(167)
-        let subText: String?
-        if selection != nil {
-            subText = share(n, report.total.value(metric))
-        } else if report.previous > 0 && !hasBrush && days > 0 {
-            subText = String(format: "%+.1f%%", 100 * (Double(n) / Double(report.previous) - 1))
-        } else {
-            subText = nil
-        }
-        // Reserve room for each readout before drawing the large total.
+        let text = metric.format(total)
+        let size: CGFloat = (compact ? 36 : 46) * (text.count > 7 ? 0.72 : 1)
+        let number = CGRect(x: 0, y: 0, width: totalWidth, height: bounds.height)
+        drawNumber(in: ctx, rect: number, text: text, value: total, size: size, row: 0, id: 0,
+                   background: backgroundGray, style: .total(comparison: comparison), record: !reduced)
         let spacing: CGFloat = compact ? 18 : 32
         let right = bounds.width - 2
         let lastWidth: CGFloat = 94
-        let leadingLimit = max(64, right - lastWidth - spacing - (compact ? 0 : 82 + spacing))
-        let subReserve = subText == nil ? 0 : min(78, leadingLimit * 0.39)
-        let heroW = PlyArt.drawText(
-            heroText, in: ctx, at: CGPoint(x: 0, y: heroY), anchor: .leading,
-            size: fittedHeroSize, axis: 500, tracking: -0.75, color: PlyArt.grayCG(245),
-            maxWidth: leadingLimit - subReserve)
-        var subW: CGFloat = 0
-        if let subText {
-            subW = PlyArt.drawText(
-                subText, in: ctx, at: CGPoint(x: heroW + 12, y: heroY + 8), anchor: .leading,
-                size: 15, color: softCG, maxWidth: leadingLimit - heroW - 12) + 12
-        }
-
-        var rx = min(leadingLimit + spacing, max(compact ? 170 : 255, heroW + subW + spacing))
-        lastDrawnShown = shown
-        lastHeroEndX = heroW + subW
-        lastReadoutX = rx
+        var rx = number.maxX + spacing
         guard dirtyRect.maxX > rx - 1 else { return }
-        let valColor = PlyArt.grayCG(221)
-        var columns = compact ? 1 : 2
-        func drawReadout(_ label: String, _ val: String, shortcut: Int? = nil) {
-            columns -= 1
-            let available = right - rx - (columns == 0 ? 0 : spacing + lastWidth)
+        for (index, column) in columns.enumerated() {
+            let available = right - rx - (index == columns.count - 1 ? 0 : spacing + lastWidth)
             let lw = PlyArt.drawText(
-                label, in: ctx, at: CGPoint(x: rx, y: 10), anchor: .leading,
-                size: 13, color: softCG, maxWidth: available)
+                column.label, in: ctx, at: CGPoint(x: rx, y: 10), anchor: .leading,
+                size: 13, color: PlyArt.grayCG(167), maxWidth: available)
             let vw = PlyArt.drawText(
-                val, in: ctx, at: CGPoint(x: rx, y: 34), anchor: .leading,
-                size: 19.5, axis: 500, tracking: -0.35, color: valColor,
-                maxWidth: available, shortForm: shortcut.map { board.name($0) })
+                column.text, in: ctx, at: CGPoint(x: rx, y: 34), anchor: .leading,
+                size: 19.5, axis: 490, tracking: -0.35, color: PlyArt.grayCG(221),
+                maxWidth: available, tabular: true, shortForm: column.shortcut.map { board.name($0) })
             rx += max(72, max(lw, vw)) + spacing
-        }
-
-        if metric == .shortcuts {
-            if !compact { drawReadout("Combinations", String(report.amounts.count)) }
-            drawReadout("Top shortcut", report.topShortcutKey.map { board.description($0) } ?? "—",
-                        shortcut: report.topShortcutKey)
-        } else if let k = selection {
-            let val = report.amounts[k] ?? 0
-            let rank = report.amounts.values.reduce(1) { $0 + ($1 > val ? 1 : 0) }
-            if !compact { drawReadout("Rank", n > 0 ? "#\(rank)" : "—") }
-            drawReadout("Active days", String(report.activeDays))
-        } else {
-            if !compact {
-                if metric == .presses {
-                    drawReadout("Keys used", String(report.amounts.count))
-                } else {
-                    drawReadout("Presses", Metric.presses.format(v.presses))
-                }
-            }
-            drawReadout("Avg. hold", v.average)
         }
     }
 }

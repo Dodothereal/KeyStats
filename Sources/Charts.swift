@@ -96,7 +96,7 @@ final class ActivityNSView: MonochromeLayerView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -134,6 +134,7 @@ final class ActivityNSView: MonochromeLayerView {
     override func mouseMoved(with event: NSEvent) {
         let idx = index(at: convert(event.locationInWindow, from: nil))
         if idx != hover {
+            cancelDissolve()
             hover = idx
             onHover?(idx)
             markFullRedraw()
@@ -142,6 +143,7 @@ final class ActivityNSView: MonochromeLayerView {
 
     override func mouseExited(with event: NSEvent) {
         if hover != nil {
+            cancelDissolve()
             hover = nil
             onHover?(nil)
             markFullRedraw()
@@ -153,6 +155,7 @@ final class ActivityNSView: MonochromeLayerView {
         dragStart = idx
         let range = idx...idx
         if range != brush {
+            cancelDissolve()
             brush = range
             onBrush?(range)
             markFullRedraw()
@@ -164,6 +167,7 @@ final class ActivityNSView: MonochromeLayerView {
         let b = index(at: convert(event.locationInWindow, from: nil))
         let range = min(a, b)...max(a, b)
         if range != brush {
+            cancelDissolve()
             brush = range
             onBrush?(range)
             markFullRedraw()
@@ -800,7 +804,7 @@ final class HandBalanceNSView: MonochromeLayerView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -810,8 +814,9 @@ final class HandBalanceNSView: MonochromeLayerView {
     }
 
     private func handsRect() -> CGRect {
-        let captionH: CGFloat = hoveredFinger != nil ? 18 : 0
-        let topH = max(40, bounds.height - 15 - captionH)
+        // The caption fits below the contours. Shrinking their hit paths on
+        // entry makes a stationary pointer repeatedly enter and leave a finger.
+        let topH = max(40, bounds.height - 15)
         let sideW: CGFloat = 58
         return CGRect(x: sideW + 6, y: 14, width: max(40, bounds.width - sideW * 2 - 12), height: max(20, topH - 28))
     }
@@ -849,6 +854,7 @@ final class HandBalanceNSView: MonochromeLayerView {
     override func mouseMoved(with event: NSEvent) {
         let f = hitFinger(convert(event.locationInWindow, from: nil))
         if f != hoveredFinger {
+            cancelDissolve()
             hoveredFinger = f
             markFullRedraw()
         }
@@ -856,6 +862,7 @@ final class HandBalanceNSView: MonochromeLayerView {
 
     override func mouseExited(with event: NSEvent) {
         if hoveredFinger != nil {
+            cancelDissolve()
             hoveredFinger = nil
             markFullRedraw()
         }
@@ -897,6 +904,7 @@ final class HandBalanceNSView: MonochromeLayerView {
             }
         } ?? []
         let focusChanged = linked != self.linkedFocus
+        if focusChanged { cancelDissolve() }
         self.linkedFocus = linked
         applyFingers(
             (liveFeed?.currentReport ?? report).fingers, initial: initial,
@@ -1154,7 +1162,7 @@ final class BreakdownBarsNSView: ReadoutCanvas {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],

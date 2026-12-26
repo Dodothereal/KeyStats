@@ -2,7 +2,6 @@ import AppKit
 import CoreGraphics
 import CoreText
 import Darwin
-import IOSurface
 import QuartzCore
 
 enum PlyWeight: Equatable {
@@ -77,14 +76,11 @@ final class CanvasAction: NSAccessibilityElement {
     }
 }
 
-/// Draw into one grayscale IOSurface per visible canvas. Dirty rectangles and
-/// background copies must cover exactly the same complete device pixels.
+/// Keep the last complete grayscale frame read-only. Core Animation can still
+/// be compositing it (or a transition from it) while the next frame is drawn.
 class MonochromeLayerView: NSView {
-    private var surface: IOSurfaceRef?
-    private var surfaceW = 0
-    private var surfaceH = 0
-    private var surfaceBPR = 0
-    private var surfaceScale: CGFloat = 0
+    private var bitmap: CGContext?
+    private var bitmapScale: CGFloat = 0
     private var fullRedrawPending = true
     private var dirtyRects = [CGRect]()
     private var renderScheduled = false
@@ -93,14 +89,50 @@ class MonochromeLayerView: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
+    var canReuseFrame: Bool { false }
+
+    struct CompletedFrame {
+        fileprivate let bitmap: CGContext
+        fileprivate let size: CGSize
+        fileprivate let scale: CGFloat
+    }
+
+    var completedFrame: CompletedFrame? {
+        guard let bitmap, !fullRedrawPending, dirtyRects.isEmpty else { return nil }
+        return CompletedFrame(bitmap: bitmap, size: bounds.size, scale: bitmapScale)
+    }
+
+    func restoreFrame(_ saved: CompletedFrame) {
+        guard saved.size == bounds.size, saved.scale == window?.backingScaleFactor,
+              let image = saved.bitmap.makeImage() else { return }
+        cancelDissolve()
+        bitmap = saved.bitmap
+        bitmapScale = saved.scale
+        fullRedrawPending = false
+        dirtyRects.removeAll(keepingCapacity: true)
+        present(image, scale: saved.scale)
+    }
+
     override func viewDidHide() {
         super.viewDidHide()
-        releaseBitmap()
+        if canReuseFrame && !fullRedrawPending && dirtyRects.isEmpty {
+            // Drop the composited layer. Keep only the finished grayscale
+            // drawing for a return to the same instrument and window size.
+            cancelDissolve()
+            layer?.contents = nil
+        } else {
+            releaseBitmap()
+        }
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
-        markFullRedraw()
+        if !fullRedrawPending, dirtyRects.isEmpty, let image = bitmap?.makeImage(),
+           window?.backingScaleFactor == bitmapScale {
+            present(image, scale: bitmapScale)
+        } else {
+            markFullRedraw()
+        }
     }
 
     var backgroundGray: Double { 17.0 }
@@ -108,6 +140,7 @@ class MonochromeLayerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         layer?.isOpaque = true
     }
 
@@ -126,7 +159,7 @@ class MonochromeLayerView: NSView {
         super.viewDidChangeBackingProperties()
         if window != nil {
             let newScale = window?.backingScaleFactor ?? 2.0
-            if newScale != surfaceScale {
+            if newScale != bitmapScale {
                 releaseBitmap()
                 markFullRedraw()
             }
@@ -143,20 +176,17 @@ class MonochromeLayerView: NSView {
     func releaseBitmap() {
         cancelDissolve()
         fullRedrawPending = true
-        surface = nil
-        surfaceW = 0
-        surfaceH = 0
-        surfaceBPR = 0
-        surfaceScale = 0
+        bitmap = nil
+        bitmapScale = 0
         dirtyRects.removeAll(keepingCapacity: false)
         layer?.contents = nil
     }
 
     /// Small changes to shading and antialiased edges can blend on the
-    /// compositor. Snapshot just the old dirty pixels before reusing the surface.
+    /// compositor. Only the dirty regions need transition layers.
     func dissolveChanges(over duration: CFTimeInterval, pressed: [CGRect] = []) {
-        guard window != nil, surface != nil, !isHiddenOrHasHiddenAncestor,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard window != nil, bitmap != nil, !isHiddenOrHasHiddenAncestor,
+              !dashboardReduceMotion else { return }
         dissolve = (duration, pressed)
     }
 
@@ -164,23 +194,6 @@ class MonochromeLayerView: NSView {
         dissolve = nil
         for overlay in overlays { overlay.removeFromSuperlayer() }
         overlays.removeAll(keepingCapacity: true)
-    }
-
-    private func snapshot(_ rect: CGRect, base: UnsafeRawPointer, stride: Int, scale: CGFloat) -> CGImage? {
-        let w = Int((rect.width * scale).rounded()), h = Int((rect.height * scale).rounded())
-        let x = Int((rect.minX * scale).rounded()), y = Int((rect.minY * scale).rounded())
-        guard w > 0, h > 0, x >= 0, y >= 0, x + w <= surfaceW, y + h <= surfaceH else { return nil }
-        var copy = Data(count: w * h)
-        copy.withUnsafeMutableBytes { pixels in
-            guard let start = pixels.baseAddress else { return }
-            for row in 0..<h {
-                memcpy(start + row * w, base + (row + y) * stride + x, w)
-            }
-        }
-        guard let provider = CGDataProvider(data: copy as CFData) else { return nil }
-        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
-                       space: PlyArt.graySpace, bitmapInfo: [], provider: provider,
-                       decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
     private func blend(_ previous: [(CGRect, CGImage)], scale: CGFloat) {
@@ -252,7 +265,7 @@ class MonochromeLayerView: NSView {
         }
     }
 
-    /// Optional fast-path background prefill directly in raw IOSurface bytes (returns true if handled).
+    /// Optional fast-path background prefill directly in the new bitmap (returns true if handled).
     func prefillSurfaceRect(
         base: UnsafeMutableRawPointer, bpr: Int, pw: Int, ph: Int, rect: CGRect, scale: CGFloat
     ) -> Bool {
@@ -271,35 +284,10 @@ class MonochromeLayerView: NSView {
     func render(at scale: CGFloat) {
         let pw = max(1, Int((bounds.width * scale).rounded()))
         let ph = max(1, Int((bounds.height * scale).rounded()))
-        let reqBPR = (pw + 63) & ~63
-
-        if surface == nil || pw != surfaceW || ph != surfaceH || scale != surfaceScale {
+        if bitmap?.width != pw || bitmap?.height != ph || scale != bitmapScale {
             cancelDissolve()
-            let props: [CFString: Any] = [
-                kIOSurfaceWidth: pw,
-                kIOSurfaceHeight: ph,
-                kIOSurfaceBytesPerElement: 1,
-                kIOSurfaceBytesPerRow: reqBPR,
-                kIOSurfaceAllocSize: reqBPR * ph,
-                kIOSurfacePixelFormat: UInt32(0x4C303038), // 'L008' 1-byte/px grayscale
-            ]
-            if let s = IOSurfaceCreate(props as CFDictionary) {
-                if let plist = PlyArt.graySpacePlist {
-                    IOSurfaceSetValue(s, kIOSurfaceColorSpace, plist)
-                }
-                surface = s
-                surfaceW = pw
-                surfaceH = ph
-                surfaceBPR = IOSurfaceGetBytesPerRow(s)
-                surfaceScale = scale
-                fullRedrawPending = true
-            } else {
-                return
-            }
+            fullRedrawPending = true
         }
-
-        guard let surf = surface else { return }
-        let bpr = surfaceBPR > 0 ? surfaceBPR : IOSurfaceGetBytesPerRow(surf)
         let rawRects: [CGRect]
         if fullRedrawPending {
             rawRects = [bounds]
@@ -338,13 +326,22 @@ class MonochromeLayerView: NSView {
             return
         }
 
-        guard IOSurfaceLock(surf, [], nil) == kIOReturnSuccess else { return }
-        let base = IOSurfaceGetBaseAddress(surf)
+        // A new destination prevents the compositor from ever seeing a cleared
+        // or half-painted key. Keep partial drawing and copy unchanged pixels
+        // in one contiguous pass. A full redraw needs no copy.
+        let bpr = (pw + 63) & ~63
+        guard let next = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8,
+                                   bytesPerRow: bpr, space: PlyArt.graySpace, bitmapInfo: 0),
+              let base = next.data else { return }
+        if !fullRedrawPending, let source = bitmap?.data {
+            memcpy(base, source, bpr * ph)
+        }
         var previous: [(CGRect, CGImage)] = []
-        if dissolve != nil {
+        if dissolve != nil, let image = bitmap?.makeImage() {
+            let device = CGAffineTransform(scaleX: scale, y: scale)
             for rect in alignedRects {
-                if let image = snapshot(rect, base: base, stride: bpr, scale: scale) {
-                    previous.append((rect, image))
+                if let patch = image.cropping(to: rect.applying(device)) {
+                    previous.append((rect, patch))
                 }
             }
         }
@@ -355,10 +352,7 @@ class MonochromeLayerView: NSView {
                 data: base, width: pw, height: ph,
                 bitsPerComponent: 8, bytesPerRow: bpr,
                 space: PlyArt.graySpace, bitmapInfo: 0)
-            else {
-                IOSurfaceUnlock(surf, [], nil)
-                return
-            }
+            else { return }
             ctx.translateBy(x: 0, y: CGFloat(ph))
             ctx.scaleBy(x: scale, y: -scale)
             ctx.setShouldAntialias(true)
@@ -372,16 +366,18 @@ class MonochromeLayerView: NSView {
             drawMonochrome(in: ctx, dirtyRect: rect, scale: scale)
             ctx.flush()
         }
-        guard IOSurfaceUnlock(surf, [], nil) == kIOReturnSuccess else {
-            releaseBitmap()
-            return
-        }
+        guard let image = next.makeImage() else { return }
+        bitmap = next
+        bitmapScale = scale
         fullRedrawPending = false
         dirtyRects.removeAll(keepingCapacity: true)
+        present(image, scale: scale, previous: previous)
+    }
+
+    private func present(_ image: CGImage, scale: CGFloat, previous: [(CGRect, CGImage)] = []) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.contents = nil
-        layer?.contents = surf
+        layer?.contents = image
         if dissolve != nil { blend(previous, scale: scale) }
         layer?.contentsScale = scale
         layer?.isOpaque = true
@@ -394,7 +390,6 @@ class MonochromeLayerView: NSView {
 
 enum PlyArt {
     static let graySpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2) ?? CGColorSpaceCreateDeviceGray()
-    static let graySpacePlist: CFPropertyList? = graySpace.copyPropertyList()
 
     // Share opaque grayscale colors across draws.
     static let grayTable: [CGColor] = (0...255).map { i in

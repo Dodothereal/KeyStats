@@ -1,6 +1,11 @@
 import AppKit
 import SQLite3
 
+@MainActor
+private var expectReducedMotion: Bool {
+    CommandLine.arguments.contains("--reduce-motion") || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+}
+
 // Run in a separate accessory test application. No system events are posted.
 @MainActor
 private func descendants(_ view: NSView) -> [NSView] {
@@ -37,6 +42,191 @@ private func sendKey(_ keyCode: UInt16, _ characters: String, to view: NSRespond
 }
 
 @MainActor
+private func testNavigation(in win: NSWindow, keyboard: KeyboardNSView, hand: HandBalanceNSView) {
+    let root = win.contentView!
+    let buttons = descendants(root).compactMap { $0 as? PlyClickButton }
+    let motion = !expectReducedMotion
+    let viewport = descendants(root).compactMap { $0 as? DashboardViewport }.first!
+    func segment(_ name: String) -> PlyClickButton {
+        buttons.first { $0.superview is SelectionStrip && $0.accessibilityLabel() == name }!
+    }
+    func activate(_ name: String) {
+        let button = segment(name)
+        requireUI(button.accessibilityPerformPress() && button.isActive, "Activate \(name)")
+        let marker = button.superview!.layer!.sublayers!.first { $0.zPosition < 0 }!
+        requireUI(!marker.isHidden && marker.frame == button.frame, "Selected background matches \(name)")
+        for key in ["position", "bounds"] {
+            requireUI((marker.animation(forKey: key) != nil) == motion, "Animated selection \(name) \(key)")
+        }
+    }
+    func departures() -> Int {
+        viewport.subviews.filter { $0.layer?.animation(forKey: "departure") != nil }.count
+    }
+    func mouse(_ type: NSEvent.EventType, _ location: CGPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+    let toolbar = segment("Today").superview!.superview!
+    let date = buttons.first { $0.superview === toolbar && $0.title == "Today" }!
+    let previous = buttons.first { $0.accessibilityLabel() == "Previous period" }!
+    for size in [NSSize(width: 1370, height: 860), NSSize(width: 1090, height: 705)] {
+        win.setContentSize(size)
+        pump(0.06)
+        let frames = toolbar.subviews.map(\.frame)
+        for name in ["7D", "30D", "All", "Today"] {
+            activate(name)
+            requireUI(date.preferredWidth() <= date.frame.width, "Date always fits its slot")
+            requireUI(frames == toolbar.subviews.map(\.frame), "Toolbar stays fixed for \(name) at \(size.width)")
+        }
+        requireUI(previous.accessibilityPerformPress() && date.title != "Today", "Show a historical date")
+        requireUI(frames == toolbar.subviews.map(\.frame), "Shifting to a past date keeps the toolbar fixed")
+        _ = segment("Today").accessibilityPerformPress()
+    }
+
+    let held = segment("Time held")
+    let face = held.layer!.sublayers!.first!
+    let point = held.convert(CGPoint(x: held.bounds.midX, y: held.bounds.midY), to: nil)
+    let frame = held.frame
+    for view in [held, keyboard, hand] as [NSView] {
+        view.updateTrackingAreas()
+        let areas = view.trackingAreas
+        view.updateTrackingAreas()
+        requireUI(!areas.isEmpty && view.trackingAreas == areas, "Stable tracking areas for \(type(of: view))")
+    }
+    let fingers = (hand.accessibilityChildren() as! [CanvasAction]).map { $0.accessibilityFrame() }
+    let finger = win.convertFromScreen(fingers[2])
+    let hover = mouse(.mouseMoved, CGPoint(x: finger.midX, y: finger.midY))
+    let before = pixels(hand, win.backingScaleFactor)
+    hand.mouseMoved(with: hover)
+    requireUI(pixels(hand, win.backingScaleFactor) != before, "Finger hover highlights the hand")
+    requireUI(fingers == (hand.accessibilityChildren() as! [CanvasAction]).map { $0.accessibilityFrame() },
+              "Finger hit targets stay fixed when the caption appears")
+    hand.mouseExited(with: hover)
+    held.mouseEntered(with: mouse(.mouseMoved, point))
+    pump(0.025)
+    requireUI((face.animationKeys()?.contains { face.animation(forKey: $0) is CATransition } ?? false) == motion, "Hover fades in")
+    sendKey(48, "\t", in: win)
+    requireUI(win.makeFirstResponder(held) && held.keyboardFocus, "Tab navigation has a visible cue")
+    win.sendEvent(mouse(.leftMouseDown, point))
+    requireUI(!held.keyboardFocus && held.focusRingType == .none, "Clicks clear keyboard focus decoration")
+    // AppKit eats the activation click in this deliberately inactive test app.
+    // Send it to the actual hit target without taking focus from the desktop.
+    let target = root.hitTest(point)
+    requireUI(target === held, "The animated rail preserves hit testing")
+    target?.mouseDown(with: mouse(.leftMouseDown, point))
+    requireUI(face.opacity < 1 && (face.transform.m11 < 1) == motion && held.frame == frame,
+              "Press feedback keeps the hit target fixed")
+    target?.mouseUp(with: mouse(.leftMouseUp, point))
+    requireUI(held.isActive && face.opacity == 1 && face.transform.m11 == 1, "Mouse release selects and restores")
+    let response = face.animation(forKey: "transform.scale") as? CAKeyframeAnimation
+    requireUI((response?.values?.count == 3) == motion, "A click within a single frame keeps its press feedback")
+    held.mouseExited(with: mouse(.mouseMoved, point))
+    for name in ["Auto-repeats", "Shortcuts", "Keyboard", "Relief", "Heatmap"] { activate(name) }
+    let initial = toolbar.subviews.map(\.frame)
+    for name in ["Statistics", "Keyboard", "Statistics", "Keyboard"] {
+        let departing = viewport.subviews.first { $0.layer?.animation(forKey: "departure") != nil }
+        let visible = departing?.layer?.presentation()?.opacity
+        activate(name)
+        requireUI(departures() == (motion ? 1 : 0), "Rapid navigation keeps at most one departing page")
+        if let visible, visible > 0.1 {
+            let group = viewport.subviews.compactMap { $0.layer?.animation(forKey: "departure") as? CAAnimationGroup }.first
+            let fade = group?.animations?.compactMap { $0 as? CABasicAnimation }.first { $0.keyPath == "opacity" }
+            let start = (fade?.fromValue as? NSNumber)?.floatValue ?? -1
+            requireUI(abs(start + visible - 1) < 0.15, "A reversal preserves the current blend")
+        }
+        requireUI(initial == toolbar.subviews.map(\.frame), "Changing page keeps the toolbar aligned")
+        if name == "Keyboard" { requireUI(keyboard.layer?.contents != nil, "Incoming keyboard is already drawn") }
+        pump(0.045)
+    }
+    pump(0.4)
+    requireUI(departures() == 0, "Navigation finishes without stale snapshots")
+    let unchanged = pixels(keyboard, win.backingScaleFactor)
+    func center(_ view: NSView) -> CGPoint {
+        view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    }
+    weak var retired: DailyRecordsNSView?
+    autoreleasepool {
+        activate("Statistics")
+        pump(0.4)
+        let chart = descendants(root).compactMap { $0 as? ActivityNSView }.first!
+        let table = descendants(root).compactMap { $0 as? DailyRecordsNSView }.first!
+        retired = table
+        requireUI(root.hitTest(center(chart)) === chart, "Shared chart receives clicks through Statistics")
+        requireUI(root.hitTest(center(table))?.isDescendant(of: table) == true, "Daily records receive clicks")
+        activate("Keyboard")
+        requireUI(root.hitTest(center(keyboard)) === keyboard, "A fading page cannot intercept input")
+        if motion {
+            let layer = table.superview?.layer
+            requireUI(layer?.animation(forKey: "departure") != nil &&
+                      layer?.sublayers?.first?.zPosition == -1, "The table stays above its departing artwork")
+        }
+        requireUI(keyboard.layer?.contents != nil && pixels(keyboard, win.backingScaleFactor) == unchanged,
+                  "An unchanged keyboard returns with identical pixels")
+    }
+    pump(0.4)
+    requireUI(retired == nil && departures() == 0, "The departing table is released")
+    let list = descendants(root).compactMap { $0 as? RankingListNSView }.first!
+    activate("Shortcuts")
+    list.renderNowIfNeeded()
+    let replaced = list.layer?.sublayers?.contains { $0.animation(forKey: "liveChange") != nil } ?? false
+    requireUI(replaced == motion, "A new list fades in when rows have no shared keys")
+    activate("Keyboard")
+    pump(0.55)
+    func atCenter(_ action: CanvasAction) -> NSEvent {
+        let frame = win.convertFromScreen(action.accessibilityFrame())
+        return mouse(.mouseMoved, CGPoint(x: frame.midX, y: frame.midY))
+    }
+    let key = (keyboard.accessibilityChildren() as! [CanvasAction]).first { $0.accessibilityLabel()!.contains("1,200") }!
+    let row = (list.accessibilityChildren() as! [CanvasAction])[0]
+    let keyEvent = atCenter(key), rowEvent = atCenter(row)
+    let resting = pixels(keyboard, win.backingScaleFactor)
+    keyboard.mouseEntered(with: keyEvent)
+    keyboard.advancePose(to: 1)
+    let lit = pixels(keyboard, win.backingScaleFactor)
+    requireUI(lit != resting, "Key hover lights the corresponding cap")
+    list.mouseEntered(with: rowEvent)
+    keyboard.mouseExited(with: keyEvent)
+    keyboard.advancePose(to: 1)
+    requireUI(lit == pixels(keyboard, win.backingScaleFactor), "A late keyboard exit preserves row hover")
+    keyboard.mouseEntered(with: keyEvent)
+    list.mouseExited(with: rowEvent)
+    keyboard.advancePose(to: 1)
+    requireUI(lit == pixels(keyboard, win.backingScaleFactor), "A late row exit preserves key hover")
+    keyboard.mouseExited(with: keyEvent)
+    keyboard.advancePose(to: 1)
+    requireUI(resting == pixels(keyboard, win.backingScaleFactor), "Exiting both controls removes linked hover")
+    let expand = buttons.first { $0.accessibilityLabel() == "Expand or restore keyboard" }!
+    requireUI(expand.accessibilityPerformPress(), "Expand the keyboard")
+    let bigger = pixels(keyboard, win.backingScaleFactor)
+    requireUI(bigger.count > resting.count && expand.accessibilityPerformPress(), "Restore the smaller keyboard")
+    requireUI(pixels(keyboard, win.backingScaleFactor) == resting, "Restoring preserves the whole keyboard")
+    requireUI(expand.accessibilityPerformPress() && pixels(keyboard, win.backingScaleFactor) == bigger,
+              "Expanding again preserves the whole keyboard")
+    pump(0.42)
+    let enlargedKey = (keyboard.accessibilityChildren() as! [CanvasAction]).first {
+        $0.accessibilityLabel() == key.accessibilityLabel()
+    }!
+    keyboard.mouseEntered(with: atCenter(enlargedKey))
+    keyboard.advancePose(to: 1)
+    requireUI(expand.accessibilityPerformPress(), "Restore with a different highlight")
+    requireUI(pixels(keyboard, win.backingScaleFactor) == lit, "An old size never restores a stale highlight")
+    keyboard.mouseExited(with: keyEvent)
+    keyboard.advancePose(to: 1)
+    pump(0.42)
+    if motion {
+        let pad = buttons.first { $0.accessibilityLabel() == "Number pad" }!
+        requireUI(pad.accessibilityPerformPress(), "Start pad animation")
+        keyboard.mouseDown(with: mouse(.leftMouseDown, keyEvent.locationInWindow))
+        let selected = (keyboard.accessibilityChildren() as! [CanvasAction]).first { $0.isAccessibilitySelected() }
+        requireUI(selected?.accessibilityLabel() == key.accessibilityLabel(), "Click the visible key while the pad moves")
+        win.cancelOperation(nil)
+        requireUI(pad.accessibilityPerformPress(), "Return the pad to its original position")
+    }
+    print("PASS. Stable toolbar and hover targets, pointer and Tab focus, press feedback, sliding markers and page transitions.")
+}
+
+@MainActor
 func testWindows() throws {
     let domain = Bundle.main.bundleIdentifier ?? ""
     requireUI(domain.hasPrefix("app.devved.keystats.uitests.") && !Channel.isDashboard,
@@ -66,12 +256,12 @@ func testWindows() throws {
     for i in 1...500 { try store.remember(Run(seconds: 60, count: i, peak: 12)) }
     PracticeScore.history = (1...500).map { PracticeScore(seconds: 30, wpm: $0, accuracy: 99) }
     let tracker = Tracker(store: store)
-    func update(_ presses: Int) {
+    func update(_ presses: Int, speed: Int = 3) {
         row[0]?.presses = presses
         tracker.apply(Snapshot(listening: true, paused: false, reset: false,
                                fullLiveHours: true, timeChanged: false,
                                speedAnchorSec: Int(Date().timeIntervalSince1970),
-                               speedEntries: [(0, 3)], pace: [h: Pace(active: 4, peak: 700, presses: presses + 835)],
+                               speedEntries: [(0, speed)], pace: [h: Pace(active: 4, peak: 700, presses: presses + 835)],
                                liveHours: [h: row], problem: nil))
     }
     update(1200)
@@ -110,24 +300,52 @@ func testWindows() throws {
     requireUI(activity.accessibilityChildren()?.count == 24, "Chart exposes 24 hourly bars")
     let hand = descendants(root).compactMap { $0 as? HandBalanceNSView }.first!
     requireUI(hand.accessibilityChildren()?.count == 12, "Hand and finger filters")
+    testNavigation(in: win, keyboard: keyboard, hand: hand)
     pump(0.55)
+    let total = descendants(root).compactMap { $0 as? OverviewStatsNSView }.first!
     update(1201)
     pump(0.05)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    let rolling = total.layer?.sublayers?.first { $0.animation(forKey: "numericText") != nil }
+    requireUI((rolling != nil) == !expectReducedMotion,
+              "Roll the changed digits in the main total")
+    if let rolling { requireUI(rolling.frame.width < 40, "Only the last digit changes from 2,035 to 2,036") }
+    if !expectReducedMotion {
         for view in [keyboard, activity, hand] as [NSView] {
             let transitions = view.layer?.sublayers?.filter { $0.animation(forKey: "liveChange") != nil } ?? []
             requireUI(!transitions.isEmpty, "A live change animates in \(type(of: view))")
         }
     }
     pump(0.55)
-    for view in [keyboard, activity, hand] as [NSView] {
+    for view in [keyboard, activity, hand, total] as [NSView] {
         requireUI(view.layer?.sublayers?.isEmpty != false, "Finished live transitions release their temporary images")
     }
+    win.setContentSize(NSSize(width: 1370, height: 860))
+    pump(0.15)
+    let rate = descendants(root).compactMap { $0 as? LiveRateNSView }.first!
+    requireUI(!rate.isHiddenOrHasHiddenAncestor && rate.accessibilityLabel()!.hasPrefix("3 "), "Visible live rate")
+    let image = keyboard.layer!.contents as! CGImage
+    let prior = total.accessibilityLabel()
+    controller.setApplicationHidden(true)
+    update(1250, speed: 10)
+    controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: win))
+    controller.setApplicationHidden(false)
+    update(1300, speed: 24)
+    pump(0.1)
+    requireUI(rate.suspended && rate.accessibilityLabel()!.hasPrefix("3 ") && total.accessibilityLabel() == prior,
+              "Hidden and minimized windows leave the rate and report alone")
+    requireUI(keyboard.layer!.contents as! CGImage === image, "No new keyboard frame while minimized")
+    controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: win))
+    requireUI(!rate.suspended && rate.accessibilityLabel()!.hasPrefix("24 ") && total.accessibilityLabel()!.contains("2,135"),
+              "Returning to the dashboard picks up all hidden activity")
+    update(1201)
+    win.setContentSize(NSSize(width: 1090, height: 705))
+    pump(0.55)
+    print("PASS. Main total rolls only the changed digit. Hiding and minimizing defer live paints until restore.")
     requireUI(button("Relief").accessibilityPerformPress(), "Enter Relief")
     pump(0.7)
     update(1202)
     pump(0.05)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if !expectReducedMotion {
         requireUI(keyboard.layer?.sublayers?.contains { $0.animation(forKey: "liveChange") != nil } == true,
                   "Subpixel changes in Relief blend the affected keys")
     }
@@ -138,7 +356,7 @@ func testWindows() throws {
     pump(0.14)
     let intermediate = pixels(keyboard, scale)
     pump(0.48)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if !expectReducedMotion {
         requireUI(pixels(keyboard, scale) != intermediate, "Larger changes still interpolate Relief geometry")
     }
     checkIncremental(keyboard, scale, "settled Relief after projected motion")
@@ -150,7 +368,7 @@ func testWindows() throws {
     sendKey(36, "\r", to: list, in: win)
     requireUI((list.accessibilityChildren() as? [CanvasAction])?.contains { $0.isAccessibilitySelected() } == true,
               "Return selects the focused ranking row")
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if !expectReducedMotion {
         requireUI(descendants(root).contains {
             $0.layer?.animation(forKey: "layoutPosition") != nil && $0.layer?.animation(forKey: "reveal") != nil
         }, "Selecting a key animates its detail view")
@@ -158,7 +376,7 @@ func testWindows() throws {
     win.cancelOperation(nil)
     requireUI(button("Next breakdown").accessibilityPerformPress(), "Switch breakdown")
     let filters = descendants(root).compactMap { $0 as? BreakdownBarsNSView }.first!
-    requireUI((filters.layer?.animation(forKey: "reveal") != nil) == !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+    requireUI((filters.layer?.animation(forKey: "reveal") != nil) == !expectReducedMotion,
               "Switching breakdowns respects Reduce Motion")
     requireUI(button("Previous breakdown").accessibilityPerformPress(), "Return to hand balance")
     requireUI(button("Shortcuts").accessibilityPerformPress(), "Enter shortcut mode")
@@ -186,7 +404,7 @@ func testWindows() throws {
     requireUI(list.isHiddenOrHasHiddenAncestor && list.layer?.contents == nil, "Hidden ranking releases its backing")
     update(1201)
     requireUI(button("Expand or restore keyboard").accessibilityPerformPress(), "Restore")
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if !expectReducedMotion {
         requireUI(keyboard.layer?.animation(forKey: "keyboardSize") != nil, "Keyboard restoration animates")
     }
     weak var released: DailyRecordsNSView?
@@ -253,7 +471,7 @@ func testWindows() throws {
         requireUI(days.activity.days.first == h / 24, "Today moves to the top after a press change")
         requireUI(table.selectedRow == 1 && days.activity.days[table.selectedRow] == selectedDay,
                   "Live reordering follows the selected date (index=\(table.selectedRow), need 1)")
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !expectReducedMotion {
             requireUI(table.view(atColumn: 0, row: 1, makeIfNecessary: true) === selectedView,
                       "Live sorting moves the visible day instead of relabeling its slot")
         }
@@ -284,7 +502,7 @@ func testWindows() throws {
     print("PASS. Statistics totals, pace, graphs, independent brushing, daily sorting and drilldown.")
     print("PASS. Menu shortcuts, keyboard focus, toggles, ranking actions and hidden view updates.")
 
-    let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let motion = !expectReducedMotion
     @MainActor func moving(_ view: NSView, _ key: String) -> Bool {
         view.layer?.sublayers?.contains { layer in
             layer.animation(forKey: key) != nil || layer.sublayers?.contains { $0.animation(forKey: key) != nil } == true
@@ -372,7 +590,7 @@ func testWindows() throws {
         report.amounts[8] = 101
         feed.pushReport(report, liveTick: true)
         pump(0.04)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !expectReducedMotion {
             let tiles = rank.layer?.sublayers?.first?.sublayers?.filter { $0.animation(forKey: "reorder") != nil } ?? []
             requireUI(tiles.count == 2, "Slide only the two reordered rows")
             let tile = tiles.last!
@@ -620,6 +838,17 @@ func testWindows() throws {
     pump(0.08)
     let updateToolbarBtn = button("Update to 9.9.9")
     requireUI(!updateToolbarBtn.isHiddenOrHasHiddenAncestor, "Toolbar update button appears when newer release is cached")
+    for width: CGFloat in [1090, 1370, 1090] {
+        win.setContentSize(NSSize(width: width, height: 705))
+        pump(0.05)
+        let badge = updateToolbarBtn as! PlyClickButton
+        let controls = badge.superview!.subviews.filter { !$0.isHidden }.sorted { $0.frame.minX < $1.frame.minX }
+        requireUI(!badge.isHidden && badge.preferredWidth() <= badge.bounds.width,
+                  "The update badge fits at \(width) points")
+        for (lhs, rhs) in zip(controls, controls.dropFirst()) {
+            requireUI(lhs.frame.maxX <= rhs.frame.minX, "No toolbar overlap with a pending update at \(width) points")
+        }
+    }
 
     weak var updSheet: NSWindow?
     weak var updVC: NSViewController?

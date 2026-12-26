@@ -28,6 +28,11 @@
 - (BOOL)validCache { return _viewedBucketValid; }
 - (BOOL)inFlight { return _outBuf != NULL; }
 - (BOOL)coalesced { return _hasPendingPub; }
+- (BOOL)dashboardIdle {
+    return _childPid == -1 && !_viewing && !_refreshTimer && !_viewedBucketValid &&
+        !_viewedBucket && !_dirtyChords && _readFd == -1 && _writeFd == -1 &&
+        !_readSource && !_writeSource && !_outBuf && !_hasPendingPub;
+}
 - (pid_t)child { return _childPid; }
 - (BOOL)closing { return _childClosing; }
 - (sqlite3 *)database { return _db; }

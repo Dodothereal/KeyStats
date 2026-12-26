@@ -30,7 +30,12 @@ final class RankingListNSView: ReadoutCanvas {
 
     private var rows = [Int]()
     private var scrollOffset: CGFloat = 0 {
-        didSet { if scrollOffset != oldValue { resetReadouts() } }
+        didSet {
+            if scrollOffset != oldValue {
+                cancelDissolve()
+                resetReadouts()
+            }
+        }
     }
     private let rowHeight: CGFloat = 43
     private var trackingArea: NSTrackingArea?
@@ -156,7 +161,7 @@ final class RankingListNSView: ReadoutCanvas {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -178,28 +183,20 @@ final class RankingListNSView: ReadoutCanvas {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        mouseMoved(with: event)
+        pointerInside = true
+        onHover?(rowKey(at: convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseMoved(with event: NSEvent) {
         pointerInside = true
         let p = convert(event.locationInWindow, from: nil)
         let k = rowKey(at: p)
-        if k != hover {
-            let old = hover
-            hover = k
-            onHover?(k)
-            invalidateRows(old, k)
-        }
+        if k != hover { onHover?(k) }
     }
 
     override func mouseExited(with event: NSEvent) {
         pointerInside = false
-        if let old = hover {
-            hover = nil
-            onHover?(nil)
-            invalidateRows(old, nil)
-        }
+        if hover != nil { onHover?(nil) }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -224,12 +221,7 @@ final class RankingListNSView: ReadoutCanvas {
         guard pointerInside || (win.isKeyWindow && bounds.contains(p)) else { return }
         pointerInside = bounds.contains(p)
         let k = pointerInside ? rowKey(at: p) : nil
-        if k != hover {
-            let old = hover
-            hover = k
-            onHover?(k)
-            invalidateRows(old, k)
-        }
+        if k != hover { onHover?(k) }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -245,6 +237,7 @@ final class RankingListNSView: ReadoutCanvas {
     }
 
     private func invalidateRows(_ a: Int?, _ b: Int?) {
+        cancelDissolve()
         var dirty = CGRect.null
         for target in [a, b] {
             guard let target, let idx = rows.firstIndex(of: target) else { continue }
@@ -282,7 +275,8 @@ final class RankingListNSView: ReadoutCanvas {
             || descending != self.descending || liveFeed.currentReport.revision != self.report.revision
         let oldHover = self.hover
         let oldSelection = self.selection
-        if metric != self.metric { resetReadouts() }
+        let changedMetric = metric != self.metric
+        if changedMetric { resetReadouts() }
 
         self.metric = metric
         self.board = board
@@ -295,7 +289,11 @@ final class RankingListNSView: ReadoutCanvas {
 
         if needsRefilter {
             if groupOrQueryChanged { scrollOffset = 0 }
+            cancelDissolve()
             applyReport(liveFeed.currentReport, liveTick: false)
+            // Keys and shortcuts share no row IDs to slide between. Fade the
+            // old list in that case, keeping the interactive rows up to date.
+            if changedMetric && movingRows.isEmpty { dissolveChanges(over: 0.22) }
         } else if oldHover != hover || oldSelection != selection {
             invalidateRows(oldHover, hover)
             invalidateRows(oldSelection, selection)
@@ -367,7 +365,7 @@ final class RankingListNSView: ReadoutCanvas {
         })
         stopReordering()
         guard let window, let layer, bounds.width > 40, !isHiddenOrHasHiddenAncestor,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+              !dashboardReduceMotion else { return }
         let group = CALayer()
         group.frame = bounds
         group.masksToBounds = true

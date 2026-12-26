@@ -190,6 +190,28 @@ private struct KeyRaster {
     }
 }
 
+// A pose is normally just a target. If input interrupts a transition, keep
+// the actual visual values at that instant as the next starting point. Never
+// jump to the last target, even on a trip across several keys in one frame.
+private struct KeyFace: Equatable {
+    let level, lit, faded, digits, count: Double
+}
+
+private struct Inlay: Equatable {
+    let id: Int
+    let metric: Metric
+    let reading: Int
+    let total: Int
+    let digits: Bool
+    var opacity = 1.0
+    var offset = 0.0
+}
+
+private struct Trace: Equatable {
+    let keys: [Int]
+    var length = 1.0
+}
+
 private struct Pose: Equatable {
     var heat: [Int: Int]
     var maximum: Int
@@ -204,6 +226,11 @@ private struct Pose: Equatable {
     var total: Int
     var reading: Int
     var routeKeys: [Int]
+    var extent: Double
+    var shortcuts: Double
+    var inlays = [Inlay]()
+    var traces = [Trace]()
+    private var faces = [Int: KeyFace]()
 
     init(
         heat: [Int: Int], maximum: Int, digits: Bool, pad: Bool, layout: Legend, pc: Bool,
@@ -221,11 +248,17 @@ private struct Pose: Equatable {
         self.route = route
         self.total = total
         self.reading = reading
+        extent = pad ? 1 : 0
+        shortcuts = metric == .shortcuts ? 1 : 0
+        if let id = route ?? (focus != selected ? focus : nil) {
+            inlays = [Inlay(id: id, metric: metric, reading: reading, total: total, digits: digits)]
+        }
         if let route {
             self.routeKeys = chordKeys(route).map { k in
                 if let focus, modifierBit(focus) != 0, modifierBit(k) == modifierBit(focus) { return focus }
                 return k
             }
+            traces = [Trace(keys: routeKeys)]
         } else {
             self.routeKeys = []
         }
@@ -239,21 +272,88 @@ private struct Pose: Equatable {
         return pow(unit(Double(v) / Double(maximum)), 0.53)
     }
 
-    @inline(__always)
-    func lit(_ k: Int) -> Double {
-        if metric == .shortcuts && route != nil { return routeKeys.contains(k) ? 1 : 0 }
-        return focus == k ? 1 : 0
+    func face(_ k: Int) -> KeyFace {
+        if let sampled = faces[k] { return sampled }
+        let lit = metric == .shortcuts && route != nil ? routeKeys.contains(k) : focus == k
+        let fade = k == -1 || lit ? 0.0 : metric == .shortcuts ? 0.68 : selected == nil ? 0 : 0.63
+        return KeyFace(level: level(k), lit: lit ? 1 : 0, faded: fade,
+                       digits: digits ? 1 : 0, count: Double(heat[k] ?? 0))
     }
 
-    @inline(__always)
-    func fade(_ k: Int) -> Double {
-        if k == -1 || lit(k) > 0 { return 0 }
-        return metric == .shortcuts ? 0.68 : selected == nil ? 0 : 0.63
+    func face(_ cap: Cap, toward next: Pose, phase: Double) -> KeyFace {
+        let a = face(cap.id), b = next.face(cap.id)
+        let delay = min(0.2, 0.012 * Double(cap.x) + 0.01 * Double(cap.y))
+        let f = settle((phase - delay) / (1 - delay)), t = settle(phase)
+        func opacity(_ start: Double, _ end: Double) -> Double {
+            let value = mix(start, end, t)
+            // End subpixel fades on the same frame whether or not a new
+            // hover interrupts us. This bounds the number of retiring keys.
+            return abs(value - end) < 0.001 ? end : value
+        }
+        return KeyFace(level: mix(a.level, b.level, f), lit: opacity(a.lit, b.lit),
+                       faded: opacity(a.faded, b.faded), digits: mix(a.digits, b.digits, f),
+                       count: mix(a.count, b.count, f))
+    }
+
+    // Only keep the visible parts of a retiring label or shortcut. Scrubbing
+    // back to a key reverses its travel instead of drawing a duplicate.
+    func inlays(toward next: Pose, phase: Double) -> [Inlay] {
+        let t = settle(phase)
+        if t == 0 { return inlays }
+        var result = [Inlay]()
+        var incoming = next.inlays.first
+        for var item in inlays {
+            if var new = incoming, item.id == new.id {
+                new.opacity = mix(item.opacity, 1, t)
+                new.offset = mix(item.offset, 0, t)
+                incoming = new
+            } else {
+                item.opacity *= 1 - t
+                item.offset = mix(item.offset, -1, t)
+                if item.opacity > 0.003 { result.append(item) }
+            }
+        }
+        if var item = incoming {
+            if !inlays.contains(where: { $0.id == item.id }) {
+                item.opacity = t
+                item.offset = 1 - t
+            }
+            result.append(item)
+        }
+        return result
+    }
+
+    func traces(toward next: Pose, phase: Double) -> [Trace] {
+        if phase == 0 { return traces }
+        var result = [Trace]()
+        var from = 0.0
+        for var trace in traces {
+            if trace.keys == next.routeKeys { from = trace.length; continue }
+            trace.length *= 1 - settle(phase)
+            if trace.length > 0.003 { result.append(trace) }
+        }
+        if !next.routeKeys.isEmpty {
+            let progress = mix(from, 1, 1 - pow(1 - phase, 4))
+            let q = mix(shortcuts, next.shortcuts, settle(phase))
+            result.append(Trace(keys: next.routeKeys, length: min(q, progress)))
+        }
+        return result
+    }
+
+    func sampled(toward next: Pose, phase: Double, board: Board) -> Pose {
+        if phase == 0 { return self }
+        var start = next
+        start.extent = mix(extent, next.extent, settle(phase))
+        start.shortcuts = mix(shortcuts, next.shortcuts, settle(phase))
+        start.inlays = inlays(toward: next, phase: phase)
+        start.traces = traces(toward: next, phase: phase)
+        for cap in board.caps { start.faces[cap.id] = face(cap, toward: next, phase: phase) }
+        return start
     }
 
     func hasSameLayout(as other: Self) -> Bool {
-        pc == other.pc && layout == other.layout && pad == other.pad && metric == other.metric
-            && digits == other.digits
+        pc == other.pc && layout == other.layout && extent == other.extent &&
+            shortcuts == other.shortcuts && metric == other.metric && digits == other.digits
     }
 
     func duration(from old: Self) -> Double {
@@ -394,10 +494,8 @@ final class KeyboardNSView: MonochromeLayerView {
         let scale: CGFloat
         let pad: Bool
         let tilt: Double
-        let shortcuts: Bool
         let pc: Bool
         let layout: Legend
-        let routeKeys: [Int]
     }
 
     private weak var feed: LiveFeed?
@@ -434,19 +532,45 @@ final class KeyboardNSView: MonochromeLayerView {
     private var currentHover: Int?
     private var casePixels: [UInt8]?
     private var caseKey: CaseCacheKey?
-    private var caseEvictWork: DispatchWorkItem?
-    private var lastEvictionRequest: CFTimeInterval = 0
+    private var routeCache: (keys: [Int], pixels: [UInt8])?
     private var casePrefilledCurrentRect = false
     private var tracePrefilledCurrentRect = false
 
     override var backgroundGray: Double { 17.0 }
 
+    private var alternateSize: (pose: Pose, tilt: Double, frame: CompletedFrame)?
+
+    // Keep at most one other size for Expand / Restore. Live counts, key
+    // highlights and geometry must all match before reusing a finished frame.
+    func resizeBoard(to target: CGRect, expandingOrRestoring: Bool) {
+        guard target.size != bounds.size else { frame = target; return }
+        guard expandingOrRestoring, canReuseFrame, let pose = currentPose else {
+            alternateSize = nil
+            frame = target
+            return
+        }
+        let previous = alternateSize
+        alternateSize = completedFrame.map { (pose, tilt, $0) }
+        frame = target
+        if let previous, previous.pose == pose, previous.tilt == tilt {
+            restoreFrame(previous.frame)
+        }
+    }
+
+    override var canReuseFrame: Bool {
+        window?.isVisible == true && priorPose == nil && !tiltAnimating && flashes.isEmpty
+    }
+
     override func releaseBitmap() {
         super.releaseBitmap()
-        caseEvictWork?.cancel()
-        caseEvictWork = nil
+        releaseDrawingCaches()
+    }
+
+    func releaseDrawingCaches() {
+        alternateSize = nil
         casePixels = nil
         caseKey = nil
+        routeCache = nil
         keyScratch.release()
     }
 
@@ -469,7 +593,7 @@ final class KeyboardNSView: MonochromeLayerView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard trackingArea == nil else { return }  // .inVisibleRect follows resizes
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -478,20 +602,18 @@ final class KeyboardNSView: MonochromeLayerView {
         trackingArea = area
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        onHover?(hit(convert(event.locationInWindow, from: nil)))
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let id = hit(p)
-        if id != currentHover {
-            currentHover = id
-            onHover?(id)
-        }
+        if id != currentHover { onHover?(id) }
     }
 
     override func mouseExited(with event: NSEvent) {
-        if currentHover != nil {
-            currentHover = nil
-            onHover?(nil)
-        }
+        if currentHover != nil { onHover?(nil) }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -537,15 +659,13 @@ final class KeyboardNSView: MonochromeLayerView {
             tiltTo = targetTilt
             tiltStart = now
             tiltAnimating = true
-            markFullRedraw()
         }
 
         applyReport(liveFeed.currentReport, initial: initial, liveTick: false)
     }
 
     override func viewDidChangeBackingProperties() {
-        casePixels = nil
-        caseKey = nil
+        releaseDrawingCaches()
         super.viewDidChangeBackingProperties()
     }
 
@@ -575,57 +695,39 @@ final class KeyboardNSView: MonochromeLayerView {
         }
         lastPulse = pulse
 
-        if initial || currentPose == nil {
-            currentPose = pose
-            priorPose = nil
-            needsFull = true
-        } else if let old = currentPose, old != pose {
-            currentPose = pose
-            if reduced {
+        if initial || reduced || currentPose == nil {
+            if initial || priorPose != nil || currentPose != pose {
                 cancelDissolve()
                 priorPose = nil
+                currentPose = pose
                 needsFull = true
-            } else {
-                let layoutOrModeChanged =
-                    !old.hasSameLayout(as: pose) || old.selected != pose.selected
-                    || old.focus != pose.focus || old.route != pose.route
-
-                if liveTick && !layoutOrModeChanged {
-                    // A change smaller than one physical pixel can blend
-                    // between the two exact rasters. Larger movements still
-                    // need the continuous 3D projection on the display link.
-                    if movesRaisedKey(old: old, new: pose) {
-                        cancelDissolve()
-                        priorPose = old
-                        poseStart = now
-                        poseProgress = 0
-                        poseDuration = pose.duration(from: old)
-                        needsFull = true
-                    } else if priorPose == nil && !tiltAnimating {
-                        invalidateChangedKeys(old: old, new: pose, live: true)
-                    } else {
-                        needsFull = true
-                    }
-                } else if let prior = priorPose,
-                    prior.heat != pose.heat && old.heat == pose.heat && pose.digits == old.digits
-                        && pose.layout == old.layout && pose.pad == old.pad && pose.metric == old.metric
-                {
-                    needsFull = true
-                } else if !layoutOrModeChanged && pose.maxHeatDelta(from: old) < 0.008 {
-                    if priorPose == nil {
-                        invalidateChangedKeys(old: old, new: pose)
-                        needsFull = false
-                    } else {
-                        needsFull = true
-                    }
+            }
+        } else if let old = currentPose, old != pose {
+            currentPose = pose
+            let sameInteraction = old.hasSameLayout(as: pose) && old.selected == pose.selected
+                && old.focus == pose.focus && old.route == pose.route
+            let subtle = sameInteraction && (liveTick
+                ? !movesRaisedKey(old: old, new: pose)
+                : pose.maxHeatDelta(from: old) < 0.008)
+            if subtle {
+                if priorPose == nil && !tiltAnimating {
+                    invalidateChangedKeys(old: old, new: pose, live: liveTick)
                 } else {
-                    cancelDissolve()
-                    priorPose = old
-                    poseStart = now
-                    poseProgress = 0
-                    poseDuration = pose.duration(from: old)
+                    // Let the running transition reach the updated target.
                     needsFull = true
                 }
+            } else if let prior = priorPose, (prior.layout != old.layout || prior.pc != old.pc),
+                      pose.layout == old.layout && pose.pc == old.pc {
+                // A pointer event must not skip the rest of a layout wipe.
+                needsFull = true
+            } else {
+                cancelDissolve()
+                priorPose = priorPose?.sampled(toward: old, phase: poseProgress, board: board) ?? old
+                poseStart = now
+                poseProgress = 0
+                poseDuration = pose.duration(from: old)
+                // Phase zero is already on screen. The first display tick
+                // invalidates the affected keys or the changing projection.
             }
         }
 
@@ -716,14 +818,11 @@ final class KeyboardNSView: MonochromeLayerView {
     }
 
     override func viewDidHide() {
+        alternateSize = nil
         super.viewDidHide()
         flashWork?.cancel()
         flashes.removeAll()
         lastPulse.removeAll()
-        caseEvictWork?.cancel()
-        caseKey = nil
-        casePixels = nil
-        keyScratch.release()
         priorPose = nil
         PlyArt.releaseTransitionPlates()
         tilt = tiltTo
@@ -757,11 +856,9 @@ final class KeyboardNSView: MonochromeLayerView {
     func advancePose(to phase: Double) {
         guard let old = priorPose, let now = currentPose else { return }
         poseProgress = unit(phase)
-        guard poseProgress < 1 else {
+        if poseProgress == 1 {
             priorPose = nil
             PlyArt.releaseTransitionPlates()
-            markFullRedraw()
-            return
         }
         guard !tiltAnimating, old.hasSameLayout(as: now) else { markFullRedraw(); return }
         let g = Projection(bounds.size, board.width + (now.pad ? 4.36 : 0), CGFloat(unit(tilt)),
@@ -769,10 +866,10 @@ final class KeyboardNSView: MonochromeLayerView {
 
         // Enclose the entire old and new trace so no clipped curve changes
         // its antialiasing while a shortcut is growing or disappearing.
-        if old.routeKeys != now.routeKeys {
+        if old.traces != now.traces {
             var trace = CGRect.null
-            for ids in [old.routeKeys, now.routeKeys] {
-                for segment in traceSegments(board, g, ids) {
+            for path in old.traces + now.traces {
+                for segment in traceSegments(board, g, path.keys) {
                     for p in segment { trace = trace.union(CGRect(origin: p, size: .zero)) }
                 }
             }
@@ -781,12 +878,10 @@ final class KeyboardNSView: MonochromeLayerView {
 
         for c in board.caps where c.row != 7 || now.pad {
             let k = c.id
-            let a = old.level(k), b = now.level(k)
-            let inlay = k == 49 && !now.pc &&
-                (old.route != nil || now.route != nil || old.focus != old.selected || now.focus != now.selected)
-            guard a != b || old.lit(k) != now.lit(k) || old.fade(k) != now.fade(k) || inlay
-                    || (now.digits && old.heat[k] != now.heat[k]) else { continue }
-            markDirty(g.paintBounds(c, max(a, b)))
+            let a = old.face(k), b = now.face(k)
+            let inlay = k == 49 && !now.pc && old.inlays != now.inlays
+            guard a != b || inlay else { continue }
+            markDirty(g.paintBounds(c, max(a.level, b.level)))
         }
     }
 
@@ -826,14 +921,42 @@ final class KeyboardNSView: MonochromeLayerView {
         }
     }
 
-    private func hit(_ p: CGPoint) -> Int? {
+    /// Bounds of the drawn board in the parent, excluding the letterboxing
+    /// above and below it. Use the visible size if a resize is interrupted.
+    func boardFrame(presentation: Bool) -> CGRect {
+        guard let pose = currentPose, !bounds.isEmpty else { return .zero }
+        let extent = presentation ? mix(priorPose?.extent ?? pose.extent, pose.extent, settle(poseProgress)) : pose.extent
+        let g = Projection(bounds.size, board.width + 4.36 * extent, CGFloat(unit(tilt)), pose.shortcuts)
+        let boardRect = CGRect(x: 0, y: 0, width: g.width, height: g.height).applying(g.transform)
+        let shown = presentation ? layer?.presentation()?.frame ?? frame : frame
+        let scale = CGAffineTransform(scaleX: shown.width / bounds.width, y: shown.height / bounds.height)
+        return boardRect.applying(scale).offsetBy(dx: shown.minX, dy: shown.minY)
+    }
+
+    private func hit(_ point: CGPoint) -> Int? {
         guard let target = currentPose, bounds.width > 0, bounds.height > 0 else { return nil }
-        let g = Projection(
-            bounds.size, board.width + (target.pad ? 4.36 : 0), CGFloat(unit(tilt)),
-            target.metric == .shortcuts ? 1 : 0)
+        var p = point
+        if layer?.animation(forKey: "keyboardSize") != nil, let shown = layer?.presentation()?.frame,
+           !shown.isEmpty {
+            p.x = (p.x + frame.minX - shown.minX) * bounds.width / shown.width
+            p.y = (p.y + frame.minY - shown.minY) * bounds.height / shown.height
+        }
+        // Follow the displayed pad width and Relief heights. A press or a
+        // highlight on an individual key must not move its own hit target.
+        let old = priorPose ?? target
+        let t = settle(poseProgress)
+        let extent = mix(old.extent, target.extent, t)
+        let g = Projection(bounds.size, board.width + 4.36 * extent, CGFloat(unit(tilt)),
+                           mix(old.shortcuts, target.shortcuts, t))
         let q = p.applying(g.transform.inverted())
-        for c in board.caps.reversed() where c.row != 7 || target.pad {
-            let r = g.rect(c, target.level(c.id))
+        for var c in board.caps.reversed() where c.row != 7 || extent > 0 {
+            let level = priorPose == nil || tilt == 0 ? target.level(c.id)
+                : old.face(c, toward: target, phase: poseProgress).level
+            if c.row == 7 && extent < 1 {
+                guard q.x >= (board.width + 0.18) * g.u else { continue }
+                c.x -= 4.36 * (1 - extent)
+            }
+            let r = g.rect(c, level)
             if r.contains(q) && (!c.iso || g.cgPath(c, r).contains(q)) { return c.id }
         }
         return nil
@@ -883,73 +1006,63 @@ final class KeyboardNSView: MonochromeLayerView {
         }
     }
 
-    private func scheduleCaseEviction() {
-        // Several regions and animation frames may all use the same case.
-        let now = CACurrentMediaTime()
-        guard caseEvictWork == nil || now - lastEvictionRequest >= 1 else { return }
-        lastEvictionRequest = now
-        caseEvictWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.caseEvictWork = nil
-            self.casePixels = nil
-            self.caseKey = nil
-            malloc_zone_pressure_relief(nil, 0)
-        }
-        caseEvictWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
-    }
-
     override func prefillSurfaceRect(
         base: UnsafeMutableRawPointer, bpr: Int, pw: Int, ph: Int, rect: CGRect, scale: CGFloat
     ) -> Bool {
         casePrefilledCurrentRect = false
         tracePrefilledCurrentRect = false
         guard let nowPose = currentPose, !tiltAnimating else { return false }
-        // A live count or selection can animate against the same case.
-        // Layout transitions still paint their own shell.
-        if let priorPose, priorPose.pc != nowPose.pc || priorPose.pad != nowPose.pad
-            || priorPose.layout != nowPose.layout || priorPose.metric != nowPose.metric { return false }
+        // Labels, key spacing and heat can change while the shell stays
+        // fixed. Only a change to the actual case needs a fresh projection.
+        if let priorPose, priorPose.pc != nowPose.pc || priorPose.layout != nowPose.layout
+            || priorPose.extent != nowPose.extent { return false }
         let hasCase = !board.pc || tilt > 0
         // Stroke a settled route once in full. Core Graphics rounds the
         // antialiased curves differently when clipped to arbitrary patches.
-        let hasTrace = nowPose.route != nil && (priorPose == nil ||
-            (priorPose?.route == nowPose.route && priorPose?.routeKeys == nowPose.routeKeys))
+        let hasTrace = nowPose.route != nil && (priorPose == nil || priorPose?.traces == nowPose.traces)
         guard hasCase || hasTrace else { return false }
-        scheduleCaseEviction()
-
-        let q: Double = nowPose.metric == .shortcuts ? 1 : 0
+        let q = nowPose.shortcuts
         let key = CaseCacheKey(
             width: pw, height: ph, size: bounds.size, scale: scale,
-            pad: nowPose.pad, tilt: unit(tilt), shortcuts: nowPose.metric == .shortcuts,
-            pc: board.pc, layout: nowPose.layout, routeKeys: hasTrace ? nowPose.routeKeys : [])
+            pad: nowPose.pad, tilt: unit(tilt), pc: board.pc, layout: nowPose.layout)
 
-        if caseKey != key || casePixels == nil {
-            var buf = [UInt8](repeating: UInt8(backgroundGray), count: pw * ph)
+        func paint(_ pixels: inout [UInt8], trace: Bool) -> Bool {
             let g = Projection(bounds.size, board.width + (nowPose.pad ? 4.36 : 0), CGFloat(unit(tilt)), q)
-            let rendered = buf.withUnsafeMutableBytes { raw -> Bool in
-                if let ptr = raw.baseAddress,
-                    let cctx = CGContext(
-                        data: ptr, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw,
-                        space: PlyArt.graySpace, bitmapInfo: 0)
-                {
-                    cctx.translateBy(x: 0, y: CGFloat(ph))
-                    cctx.scaleBy(x: scale, y: -scale)
-                    cctx.setShouldAntialias(true)
-                    cctx.concatenate(g.transform)
-                    if hasCase { drawCase(cctx, g) }
-                    if hasTrace { drawTrace(cctx, board, g, nowPose.routeKeys, q) }
-                    return true
-                }
-                return false
+            return pixels.withUnsafeMutableBytes { raw -> Bool in
+                guard let ptr = raw.baseAddress, let ctx = CGContext(
+                    data: ptr, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw,
+                    space: PlyArt.graySpace, bitmapInfo: 0) else { return false }
+                ctx.translateBy(x: 0, y: CGFloat(ph))
+                ctx.scaleBy(x: scale, y: -scale)
+                ctx.setShouldAntialias(true)
+                ctx.concatenate(g.transform)
+                if trace { drawTrace(ctx, board, g, nowPose.routeKeys, q) }
+                else if hasCase { drawCase(ctx, g) }
+                return true
             }
-            guard rendered else { return false }
-            casePixels = buf
-            caseKey = key
         }
 
-        guard let pixels = casePixels else { return false }
-        // Exact 1:1 row memcpy directly into IOSurface bytes (rect is already outward pixel-aligned by MonochromeLayerView).
+        // At most one bare shell and one settled route, scoped to this
+        // visible keyboard. A new shortcut never repaints the whole case.
+        if caseKey != key || casePixels == nil {
+            var buf = [UInt8](repeating: UInt8(backgroundGray), count: pw * ph)
+            guard paint(&buf, trace: false) else { return false }
+            casePixels = buf
+            caseKey = key
+            routeCache = nil
+        }
+        guard var pixels = casePixels else { return false }
+        if hasTrace {
+            if let cached = routeCache, cached.keys == nowPose.routeKeys {
+                pixels = cached.pixels
+            } else {
+                guard paint(&pixels, trace: true) else { return false }
+                routeCache = (nowPose.routeKeys, pixels)
+            }
+        } else if nowPose.metric != .shortcuts {
+            routeCache = nil
+        }
+        // Exact 1:1 row memcpy directly into the new frame (rect is already outward pixel-aligned by MonochromeLayerView).
         let x0 = max(0, min(pw, Int((rect.minX * scale).rounded())))
         let y0 = max(0, min(ph, Int((rect.minY * scale).rounded())))
         let x1 = max(0, min(pw, Int((rect.maxX * scale).rounded())))
@@ -973,8 +1086,8 @@ final class KeyboardNSView: MonochromeLayerView {
         _ keys: Board, _ old: Pose, _ now: Pose, _ phase: Double
     ) {
         let t = settle(phase)
-        let extent = mix(old.pad ? 1 : 0, now.pad ? 1 : 0, t)
-        let q = mix(old.metric == .shortcuts ? 1 : 0, now.metric == .shortcuts ? 1 : 0, t)
+        let extent = mix(old.extent, now.extent, t)
+        let q = mix(old.shortcuts, now.shortcuts, t)
         let g = Projection(size, keys.width + CGFloat(4.36 * extent), CGFloat(unit(tilt)), q)
         let localDirty = dirtyRect.applying(g.transform.inverted())
 
@@ -982,9 +1095,9 @@ final class KeyboardNSView: MonochromeLayerView {
         ctx.concatenate(g.transform)
 
         if (!keys.pc || tilt > 0) && !casePrefilledCurrentRect { drawCase(ctx, g) }
-        if old.route != now.route && old.route != nil && t < 1 { drawTrace(ctx, keys, g, old.routeKeys, 1 - t) }
-        if now.route != nil && !tracePrefilledCurrentRect {
-            drawTrace(ctx, keys, g, now.routeKeys, old.route == now.route ? q : min(q, 1 - pow(1 - phase, 4)))
+        if !tracePrefilledCurrentRect {
+            let paths = phase < 1 ? old.traces(toward: now, phase: phase) : now.traces
+            for path in paths { drawTrace(ctx, keys, g, path.keys, path.length) }
         }
 
         let compact = Projection(size, keys.width + (now.pad ? 4.36 : 0), 0).u < (scale >= 1.5 ? 34.5 : 38)
@@ -1003,30 +1116,8 @@ final class KeyboardNSView: MonochromeLayerView {
             if (isSettled || stable) && (c.x * g.u > capBounds.maxX || (c.x + c.w) * g.u < capBounds.minX
                 || c.y * g.v > capBounds.maxY || (c.y + c.h) * g.v < capBounds.minY) { continue }
             let k = c.id
-            let level: Double
-            let lit: Double
-            let faded: Double
-            let digits: Double
-            let f: Double
-            let roll: Double
-
-            if isSettled {
-                f = 1.0
-                roll = 1.0
-                level = now.level(k)
-                lit = now.lit(k)
-                faded = now.fade(k)
-                digits = now.digits ? 1.0 : 0.0
-            } else {
-                let delay = min(0.2, 0.012 * Double(c.x) + 0.01 * Double(c.y))
-                f = settle((phase - delay) / (1 - delay))
-                level = mix(old.level(k), now.level(k), f)
-                lit = mix(old.lit(k), now.lit(k), t)
-                faded = mix(old.fade(k), now.fade(k), t)
-                digits = mix(old.digits ? 1 : 0, now.digits ? 1 : 0, f)
-                let travel = unit((phase - 0.012 * Double(c.x) - 0.009 * Double(c.y)) / 0.748)
-                roll = travel * travel * (3 - 2 * travel)
-            }
+            let style = isSettled ? now.face(k) : old.face(c, toward: now, phase: phase)
+            let level = style.level, lit = style.lit, faded = style.faded, digits = style.digits
 
             if c.row == 7 && extent < 1 { c.x -= CGFloat(4.36 * (1 - extent)) }
             var layerAlpha: CGFloat = 1.0
@@ -1082,16 +1173,10 @@ final class KeyboardNSView: MonochromeLayerView {
 
             let ink = tone > 126 ? PlyArt.grayCG(10) : PlyArt.grayCG(min(253, 228 + level * 22 + lit * 24))
             if k == 49, !keys.pc {
-                let read = now.route ?? (now.focus != now.selected ? now.focus : nil)
-                let previous = old.route ?? (old.focus != old.selected ? old.focus : nil)
-                if read != nil || (previous != nil && !isSettled) {
-                    if previous != read, let previous, t < 1 {
-                        drawInlay(ctx, r, keys, previous, old, layerAlpha * CGFloat(1 - t), -t)
-                    }
-                    if let read {
-                        drawInlay(
-                            ctx, r, keys, read, now, layerAlpha * CGFloat(read == previous ? 1 : t),
-                            read == previous ? 0 : 1 - t)
+                let labels = isSettled ? now.inlays : old.inlays(toward: now, phase: phase)
+                if !labels.isEmpty {
+                    for label in labels {
+                        drawInlay(ctx, r, keys, label, layerAlpha)
                     }
                     ctx.restoreGState()
                     continue
@@ -1108,7 +1193,7 @@ final class KeyboardNSView: MonochromeLayerView {
             ctx.setAlpha(contentAlpha)
 
             if digits >= 0.5 {
-                let n = Int(mix(Double(old.heat[k] ?? 0), Double(now.heat[k] ?? 0), f).rounded())
+                let n = Int(style.count.rounded())
                 let label = now.metric.format(n, compact: g.u < 52 || n > 99999)
                 let fontSize = min(
                     g.u * (label.count >= 4 ? 0.229 : 0.277),
@@ -1126,6 +1211,8 @@ final class KeyboardNSView: MonochromeLayerView {
                     && (was.name(k) != keys.name(k) || was.shifted[k] != keys.shifted[k]
                         || k == 63 || k == 55 || k == 54 || k == 59 || k == 58 || k == 61 || k == 57
                         || k == 51 || k == 48 || k == 36 || k == 56 || k == 60 || k == 14 || k == 37)
+                let travel = unit((phase - 0.012 * Double(c.x) - 0.009 * Double(c.y)) / 0.748)
+                let roll = travel * travel * (3 - 2 * travel)
                 if changing {
                     let factor = abs(cos(.pi * roll))
                     ctx.addPath(face)
@@ -1154,6 +1241,35 @@ final class KeyboardNSView: MonochromeLayerView {
 
     private func drawCase(_ ctx: CGContext, _ g: Projection) {
         let base = CGRect(x: 0, y: 0, width: g.width, height: g.height)
+        // The key well hides the middle of the shell. Rasterize the outline
+        // once before clipping its shading to four device-aligned strips.
+        let transform = ctx.ctm
+        let box = base.applying(transform)
+        let insetX = ceil(abs(transform.c) * base.height) + 1
+        let insetY = ceil(abs(transform.b) * base.width) + 1
+        let canvas = CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height)
+        let hole = box.integral.insetBy(dx: insetX, dy: insetY).intersection(canvas)
+        let strips = [
+            CGRect(x: 0, y: 0, width: canvas.width, height: hole.minY),
+            CGRect(x: 0, y: hole.maxY, width: canvas.width, height: canvas.height - hole.maxY),
+            CGRect(x: 0, y: hole.minY, width: hole.minX, height: hole.height),
+            CGRect(x: hole.maxX, y: hole.minY, width: canvas.width - hole.maxX, height: hole.height)
+        ]
+        func paintRim(_ gradient: CGGradient, from startY: CGFloat, to endY: CGFloat) {
+            func shade() {
+                ctx.drawLinearGradient(gradient, start: CGPoint(x: 0, y: startY), end: CGPoint(x: 0, y: endY),
+                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+            if gradient === KeyboardGradients.caseWell || hole.isEmpty { shade(); return }
+            for strip in strips where !strip.isEmpty {
+                ctx.saveGState()
+                ctx.concatenate(transform.inverted())
+                ctx.clip(to: strip)
+                ctx.concatenate(transform)
+                shade()
+                ctx.restoreGState()
+            }
+        }
         func shellSolid(_ outset: CGFloat, _ radius: CGFloat, _ tone: Double, _ dy: CGFloat = 0) {
             let frame = base.insetBy(dx: -outset * g.u, dy: -outset * g.u).offsetBy(
                 dx: -g.transform.c * dy * g.u, dy: dy * g.u)
@@ -1168,9 +1284,7 @@ final class KeyboardNSView: MonochromeLayerView {
             ctx.saveGState()
             ctx.addPath(p)
             ctx.clip()
-            ctx.drawLinearGradient(
-                gradient, start: CGPoint(x: 0, y: frame.minY), end: CGPoint(x: 0, y: frame.maxY),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            paintRim(gradient, from: frame.minY, to: frame.maxY)
             ctx.restoreGState()
             return p
         }
@@ -1183,9 +1297,7 @@ final class KeyboardNSView: MonochromeLayerView {
         ctx.setLineWidth(min(1.4, max(0.64, g.u * 0.012)))
         ctx.replacePathWithStrokedPath()
         ctx.clip()
-        ctx.drawLinearGradient(
-            KeyboardGradients.caseRimStroke, start: .zero, end: CGPoint(x: 0, y: g.height),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        paintRim(KeyboardGradients.caseRimStroke, from: 0, to: g.height)
         ctx.restoreGState()
         _ = shellGrad(0.132, 0.247, KeyboardGradients.caseBevel)
         shellSolid(0.118, 0.231, 6)
@@ -1373,15 +1485,15 @@ final class KeyboardNSView: MonochromeLayerView {
     }
 
     private func drawInlay(
-        _ ctx: CGContext, _ r: CGRect, _ keys: Board, _ k: Int, _ state: Pose,
-        _ opacity: CGFloat, _ shift: Double
+        _ ctx: CGContext, _ r: CGRect, _ keys: Board, _ state: Inlay, _ layerAlpha: CGFloat
     ) {
+        let k = state.id
         ctx.saveGState()
         ctx.addPath(CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: nil))
         ctx.clip()
-        ctx.setAlpha(opacity)
+        ctx.setAlpha(layerAlpha * CGFloat(state.opacity))
 
-        let y = r.midY + r.height * CGFloat(0.46 * shift)
+        let y = r.midY + r.height * CGFloat(0.46 * state.offset)
         let name = k == -1 ? (state.digits ? "Show key labels" : "Show counts") : keys.description(k)
         let label = state.metric.format(state.reading)
         let unitStr =

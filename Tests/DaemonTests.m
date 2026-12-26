@@ -364,8 +364,10 @@ static void updateFlagsAndSemver(void) {
 
 static void childLifecycle(const char *executable) {
     MenuDaemon *d = fixture(@"lifecycle.sqlite", NO);
+    assert(d.dashboardIdle);
     for (int i = 0; i < 5; i++) {
         press(d, 0, S);
+        assert(d.dashboardIdle); // menu-only counting never queues a dashboard refresh
         assert([d flush]);
         [d launchDashboardAtPath:executable];
         pid_t pid = d.child;
@@ -375,6 +377,7 @@ static void childLifecycle(const char *executable) {
         [d publishWithReset:NO full:YES timeChanged:NO];
         until(^BOOL{ return d.child == -1; }, 3);
         assert(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+        assert(d.dashboardIdle); // no pipes, timers, or dashboard cache between launches
         assert(scalar(d.database, "SELECT count(*) FROM sums") == 0);
     }
 }
