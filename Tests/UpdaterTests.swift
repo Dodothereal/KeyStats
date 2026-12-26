@@ -1,0 +1,240 @@
+import Foundation
+
+func updaterTests(directory: URL) throws {
+    // 1. SemVer parsing & ordering
+    precondition(SemVer("1.1.1")?.normalized == "1.1.1")
+    precondition(SemVer("v1.2.0")?.normalized == "1.2.0")
+    precondition(SemVer("V2.0")?.normalized == "2.0")
+    precondition(SemVer("1.2") == SemVer("1.2.0"))
+    precondition(SemVer("1.2.0+build.42") == SemVer("1.2.0"))
+    precondition(SemVer("1.2.0")! < SemVer("1.10.0")!)
+    precondition(SemVer("1.2.0-alpha")! < SemVer("1.2.0-alpha.1")!)
+    precondition(SemVer("1.2.0-beta.2")! < SemVer("1.2.0-beta.10")!)
+    precondition(SemVer("1.2.0-beta.10")! < SemVer("1.2.0-rc.1")!)
+    precondition(SemVer("1.2.0-rc.1")! < SemVer("1.2.0")!)
+    precondition(SemVer("1.2.0")! < SemVer("1.2.1")!)
+    precondition(SemVer("1.9.9")! < SemVer("2.0.0")!)
+    precondition(SemVer("1.2.0-rc.1")!.isPrerelease && !SemVer("1.2.0")!.isPrerelease)
+
+    for bad in ["", "v", "1..2", "1.2.", "-1.0.0", "1.2.3.4.5", "1.2.0-", "1.2.0+", "abc", "1.2.0-beta..1", "1.a.0"] {
+        precondition(SemVer(bad) == nil, "Expected invalid SemVer: \(bad)")
+    }
+    precondition(SemVer.currentOSMatches(minimumSystemVersion: "15.0"))
+    precondition(!SemVer.currentOSMatches(minimumSystemVersion: "999.0"))
+
+    // 2. Trusted URL & redirect pinning
+    precondition(UpdaterSecurity.isAllowedAPIURL(URL(string: "https://api.github.com/repos/Dodothereal/KeyStats/releases/latest")!))
+    precondition(UpdaterSecurity.isAllowedAPIURL(URL(string: "http://127.0.0.1:8080/releases/latest")!))
+    precondition(!UpdaterSecurity.isAllowedAPIURL(URL(string: "http://api.github.com/repos/Dodothereal/KeyStats/releases/latest")!))
+    precondition(!UpdaterSecurity.isAllowedAPIURL(URL(string: "https://evil.example.com/releases/latest")!))
+    precondition(!UpdaterSecurity.isAllowedAPIURL(URL(string: "https://api.github.com.evil.com/releases/latest")!))
+
+    precondition(UpdaterSecurity.isAllowedDownloadURL(URL(string: "https://github.com/Dodothereal/KeyStats/releases/download/v1.2.0/KeyStats-1.2.0-arm64.zip")!, allowLocalhost: false))
+    precondition(UpdaterSecurity.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/foo.zip")!, allowLocalhost: false))
+    precondition(UpdaterSecurity.isAllowedDownloadURL(URL(string: "https://release-assets.githubusercontent.com/foo.zip")!, allowLocalhost: false))
+    precondition(!UpdaterSecurity.isAllowedDownloadURL(URL(string: "http://objects.githubusercontent.com/foo.zip")!, allowLocalhost: false))
+    precondition(!UpdaterSecurity.isAllowedDownloadURL(URL(string: "https://evil.com/KeyStats.zip")!, allowLocalhost: false))
+    precondition(!UpdaterSecurity.isAllowedDownloadURL(URL(string: "http://127.0.0.1:9000/a.zip")!, allowLocalhost: false))
+    precondition(UpdaterSecurity.isAllowedDownloadURL(URL(string: "http://127.0.0.1:9000/a.zip")!, allowLocalhost: true))
+
+    // 3. SHA-256 normalization, checksum parsing, and streaming digest
+    let validHash = String(repeating: "a1b2c3d4", count: 8)
+    precondition(UpdaterSecurity.normalizeSHA256("sha256:" + validHash.uppercased()) == validHash)
+    precondition(UpdaterSecurity.normalizeSHA256("  \(validHash)\n") == validHash)
+    precondition(UpdaterSecurity.normalizeSHA256("sha256:short") == nil)
+    precondition(UpdaterSecurity.normalizeSHA256(String(repeating: "z", count: 64)) == nil)
+
+    let otherHash = String(repeating: "12345678", count: 8)
+    let sumsText = """
+    # comment line
+    \(otherHash)  KeyStats-1.2.0-x86_64.zip
+    \(validHash.uppercased()) *./KeyStats-1.2.0-arm64.zip
+    """
+    precondition(UpdaterSecurity.parseChecksumFile(sumsText, forAsset: "KeyStats-1.2.0-arm64.zip") == validHash)
+    precondition(UpdaterSecurity.parseChecksumFile(sumsText, forAsset: "KeyStats-1.2.0-x86_64.zip") == otherHash)
+    precondition(UpdaterSecurity.parseChecksumFile(sumsText, forAsset: "missing.zip") == nil)
+    precondition(UpdaterSecurity.parseChecksumFile(validHash + "\n", forAsset: "KeyStats-1.2.0-arm64.zip") == validHash)
+
+    let sampleDir = directory.appendingPathComponent("updater-unit-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: sampleDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sampleDir) }
+
+    let emptyFile = sampleDir.appendingPathComponent("empty.bin")
+    try Data().write(to: emptyFile)
+    let emptyDigest = try UpdaterSecurity.sha256(fileURL: emptyFile)
+    precondition(emptyDigest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    let bigFile = sampleDir.appendingPathComponent("big.bin")
+    try Data(repeating: 0x41, count: 200_000).write(to: bigFile)
+    let bigDigest = try UpdaterSecurity.sha256(fileURL: bigFile)
+    precondition(bigDigest.count == 64)
+
+    // 4. GitHub Release JSON parsing and asset selection
+    let releaseJSON = """
+    {
+      "tag_name": "v1.2.0",
+      "name": "Key Stats 1.2.0",
+      "body": "Added automatic GitHub updates.",
+      "html_url": "https://github.com/Dodothereal/KeyStats/releases/tag/v1.2.0",
+      "draft": false,
+      "prerelease": false,
+      "published_at": "2026-12-26T12:00:00Z",
+      "assets": [
+        {
+          "name": "KeyStats-1.2.0-x86_64.zip",
+          "browser_download_url": "https://github.com/Dodothereal/KeyStats/releases/download/v1.2.0/KeyStats-1.2.0-x86_64.zip",
+          "size": 100000
+        },
+        {
+          "name": "KeyStats-1.2.0-dSYM.zip",
+          "browser_download_url": "https://github.com/Dodothereal/KeyStats/releases/download/v1.2.0/KeyStats-1.2.0-dSYM.zip",
+          "size": 50000
+        },
+        {
+          "name": "KeyStats-1.2.0-arm64.zip",
+          "browser_download_url": "https://github.com/Dodothereal/KeyStats/releases/download/v1.2.0/KeyStats-1.2.0-arm64.zip",
+          "size": 850000,
+          "digest": "sha256:\(validHash)"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "browser_download_url": "https://github.com/Dodothereal/KeyStats/releases/download/v1.2.0/SHA256SUMS.txt",
+          "size": 128
+        }
+      ]
+    }
+    """
+    let parsed = try GitHubReleaseParser.parse(Data(releaseJSON.utf8))
+    precondition(parsed.version == "1.2.0" && parsed.assetName == "KeyStats-1.2.0-arm64.zip")
+    precondition(parsed.expectedSHA256 == validHash && parsed.checksumAssetName == "SHA256SUMS.txt")
+
+    let draftJSON = releaseJSON.replacingOccurrences(of: "\"draft\": false", with: "\"draft\": true")
+    precondition((try? GitHubReleaseParser.parse(Data(draftJSON.utf8))) == nil)
+    let preJSON = releaseJSON.replacingOccurrences(of: "\"prerelease\": false", with: "\"prerelease\": true")
+    precondition((try? GitHubReleaseParser.parse(Data(preJSON.utf8))) == nil)
+
+    // 5. Code signing output parser and compatibility matrix
+    let devIDOut = """
+    Identifier=app.devved.keystats
+    Authority=Developer ID Application: Example Corp (TEAM123456)
+    TeamIdentifier=TEAM123456
+    """
+    let appleDevOut = """
+    Identifier=app.devved.keystats
+    Authority=Apple Development: dev@example.com (ABC)
+    TeamIdentifier=TEAM123456
+    """
+    let otherTeamOut = """
+    Identifier=app.devved.keystats
+    Authority=Developer ID Application: Other Corp (OTHER99999)
+    TeamIdentifier=OTHER99999
+    """
+    let adHocOut = """
+    Identifier=app.devved.keystats
+    Signature=adhoc
+    TeamIdentifier=not set
+    """
+
+    let devID = UpdaterTools.parseCodeSignOutput(devIDOut)
+    let appleDev = UpdaterTools.parseCodeSignOutput(appleDevOut)
+    let otherTeam = UpdaterTools.parseCodeSignOutput(otherTeamOut)
+    let adHoc = UpdaterTools.parseCodeSignOutput(adHocOut)
+    let unsigned = CodeSigningInfo(kind: .unsigned, teamIdentifier: nil, authorities: [])
+
+    precondition(devID.kind == .developerID && devID.teamIdentifier == "TEAM123456")
+    precondition(appleDev.kind == .appleDevelopment && appleDev.teamIdentifier == "TEAM123456")
+    precondition(adHoc.kind == .adHoc && adHoc.teamIdentifier == nil)
+
+    precondition(CodeSigningInfo.compatibility(from: adHoc, to: adHoc).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: adHoc, to: devID).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: adHoc, to: appleDev).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: devID, to: devID).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: appleDev, to: appleDev).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: appleDev, to: devID).0 == .compatible)
+    precondition(CodeSigningInfo.compatibility(from: appleDev, to: adHoc).0 == .requiresConfirmation)
+    precondition(CodeSigningInfo.compatibility(from: devID, to: adHoc).0 == .incompatible)
+    precondition(CodeSigningInfo.compatibility(from: devID, to: otherTeam).0 == .incompatible)
+    precondition(CodeSigningInfo.compatibility(from: appleDev, to: otherTeam).0 == .incompatible)
+    precondition(CodeSigningInfo.compatibility(from: adHoc, to: unsigned).0 == .incompatible)
+
+    // 6. Mach-O arm64 detection & escaping symlink rejection
+    precondition(UpdaterSecurity.isArm64MachO(fileURL: URL(fileURLWithPath: CommandLine.arguments[0])))
+    precondition(!UpdaterSecurity.isArm64MachO(fileURL: bigFile))
+
+    let fakeX86 = sampleDir.appendingPathComponent("x86.bin")
+    var x86Header = Data(count: 16)
+    x86Header.withUnsafeMutableBytes { buf in
+        buf.storeBytes(of: UInt32(0xFEED_FACF), toByteOffset: 0, as: UInt32.self)
+        buf.storeBytes(of: UInt32(0x0100_0007), toByteOffset: 4, as: UInt32.self) // CPU_TYPE_X86_64
+    }
+    try x86Header.write(to: fakeX86)
+    precondition(!UpdaterSecurity.isArm64MachO(fileURL: fakeX86))
+
+    let fakeFat = sampleDir.appendingPathComponent("fat.bin")
+    var fatHeader = Data(count: 64)
+    fatHeader.withUnsafeMutableBytes { buf in
+        buf.storeBytes(of: UInt32(0xCAFE_BABE).bigEndian, toByteOffset: 0, as: UInt32.self)
+        buf.storeBytes(of: UInt32(2).bigEndian, toByteOffset: 4, as: UInt32.self)
+        buf.storeBytes(of: UInt32(0x0100_0007).bigEndian, toByteOffset: 8, as: UInt32.self)
+        buf.storeBytes(of: UInt32(0x0100_000C).bigEndian, toByteOffset: 28, as: UInt32.self)
+    }
+    try fatHeader.write(to: fakeFat)
+    precondition(UpdaterSecurity.isArm64MachO(fileURL: fakeFat))
+
+    let safeBundle = sampleDir.appendingPathComponent("Safe.app", isDirectory: true)
+    try FileManager.default.createDirectory(at: safeBundle.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try Data("ok".utf8).write(to: safeBundle.appendingPathComponent("Contents/a.txt"))
+    try FileManager.default.createSymbolicLink(
+        at: safeBundle.appendingPathComponent("Contents/link"),
+        withDestinationURL: URL(fileURLWithPath: "a.txt", relativeTo: safeBundle.appendingPathComponent("Contents")))
+    try UpdaterSecurity.verifyNoEscapingSymlinks(in: safeBundle)
+
+    let evilBundle = sampleDir.appendingPathComponent("Evil.app", isDirectory: true)
+    try FileManager.default.createDirectory(at: evilBundle.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(
+        at: evilBundle.appendingPathComponent("Contents/escape"),
+        withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
+    var caughtEscape = false
+    do {
+        try UpdaterSecurity.verifyNoEscapingSymlinks(in: evilBundle)
+    } catch {
+        caughtEscape = true
+    }
+    precondition(caughtEscape, "Escaping symlink inside archive must be rejected")
+
+    // 7. Storage config/state persistence, skipped version filtering, and non-blocking flock
+    let storage = UpdateStorage(
+        directory: sampleDir.appendingPathComponent("Updates", isDirectory: true),
+        backupsDirectory: sampleDir.appendingPathComponent("Backups", isDirectory: true)
+    )
+    var cfg = UpdateConfig(autoCheck: true, autoInstall: false, skippedVersion: "1.2.0", checkIntervalSeconds: 3600)
+    try storage.saveConfig(cfg)
+    precondition(storage.loadConfig() == cfg)
+
+    var st = UpdateState()
+    st.lastCheckedAt = Date(timeIntervalSince1970: 1_766_700_000)
+    st.etag = "\"etag-120\""
+    st.latestRelease = parsed
+    try storage.saveState(st)
+    let reloaded = storage.loadState()
+    precondition(reloaded.etag == "\"etag-120\"" && reloaded.latestRelease == parsed)
+    precondition(reloaded.availableRelease(currentVersion: SemVer("1.1.1")!, includeSkipped: false, skippedVersion: "1.2.0") == nil)
+    precondition(reloaded.availableRelease(currentVersion: SemVer("1.1.1")!, includeSkipped: true, skippedVersion: "1.2.0") == parsed)
+    precondition(reloaded.availableRelease(currentVersion: SemVer("1.2.0")!, includeSkipped: true, skippedVersion: nil) == nil)
+    cfg.skippedVersion = nil
+    try storage.saveConfig(cfg)
+    precondition(reloaded.availableRelease(currentVersion: SemVer("1.1.1")!, includeSkipped: false, skippedVersion: nil) == parsed)
+
+    // Advisory lock rejects concurrent non-blocking acquisition.
+    try storage.withLock(nonBlocking: true) {
+        var blocked = false
+        do {
+            try storage.withLock(nonBlocking: true) {}
+        } catch {
+            blocked = true
+        }
+        precondition(blocked, "Concurrent non-blocking flock must fail")
+    }
+
+    print("PASS. Updater SemVer, release parsing, SHA-256, redirect pinning, signing policy, Mach-O and lock.")
+}

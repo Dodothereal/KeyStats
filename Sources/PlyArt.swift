@@ -943,7 +943,7 @@ enum PlyIcons {
         case keyboard, chartBar, command, timer, repeatIcon, clock, grid3x3, hand, textCursor, info
         case chevronDown, chevronUp, chevronLeft, chevronRight
         case exportArrow, importArrow, pause, play, lockOpen, xmark, xmarkCircle
-        case number, numpad, expand, collapse, heatGrid, reliefLayers, search, statsXAxis
+        case number, numpad, expand, collapse, heatGrid, reliefLayers, search, statsXAxis, updateArrow
     }
 
     private static var cache = [String: NSImage]()
@@ -1181,6 +1181,12 @@ enum PlyIcons {
         case .search:
             ctx.addEllipse(in: CGRect(x: ox + 2.6 * u, y: oy + 2.6 * u, width: 8.2 * u, height: 8.2 * u))
             ctx.move(to: pt(9.8, 9.8)); ctx.addLine(to: pt(13.4, 13.4))
+            ctx.strokePath()
+
+        case .updateArrow:
+            ctx.addEllipse(in: CGRect(x: ox + 2.0 * u, y: oy + 2.0 * u, width: 12.0 * u, height: 12.0 * u))
+            ctx.move(to: pt(8, 11.2)); ctx.addLine(to: pt(8, 4.8))
+            ctx.move(to: pt(5.4, 7.4)); ctx.addLine(to: pt(8, 4.8)); ctx.addLine(to: pt(10.6, 7.4))
             ctx.strokePath()
         }
     }

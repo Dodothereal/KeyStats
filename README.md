@@ -1,6 +1,6 @@
 # Key Stats
 
-A native menu-bar keyboard counter and dashboard for Apple Silicon Macs on macOS 15 or later. Each Mac keeps a separate local SQLite history. There is no network client, sync service, browser runtime, or third-party dependency.
+A native menu-bar keyboard counter and dashboard for Apple Silicon Macs on macOS 15 or later. Each Mac keeps a separate local SQLite history with no sync service, telemetry, browser runtime, or third-party dependencies. Optional automatic updates pull signed release archives directly from GitHub Releases.
 
 ![Key Stats keyboard heatmap, hourly activity chart, top keys ranking, and hand balance](docs/heatmap.png)
 
@@ -60,6 +60,7 @@ While the dashboard is open, it receives aggregate changes over anonymous pipes 
 - `./build.sh` produces the signed app bundle under `.build/Key Stats.app`. It uses an installed `Apple Development` code-signing identity if present, or ad-hoc signing (`-`) otherwise. Set `KEY_STATS_SIGN_ID` to choose a specific identity (or `KEY_STATS_SIGN_ID=-` to force ad-hoc signing).
 - `./install.sh` performs a fresh installation into `~/Applications/Key Stats.app` and preserves any existing app or login agent. The per-user login agent at `~/Library/LaunchAgents/app.devved.keystats.login.plist` runs `/usr/bin/open -g` once with `--background`; a successful launch leaves that one-shot job idle.
 - `./update.sh` upgrades an existing installation with the same signing team. It archives the old bundle under `~/Library/Application Support/Key Stats/Backups` before requesting a normal quit and replacing the bundle, leaving SQLite history, the login agent, and system permissions intact.
+- **Automatic GitHub Releases updates:** Key Stats periodically checks the latest published release for `Dodothereal/KeyStats` using an out-of-process helper (`Contents/Helpers/KeyStatsUpdater`) so the resident menu daemon keeps zero idle network state. Updates are verified with SHA-256 digests, arm64 Mach-O checks, bundle identifier and anti-downgrade version checks, and `codesign --verify --deep --strict` before backing up the existing app, requesting a clean quit so pending SQLite counts flush safely, swapping atomically, and verifying the relaunch (with automatic rollback on launch failure). Check manually or toggle automatic checks and background installation from **Key Stats > Check for Updates…**, the source menu, or the menu-bar icon. Pushing a `v*` tag runs `.github/workflows/release.yml` to build, verify, zip, checksum, and publish the release.
 
 ## Comparing resource use
 

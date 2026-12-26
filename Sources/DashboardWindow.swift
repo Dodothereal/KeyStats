@@ -426,6 +426,9 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         let aboutItem = NSMenuItem(title: "What Gets Counted", action: #selector(showAbout(_:)), keyEquivalent: "")
         aboutItem.target = self
         appMenu.addItem(aboutItem)
+        let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        updatesItem.target = self
+        appMenu.addItem(updatesItem)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Key Stats", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(
@@ -507,6 +510,7 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     @objc private func showAbout(_ sender: Any?) { controller?.presentAbout() }
+    @objc private func checkForUpdates(_ sender: Any?) { controller?.presentUpdates(checkNow: true) }
     @objc private func quitAll(_ sender: Any?) { Channel.shared.send(.quit) }
     @objc private func toggleTracking(_ sender: Any?) { Tracker.shared.toggleTracking() }
     @objc private func enableTracking(_ sender: Any?) { Tracker.shared.enable() }
@@ -613,9 +617,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let exportBtn = PlyClickButton()
     private let importBtn = PlyClickButton()
     private let liveRateView = LiveRateNSView()
+    private let updateBtn = PlyClickButton()
     private let trackBtn = PlyClickButton()
     private let tbDiv3 = SolidView(41)
     private let statsToggleBtn = PlyClickButton()
+    private var availableUpdate: ReleaseInfo?
 
     // Rail buttons
     private let railBtns: [PlyClickButton] = (0..<10).map { _ in PlyClickButton() }
@@ -700,6 +706,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         liveRateView.attach(speedState: tracker.speedState)
         tracker.onLiveUpdate = { [weak self] update in self?.handleLiveUpdate(update) }
         tracker.onStateChange = { [weak self] in self?.handleTrackerStateChange() }
+        tracker.onOpenUpdates = { [weak self] in self?.presentUpdates(checkNow: true) }
+        tracker.onUpdateStatusChanged = { [weak self] in
+            self?.refreshAvailableUpdate()
+            self?.syncChrome()
+            self?.layoutAll()
+        }
+        refreshAvailableUpdate()
         tracker.visible(true)
         reload()
         if inputs.isEmpty && !tracker.listening && !tracker.paused && (try? tracker.read().isEmpty) == true {
@@ -708,6 +721,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
         syncChrome()
         layoutAll()
+        if tracker.consumePendingOpenUpdates() {
+            DispatchQueue.main.async { [weak self] in self?.presentUpdates(checkNow: true) }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             malloc_zone_pressure_relief(nil, 0)
         }
@@ -728,6 +744,24 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         showAboutSheet()
     }
 
+    func presentUpdates(checkNow: Bool = true, engine: UpdaterEngine? = nil) {
+        showUpdatesSheet(checkImmediately: checkNow, engine: engine)
+    }
+
+    func refreshAvailableUpdate() {
+        let storage = UpdateStorage()
+        let config = storage.loadConfig()
+        let state = storage.loadState()
+        let installedStr = (try? UpdaterEngine(storage: storage).currentVersion.normalized)
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1")
+        if let current = SemVer(installedStr) {
+            availableUpdate = state.availableRelease(
+                currentVersion: current, includeSkipped: false, skippedVersion: config.skippedVersion)
+        } else {
+            availableUpdate = nil
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
         layoutAll()
     }
@@ -737,6 +771,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         reloadRetry?.cancel()
         tracker.onLiveUpdate = nil
         tracker.onStateChange = nil
+        tracker.onOpenUpdates = nil
+        tracker.onUpdateStatusChanged = nil
         tracker.visible(false)
         inputs = [:]
         imported = [:]
@@ -826,6 +862,23 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
         liveRateView.toolTip = "Physical presses in the last 60 seconds. Auto-repeats are excluded."
         toolbarBg.addSubview(liveRateView)
+
+        updateBtn.glyph = .updateArrow
+        updateBtn.fontSize = 12.5
+        updateBtn.fontWeight = .medium
+        updateBtn.iconSize = 13
+        updateBtn.fgGray = 234
+        updateBtn.hoverFgGray = 255
+        updateBtn.bgGray = 34
+        updateBtn.hoverBgGray = 46
+        updateBtn.surfaceGray = 19
+        updateBtn.cornerRadius = 8
+        updateBtn.horizontalPadding = 9
+        updateBtn.spacing = 6
+        updateBtn.isHidden = true
+        updateBtn.toolTip = "A newer Key Stats release is available on GitHub"
+        updateBtn.onClick = { [weak self] in self?.presentUpdates(checkNow: false) }
+        toolbarBg.addSubview(updateBtn)
 
         trackBtn.surfaceGray = 19
         trackBtn.cornerRadius = 8
@@ -1572,6 +1625,27 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         trackBtn.frame = CGRect(x: rx - trW, y: midY - trH * 0.5, width: trW, height: trH)
         rx = trackBtn.frame.minX - 12
 
+        if let avail = availableUpdate {
+            updateBtn.title = "Update \(avail.version)"
+            let fullW = max(86, updateBtn.preferredWidth() + 4)
+            if (rx - leftMax) >= fullW + 6 {
+                updateBtn.horizontalPadding = 9
+                updateBtn.isHidden = false
+                updateBtn.frame = CGRect(x: rx - fullW, y: midY - 14.5, width: fullW, height: 29)
+                rx = updateBtn.frame.minX - 10
+            } else if (rx - leftMax) >= 31 {
+                updateBtn.title = ""
+                updateBtn.horizontalPadding = 0
+                updateBtn.isHidden = false
+                updateBtn.frame = CGRect(x: rx - 29, y: midY - 14.5, width: 29, height: 29)
+                rx = updateBtn.frame.minX - 8
+            } else {
+                updateBtn.isHidden = true
+            }
+        } else {
+            updateBtn.isHidden = true
+        }
+
         let showSpeed = tracker.listening && source == .mine && (rx - leftMax) >= 152
         liveRateView.isHidden = !showSpeed
         if showSpeed {
@@ -1638,6 +1712,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
         statsToggleBtn.glyph = stats ? .keyboard : .statsXAxis
         statsToggleBtn.title = stats ? "Keyboard" : "Statistics"
+        if let avail = availableUpdate {
+            updateBtn.title = "Update \(avail.version)"
+            updateBtn.toolTip = "Update Key Stats to \(avail.version)"
+            updateBtn.setAccessibilityLabel("Update to \(avail.version)")
+        }
 
         // Rail active states
         railBtns[0].isActive = !stats && mode != .chords && measure == .presses
@@ -2191,6 +2270,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
         m.addItem(.separator())
         m.addItem(makeMenuItem("What gets counted") { [weak self] in self?.showAboutSheet() })
+        let updateMenuTitle = availableUpdate.map { "Update to \($0.version)…" } ?? "Check for Updates…"
+        m.addItem(makeMenuItem(updateMenuTitle) { [weak self] in
+            guard let self else { return }
+            self.presentUpdates(checkNow: self.availableUpdate == nil)
+        })
         m.addItem(makeMenuItem("Test history") { [weak self] in self?.showHistorySheet() })
         m.addItem(makeMenuItem("Clear my stats…") { [weak self] in self?.confirmClearStats() })
         m.addItem(.separator())
@@ -2404,6 +2488,43 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         sheet.contentView = v
         win.beginSheet(sheet) { [weak sheet] _ in
             sheet?.contentView = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+    }
+
+    func showUpdatesSheet(checkImmediately: Bool = true, engine: UpdaterEngine? = nil) {
+        guard let win = window, win.attachedSheet == nil else { return }
+        let sheet = DashboardNSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 492, height: 272),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.appearance = NSAppearance(named: .darkAqua)
+        sheet.backgroundColor = PlyArt.grayNS(24)
+        let dismiss = { [weak win, weak sheet] in
+            if let win, let sheet, sheet.sheetParent === win { win.endSheet(sheet) }
+        }
+        sheet.onEscape = dismiss
+        let vc = UpdateSheetViewController(
+            engine: engine,
+            checkImmediately: checkImmediately,
+            onStateChanged: { [weak self] in
+                self?.refreshAvailableUpdate()
+                self?.syncChrome()
+                self?.layoutAll()
+            },
+            onRequestQuitForInstall: {
+                if Channel.isDashboard {
+                    Channel.shared.send(.quit)
+                } else {
+                    dismiss()
+                }
+            },
+            onDismiss: dismiss
+        )
+        sheet.contentViewController = vc
+        win.beginSheet(sheet) { [weak sheet] _ in
+            sheet?.contentViewController = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 malloc_zone_pressure_relief(nil, 0)
             }

@@ -51,6 +51,7 @@ func testWindows() throws {
         requireUI(items.contains { $0.keyEquivalent == key && $0.keyEquivalentModifierMask == .command
             && $0.action != nil }, "Missing Command-\(key)")
     }
+    requireUI(items.contains { $0.title == "Check for Updates…" && $0.action != nil }, "Missing Check for Updates menu item")
     let path = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("windows.sqlite").path
     requireUI(!FileManager.default.fileExists(atPath: path), "Use a fresh window test database")
     let store = try Store(path: path)
@@ -591,6 +592,72 @@ func testWindows() throws {
     clearResult(true)
     requireUI(PracticeScore.history.isEmpty, "A committed clear removes practice scores")
     print("PASS. Practice scores survive a failed clear and reset after an acknowledgement.")
+
+    // Exercise Software Update badge, snapshot openUpdates trigger, preferences, skip, and sheet release.
+    let updateStorage = UpdateStorage()
+    let mockRelease = ReleaseInfo(
+        tagName: "v9.9.9",
+        version: "9.9.9",
+        name: "Key Stats 9.9.9",
+        body: "Test release notes for automated UI verification.",
+        htmlURL: "https://github.com/Dodothereal/KeyStats/releases/tag/v9.9.9",
+        publishedAt: "2026-12-26T12:00:00Z",
+        assetName: "KeyStats-9.9.9-arm64.zip",
+        assetURL: "https://github.com/Dodothereal/KeyStats/releases/download/v9.9.9/KeyStats-9.9.9-arm64.zip",
+        assetSize: 650_000,
+        expectedSHA256: nil,
+        checksumAssetName: nil,
+        checksumAssetURL: nil
+    )
+    var mockState = UpdateState()
+    mockState.lastCheckedAt = Date()
+    mockState.latestRelease = mockRelease
+    try updateStorage.saveState(mockState)
+    tracker.apply(Snapshot(listening: true, paused: false, reset: false, fullLiveHours: false, timeChanged: false,
+                           openUpdates: false, updateStatusChanged: true,
+                           speedAnchorSec: Int(Date().timeIntervalSince1970), speedEntries: [], pace: [:],
+                           liveHours: [:], problem: nil))
+    pump(0.08)
+    let updateToolbarBtn = button("Update to 9.9.9")
+    requireUI(!updateToolbarBtn.isHiddenOrHasHiddenAncestor, "Toolbar update button appears when newer release is cached")
+
+    weak var updSheet: NSWindow?
+    weak var updVC: NSViewController?
+    autoreleasepool {
+        controller.presentUpdates(checkNow: false)
+        pump(0.32)
+        updSheet = win.attachedSheet
+        updVC = updSheet?.contentViewController
+        requireUI(updVC != nil, "Updates sheet opens")
+        let views = descendants(updSheet!.contentView!)
+        requireUI(views.compactMap { $0 as? NSTextView }.first?.string.contains("Test release notes") == true,
+                  "Updates sheet displays release notes")
+        let checkboxes = views.compactMap { $0 as? NSButton }.filter { $0.title.contains("Automatically") }
+        requireUI(checkboxes.count == 2, "Updates sheet exposes auto-check and auto-install checkboxes")
+        checkboxes[1].performClick(nil)
+        requireUI(updateStorage.loadConfig().autoInstall == false, "Toggling auto-install persists config.json")
+        checkboxes[1].performClick(nil)
+        requireUI(updateStorage.loadConfig().autoInstall == true, "Re-enabling auto-install persists config.json")
+        sendKey(53, "\u{1b}", in: updSheet!)
+    }
+    pump(0.45)
+    requireUI(win.attachedSheet == nil && updVC == nil && updSheet == nil, "Updates sheet releases on Escape")
+
+    autoreleasepool {
+        controller.presentUpdates(checkNow: false)
+        pump(0.32)
+        let sheet = win.attachedSheet!
+        let skip = descendants(sheet.contentView!).compactMap { $0 as? NSButton }.first { $0.title == "Skip Version" }!
+        skip.performClick(nil)
+    }
+    pump(0.45)
+    requireUI(win.attachedSheet == nil, "Skip Version dismisses Updates sheet")
+    requireUI(updateStorage.loadConfig().skippedVersion == "9.9.9", "Skip Version persists skippedVersion")
+    requireUI(!descendants(root).contains {
+        $0.accessibilityRole() == .button && $0.accessibilityLabel() == "Update to 9.9.9" && !$0.isHiddenOrHasHiddenAncestor
+    }, "Skipping version hides toolbar update button")
+    print("PASS. Software Update toolbar badge, sheet presentation, preferences, skip and release.")
+
     tracker.visible(false)
     win.delegate = nil
     win.orderOut(nil)
