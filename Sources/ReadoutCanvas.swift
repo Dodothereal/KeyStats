@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 /// The bitmap always contains the final values. While a reading changes,
 /// animate just its digits or gauge on the compositor, without a display link.

@@ -1,16 +1,6 @@
 import AppKit
 import CoreGraphics
 import QuartzCore
-import SwiftUI
-
-struct QuietButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.6 : 1).scaleEffect(
-            configuration.isPressed ? 0.94 : 1
-        )
-        .animation(.easeOut(duration: 0.11), value: configuration.isPressed)
-    }
-}
 
 /// Update only while the 60-second history is visible and contains presses.
 final class LiveRateNSView: ReadoutCanvas {
@@ -19,8 +9,24 @@ final class LiveRateNSView: ReadoutCanvas {
     private var timer: DispatchSourceTimer?
     private var lastTotal = -1
     private var lastHeights = [Int]()
+    private var hasDrawn = false
 
     override var backgroundGray: Double { 19.0 }
+
+    override func releaseBitmap() {
+        hasDrawn = false
+        super.releaseBitmap()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize != frame.size { hasDrawn = false }
+        super.setFrameSize(newSize)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        hasDrawn = false
+        super.viewDidChangeBackingProperties()
+    }
 
     override func viewDidHide() {
         super.viewDidHide()
@@ -77,9 +83,21 @@ final class LiveRateNSView: ReadoutCanvas {
             heights.append(v == 0 ? 0 : max(2, min(19, v)))
         }
         if total != lastTotal || heights != lastHeights {
+            let oldTotal = lastTotal
+            let oldHeights = lastHeights
             lastTotal = total
             lastHeights = heights
-            markFullRedraw()
+            if !hasDrawn || oldHeights.count != 20 {
+                markFullRedraw()
+            } else {
+                for i in 0..<20 where heights[i] != oldHeights[i] {
+                    markDirty(CGRect(x: CGFloat(i * 3) - 1, y: 0, width: 4, height: bounds.height))
+                }
+                if total != oldTotal {
+                    let midY = bounds.height * 0.5
+                    markDirty(CGRect(x: 64, y: midY - 11, width: 31, height: 22))
+                }
+            }
         }
     }
 
@@ -124,27 +142,34 @@ final class LiveRateNSView: ReadoutCanvas {
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        hasDrawn = true
         let total = max(0, lastTotal)
         let dimColor = PlyArt.grayCG(74)
         let litColor = PlyArt.grayCG(204)
         let midY = bounds.height * 0.5
 
         for i in 0..<20 {
+            let x = CGFloat(i * 3)
+            if x + 2.5 <= dirtyRect.minX || x - 0.5 >= dirtyRect.maxX { continue }
             let value = lastHeights.indices.contains(i) ? lastHeights[i] : 0
             let h = CGFloat(max(2, value))
-            let rect = CGRect(x: CGFloat(i * 3), y: midY - h * 0.5, width: 2, height: h)
+            let rect = CGRect(x: x, y: midY - h * 0.5, width: 2, height: h)
             ctx.setFillColor(value == 0 ? dimColor : litColor)
             ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
             ctx.fillPath()
         }
 
         let number = CGRect(x: 65, y: midY - 10, width: 29, height: 20)
-        drawNumber(in: ctx, rect: number, text: String(total), value: total, size: 14,
-                   row: 0, id: 0, background: backgroundGray, rate: true)
+        if number.intersects(dirtyRect) {
+            drawNumber(in: ctx, rect: number, text: String(total), value: total, size: 14,
+                       row: 0, id: 0, background: backgroundGray, rate: true)
+        }
         let unitX = number.maxX + 5
-        PlyArt.drawText(
-            "keys/min", in: ctx, at: CGPoint(x: unitX, y: midY + 0.5), anchor: .leading,
-            size: 12, weight: .regular, color: PlyArt.grayCG(167), maxWidth: bounds.width - unitX - 2)
+        if dirtyRect.maxX > unitX - 1 {
+            PlyArt.drawText(
+                "keys/min", in: ctx, at: CGPoint(x: unitX, y: midY + 0.5), anchor: .leading,
+                size: 12, weight: .regular, color: PlyArt.grayCG(167), maxWidth: bounds.width - unitX - 2)
+        }
     }
 }
 

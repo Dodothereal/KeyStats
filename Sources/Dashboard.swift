@@ -30,9 +30,28 @@ final class OverviewStatsNSView: MonochromeLayerView {
     private var animating = false
     private var animDuration: CFTimeInterval = 0.36
     private var displayLink: CADisplayLink?
-    private var lastSignature = ""
+    private var lastRightSignature = ""
+    private var lastHeroMeta = ""
+    private var lastDrawnShown = Int.min
+    private var lastReadoutX: CGFloat = 0
+    private var lastHeroEndX: CGFloat = 0
 
     override var backgroundGray: Double { 17.0 }
+
+    override func releaseBitmap() {
+        lastReadoutX = 0
+        lastHeroEndX = 0
+        lastDrawnShown = Int.min
+        super.releaseBitmap()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize != frame.size {
+            lastReadoutX = 0
+            lastHeroEndX = 0
+        }
+        super.setFrameSize(newSize)
+    }
 
     deinit {
         if let id = listenerId { feed?.removeReportListener(id) }
@@ -95,7 +114,7 @@ final class OverviewStatsNSView: MonochromeLayerView {
         return label
     }
 
-    private func computeSignature(for r: Report, shown: Int) -> String {
+    private func computeSignatures(for r: Report) -> (heroMeta: String, right: String) {
         let v = r.bucket.total(metric, key: selection)
         let n = v.value(metric)
         let sub: String
@@ -120,7 +139,20 @@ final class OverviewStatsNSView: MonochromeLayerView {
             r1 = compact ? "" : (metric == .presses ? String(r.amounts.count) : Metric.presses.format(v.presses))
             r2 = v.average
         }
-        return "\(metric.rawValue)|\(compact ? 1 : 0)|\(metric.format(shown))|\(sub)|\(r1)|\(r2)"
+        return ("\(metric.rawValue)|\(compact ? 1 : 0)|\(sub)", "\(metric.rawValue)|\(compact ? 1 : 0)|\(r1)|\(r2)")
+    }
+
+    private func invalidateHeroOrFull(shown: Int, rightChanged: Bool) {
+        let spacing: CGFloat = compact ? 18 : 32
+        let minReadoutX: CGFloat = compact ? 170 : 255
+        if !rightChanged && lastReadoutX >= minReadoutX
+            && lastHeroEndX + spacing + 28 <= lastReadoutX
+            && metric.format(shown).count <= 7
+        {
+            markDirty(CGRect(x: 0, y: 0, width: lastReadoutX - 2, height: bounds.height))
+        } else {
+            markFullRedraw()
+        }
     }
 
     private func applyReport(_ newReport: Report, initial: Bool, liveTick: Bool) {
@@ -148,10 +180,25 @@ final class OverviewStatsNSView: MonochromeLayerView {
             animating = false
             stopDisplayLink()
         }
-        let signature = computeSignature(for: newReport, shown: Int(target.rounded()))
-        if initial || signature != lastSignature {
-            lastSignature = signature
+        let sigs = computeSignatures(for: newReport)
+        let rightChanged = initial || sigs.right != lastRightSignature
+        let heroMetaChanged = initial || sigs.heroMeta != lastHeroMeta
+        let shown = Int(displayedValue.rounded())
+        lastRightSignature = sigs.right
+        lastHeroMeta = sigs.heroMeta
+        if rightChanged {
             markFullRedraw()
+        } else if heroMetaChanged || shown != lastDrawnShown {
+            invalidateHeroOrFull(shown: shown, rightChanged: false)
+        }
+    }
+
+    func stepDisplayedValue(to value: Double) {
+        let previous = Int(displayedValue.rounded())
+        displayedValue = value
+        let shown = Int(displayedValue.rounded())
+        if shown != previous {
+            invalidateHeroOrFull(shown: shown, rightChanged: false)
         }
     }
 
@@ -174,16 +221,15 @@ final class OverviewStatsNSView: MonochromeLayerView {
     }
 
     @objc private func onDisplayLink(_ link: CADisplayLink) {
-        let previous = displayedValue.rounded()
         let p = unit((CACurrentMediaTime() - animStart) / animDuration)
         let ease = 1.0 - pow(1.0 - p, 3.0)
-        displayedValue = mix(animFrom, animTo, ease)
-        if p >= 1.0 || displayedValue.rounded() == animTo {
-            displayedValue = animTo
+        var next = mix(animFrom, animTo, ease)
+        if p >= 1.0 || next.rounded() == animTo {
+            next = animTo
             animating = false
             stopDisplayLink()
         }
-        if previous != displayedValue.rounded() { markFullRedraw() }
+        stepDisplayedValue(to: next)
     }
 
     override func drawMonochrome(in ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
@@ -221,6 +267,10 @@ final class OverviewStatsNSView: MonochromeLayerView {
         }
 
         var rx = min(leadingLimit + spacing, max(compact ? 170 : 255, heroW + subW + spacing))
+        lastDrawnShown = shown
+        lastHeroEndX = heroW + subW
+        lastReadoutX = rx
+        guard dirtyRect.maxX > rx - 1 else { return }
         let valColor = PlyArt.grayCG(221)
         var columns = compact ? 1 : 2
         func drawReadout(_ label: String, _ val: String, shortcut: Int? = nil) {

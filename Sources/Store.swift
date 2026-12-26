@@ -34,12 +34,12 @@ final class Store {
         }
         sqlite3_busy_timeout(db, 500)
         if readOnly {
-            try execute("PRAGMA cache_size=-64")
+            try execute("PRAGMA cache_size=-16")
             return
         }
         try execute(
             """
-            PRAGMA cache_size=-64;
+            PRAGMA cache_size=-16;
             PRAGMA journal_mode=TRUNCATE;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS sums(

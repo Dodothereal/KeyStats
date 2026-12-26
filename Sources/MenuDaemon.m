@@ -429,9 +429,10 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         [self closeDatabase];
         return NO;
     }
+    sqlite3_db_config(_db, SQLITE_DBCONFIG_LOOKASIDE, NULL, 0, 0);
     sqlite3_busy_timeout(_db, 500);
     const char *setup =
-        "PRAGMA cache_size=-32;"
+        "PRAGMA cache_size=-16;"
         "PRAGMA journal_mode=TRUNCATE;"
         "PRAGMA secure_delete=ON;"
         "CREATE TABLE IF NOT EXISTS sums("
@@ -1751,6 +1752,9 @@ static BOOL reap_child(pid_t pid, int options) {
     if (!_hasBackgroundArg) [self openDashboard];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        release_allocator_memory();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         release_allocator_memory();
     });
 }

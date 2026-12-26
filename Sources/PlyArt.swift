@@ -4,12 +4,13 @@ import CoreText
 import Darwin
 import IOSurface
 import QuartzCore
-import SwiftUI
 
-extension Font {
-    static func ply(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil) -> Font {
-        Font(PlyArt.ctFont(size: size, weight: weight, axis: axis))
-    }
+enum PlyWeight: Equatable {
+    case regular, medium, semibold, bold
+}
+
+enum PlyAnchor: Equatable {
+    case leading, center, trailing
 }
 
 /// Direct callback hub for 4 Hz live updates so custom MonochromeLayerViews repaint
@@ -406,32 +407,38 @@ enum PlyArt {
         return c
     }()
 
-    // Load the Core Graphics font directly. Register it only for hosted SwiftUI views.
-    private static let geistCGFont: CGFont? = {
+    // Share one base CTFont per weight so Core Text reuses OpenType tables across sizes.
+    private static let geistBaseFont: CTFont? = {
         guard let url = Bundle.main.url(forResource: "Geist", withExtension: "ttf"),
             let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-            let provider = CGDataProvider(data: data as CFData)
+            let provider = CGDataProvider(data: data as CFData),
+            let cg = CGFont(provider)
         else { return nil }
-        return CGFont(provider)
+        return CTFontCreateWithGraphicsFont(cg, 13, nil, nil)
     }()
-    private static var registeredProcessFont = false
+    private static var weightBases = [Int: CTFont]()
 
-    static func ctFont(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tabular: Bool = false) -> CTFont {
+    static func ctFont(size: CGFloat, weight: PlyWeight = .regular, axis: Int? = nil, tabular: Bool = false) -> CTFont {
         let w = axis ?? (weight == .medium ? 500 : weight == .semibold ? 580 : weight == .bold ? 660 : 400)
         // Quantize to 0.5pt steps so resizes/dynamic labels never accumulate unbounded font + glyph caches.
         let qSize = max(1, (size * 2).rounded() / 2)
         let key = "\(Int(qSize * 2))-\(w)\(tabular ? "-tnum" : "")" as NSString
         if let f = fonts.object(forKey: key) { return f }
         let font: CTFont
-        if let cg = geistCGFont {
-            let base = CTFontCreateWithGraphicsFont(cg, qSize, nil, nil)
+        if let base = geistBaseFont {
+            let weightBase: CTFont
             if w == 400 {
-                font = base
+                weightBase = base
+            } else if let cached = weightBases[w] {
+                weightBase = cached
             } else {
                 let desc = CTFontDescriptorCreateWithAttributes(
                     [kCTFontVariationAttribute: [0x7767_6874: w]] as CFDictionary)
-                font = CTFontCreateCopyWithAttributes(base, qSize, nil, desc)
+                let created = CTFontCreateCopyWithAttributes(base, 13, nil, desc)
+                weightBases[w] = created
+                weightBase = created
             }
+            font = CTFontCreateCopyWithAttributes(weightBase, qSize, nil, nil)
         } else {
             let attributes: [CFString: Any] = [
                 kCTFontNameAttribute: "Geist-Regular",
@@ -452,16 +459,8 @@ enum PlyArt {
         return result
     }
 
-    static func nsFont(size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil) -> NSFont {
+    static func nsFont(size: CGFloat, weight: PlyWeight = .regular, axis: Int? = nil) -> NSFont {
         ctFont(size: size, weight: weight, axis: axis) as NSFont
-    }
-
-    static func registerFont() {
-        guard !registeredProcessFont else { return }
-        registeredProcessFont = true
-        if let url = Bundle.main.url(forResource: "Geist", withExtension: "ttf") {
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-        }
     }
 
     @inline(__always)
@@ -481,8 +480,8 @@ enum PlyArt {
 
     @discardableResult
     static func drawText(
-        _ text: String, in ctx: CGContext, at point: CGPoint, anchor: UnitPoint = .center,
-        size: CGFloat, weight: Font.Weight = .regular, axis: Int? = nil, tracking: CGFloat = 0,
+        _ text: String, in ctx: CGContext, at point: CGPoint, anchor: PlyAnchor = .center,
+        size: CGFloat, weight: PlyWeight = .regular, axis: Int? = nil, tracking: CGFloat = 0,
         color: CGColor, maxWidth: CGFloat = .infinity, tabular: Bool = false,
         shortForm: @autoclosure () -> String? = nil
     ) -> CGFloat {
@@ -626,40 +625,280 @@ enum PlyArt {
         return parseLegendsSlice(data, prefix: prefix)
     }
 
-    private struct PlateRecord: Decodable {
-        let width, height: Double
-        let marks: [[Double]]
-    }
+    // Single-pass UTF-8 scanner skips non-matching layouts without allocating
+    // temporary JSON trees, avoiding startup heap fragmentation.
+    private struct LegendsScanner {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var i = 0
+        var numberScratch = [Double]()
 
-    private struct PlateKey: CodingKey {
-        var stringValue: String
-        var intValue: Int? { nil }
-        init(stringValue: String) { self.stringValue = stringValue }
-        init?(intValue: Int) { nil }
-    }
+        init(_ bytes: UnsafeBufferPointer<UInt8>) {
+            self.bytes = bytes
+            numberScratch.reserveCapacity(64)
+        }
 
-    private struct LegendSlice: Decodable {
-        static let prefix = CodingUserInfoKey(rawValue: "layout")!
-        var plates = [String: LegendPlate]()
-
-        init(from decoder: Decoder) throws {
-            let entries = try decoder.container(keyedBy: PlateKey.self)
-            guard let prefix = decoder.userInfo[Self.prefix] as? String else { return }
-            for key in entries.allKeys where key.stringValue.hasPrefix(prefix) {
-                let record = try entries.decode(PlateRecord.self, forKey: key)
-                let marks = record.marks.compactMap(Mark.init)
-                guard (1...1_000_000).contains(record.width), (1...1_000_000).contains(record.height),
-                    marks.count == record.marks.count else { throw StatsError("Invalid keyboard legend.") }
-                let code = String(key.stringValue.dropFirst(prefix.count))
-                plates[code] = LegendPlate(width: record.width, height: record.height, marks: marks)
+        @inline(__always)
+        mutating func skipWS() {
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 { i += 1 } else { break }
             }
+        }
+
+        @inline(__always)
+        mutating func consume(_ ch: UInt8) -> Bool {
+            skipWS()
+            guard i < bytes.count, bytes[i] == ch else { return false }
+            i += 1
+            return true
+        }
+
+        mutating func scanStringSlice() -> Range<Int>? {
+            skipWS()
+            guard i < bytes.count, bytes[i] == 0x22 else { return nil } // '"'
+            i += 1
+            let start = i
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    let end = i
+                    i += 1
+                    return start..<end
+                }
+                if b == 0x5C { // '\\'
+                    i += 1
+                    guard i < bytes.count else { return nil }
+                    let esc = bytes[i]
+                    switch esc {
+                    case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+                        i += 1
+                    case 0x75: // \uXXXX
+                        guard i + 4 < bytes.count else { return nil }
+                        for k in 1...4 {
+                            let h = bytes[i + k]
+                            let ok = (h >= 0x30 && h <= 0x39) || (h >= 0x41 && h <= 0x46) || (h >= 0x61 && h <= 0x66)
+                            if !ok { return nil }
+                        }
+                        i += 5
+                    default:
+                        return nil
+                    }
+                } else if b < 0x20 {
+                    return nil
+                } else {
+                    i += 1
+                }
+            }
+            return nil
+        }
+
+        mutating func scanNumberRange() -> Range<Int>? {
+            skipWS()
+            let start = i
+            if i < bytes.count, bytes[i] == 0x2D { i += 1 } // '-'
+            guard i < bytes.count else { return nil }
+            if bytes[i] == 0x30 {
+                i += 1
+            } else if bytes[i] >= 0x31 && bytes[i] <= 0x39 {
+                i += 1
+                while i < bytes.count, bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            } else {
+                return nil
+            }
+            if i < bytes.count, bytes[i] == 0x2E { // '.'
+                i += 1
+                guard i < bytes.count, bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
+                while i < bytes.count, bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            }
+            if i < bytes.count, bytes[i] == 0x65 || bytes[i] == 0x45 { // 'e' / 'E'
+                i += 1
+                if i < bytes.count, bytes[i] == 0x2B || bytes[i] == 0x2D { i += 1 }
+                guard i < bytes.count, bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
+                while i < bytes.count, bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            }
+            return start..<i
+        }
+
+        mutating func parseDouble() -> Double? {
+            guard let r = scanNumberRange() else { return nil }
+            let slice = UnsafeBufferPointer(rebasing: bytes[r])
+            guard let val = Double(String(decoding: slice, as: UTF8.self)), val.isFinite else { return nil }
+            return val
+        }
+
+        mutating func skipLiteral(_ lit: StaticString) -> Bool {
+            let count = lit.utf8CodeUnitCount
+            guard i + count <= bytes.count else { return false }
+            let ptr = lit.utf8Start
+            for k in 0..<count {
+                if bytes[i + k] != ptr[k] { return false }
+            }
+            i += count
+            return true
+        }
+
+        mutating func skipValue(depth: Int = 0) -> Bool {
+            guard depth < 16 else { return false }
+            skipWS()
+            guard i < bytes.count else { return false }
+            switch bytes[i] {
+            case 0x22:
+                return scanStringSlice() != nil
+            case 0x7B: // '{'
+                i += 1
+                skipWS()
+                if i < bytes.count, bytes[i] == 0x7D { i += 1; return true }
+                while true {
+                    guard scanStringSlice() != nil, consume(0x3A), skipValue(depth: depth + 1) else { return false }
+                    skipWS()
+                    guard i < bytes.count else { return false }
+                    if bytes[i] == 0x7D { i += 1; return true }
+                    guard bytes[i] == 0x2C else { return false }
+                    i += 1
+                }
+            case 0x5B: // '['
+                i += 1
+                skipWS()
+                if i < bytes.count, bytes[i] == 0x5D { i += 1; return true }
+                while true {
+                    guard skipValue(depth: depth + 1) else { return false }
+                    skipWS()
+                    guard i < bytes.count else { return false }
+                    if bytes[i] == 0x5D { i += 1; return true }
+                    guard bytes[i] == 0x2C else { return false }
+                    i += 1
+                }
+            case 0x74:
+                return skipLiteral("true")
+            case 0x66:
+                return skipLiteral("false")
+            case 0x6E:
+                return skipLiteral("null")
+            default:
+                return scanNumberRange() != nil
+            }
+        }
+
+        func equals(_ r: Range<Int>, _ lit: StaticString) -> Bool {
+            guard r.count == lit.utf8CodeUnitCount else { return false }
+            let ptr = lit.utf8Start
+            for k in 0..<r.count {
+                if bytes[r.lowerBound + k] != ptr[k] { return false }
+            }
+            return true
+        }
+
+        mutating func parsePlate() -> LegendPlate? {
+            guard consume(0x7B) else { return nil }
+            var width: Double?
+            var height: Double?
+            var marks: [Mark]?
+            skipWS()
+            if i < bytes.count, bytes[i] == 0x7D { return nil }
+            while true {
+                guard let keyRange = scanStringSlice(), consume(0x3A) else { return nil }
+                if equals(keyRange, "width") {
+                    guard let v = parseDouble() else { return nil }
+                    width = v
+                } else if equals(keyRange, "height") {
+                    guard let v = parseDouble() else { return nil }
+                    height = v
+                } else if equals(keyRange, "marks") {
+                    guard consume(0x5B) else { return nil }
+                    var list = [Mark]()
+                    skipWS()
+                    if i < bytes.count, bytes[i] == 0x5D {
+                        i += 1
+                    } else {
+                        while true {
+                            guard consume(0x5B) else { return nil }
+                            numberScratch.removeAll(keepingCapacity: true)
+                            skipWS()
+                            if i < bytes.count, bytes[i] == 0x5D {
+                                i += 1
+                            } else {
+                                while true {
+                                    guard let num = parseDouble() else { return nil }
+                                    numberScratch.append(num)
+                                    skipWS()
+                                    guard i < bytes.count else { return nil }
+                                    if bytes[i] == 0x5D { i += 1; break }
+                                    guard bytes[i] == 0x2C else { return nil }
+                                    i += 1
+                                }
+                            }
+                            guard let mark = Mark(numberScratch) else { return nil }
+                            list.append(mark)
+                            skipWS()
+                            guard i < bytes.count else { return nil }
+                            if bytes[i] == 0x5D { i += 1; break }
+                            guard bytes[i] == 0x2C else { return nil }
+                            i += 1
+                        }
+                    }
+                    marks = list
+                } else {
+                    guard skipValue() else { return nil }
+                }
+                skipWS()
+                guard i < bytes.count else { return nil }
+                if bytes[i] == 0x7D { i += 1; break }
+                guard bytes[i] == 0x2C else { return nil }
+                i += 1
+            }
+            guard let w = width, let h = height, let m = marks,
+                (1...1_000_000).contains(w), (1...1_000_000).contains(h)
+            else { return nil }
+            return LegendPlate(width: w, height: h, marks: m)
         }
     }
 
     static func parseLegendsSlice(_ data: Data, prefix: String) -> [String: LegendPlate] {
-        let decoder = JSONDecoder()
-        decoder.userInfo[LegendSlice.prefix] = prefix
-        return (try? decoder.decode(LegendSlice.self, from: data))?.plates ?? [:]
+        let prefixBytes = Array(prefix.utf8)
+        return data.withUnsafeBytes { raw -> [String: LegendPlate] in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var scanner = LegendsScanner(bytes)
+            guard scanner.consume(0x7B) else { return [:] }
+            var plates = [String: LegendPlate]()
+            scanner.skipWS()
+            if scanner.i < bytes.count, bytes[scanner.i] == 0x7D {
+                scanner.i += 1
+                scanner.skipWS()
+                return scanner.i == bytes.count ? plates : [:]
+            }
+            while true {
+                guard let keyRange = scanner.scanStringSlice(), scanner.consume(0x3A) else { return [:] }
+                var matches = keyRange.count >= prefixBytes.count
+                if matches {
+                    for k in 0..<prefixBytes.count {
+                        if bytes[keyRange.lowerBound + k] != prefixBytes[k] {
+                            matches = false
+                            break
+                        }
+                    }
+                }
+                if matches {
+                    guard let plate = scanner.parsePlate() else { return [:] }
+                    let codeRange = (keyRange.lowerBound + prefixBytes.count)..<keyRange.upperBound
+                    // Keys in Legends.json are plain ASCII; reject escapes if encountered.
+                    for idx in codeRange where bytes[idx] == 0x5C { return [:] }
+                    let code = String(decoding: UnsafeBufferPointer(rebasing: bytes[codeRange]), as: UTF8.self)
+                    plates[code] = plate
+                } else {
+                    guard scanner.skipValue() else { return [:] }
+                }
+                scanner.skipWS()
+                guard scanner.i < bytes.count else { return [:] }
+                if bytes[scanner.i] == 0x7D {
+                    scanner.i += 1
+                    break
+                }
+                guard bytes[scanner.i] == 0x2C else { return [:] }
+                scanner.i += 1
+            }
+            scanner.skipWS()
+            return scanner.i == bytes.count ? plates : [:]
+        }
     }
 
     static func releaseTransitionPlates() {

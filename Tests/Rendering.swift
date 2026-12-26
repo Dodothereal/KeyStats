@@ -116,6 +116,72 @@ private func testKeyboard(_ scale: CGFloat) {
 }
 
 @MainActor
+private func testKeyboardMotion(_ scale: CGFloat) {
+    for pc in [false, true] {
+        let board = Board.cached(pc ? .us : .de, pc: pc)
+        for metric in [Metric.shortcuts, .presses] {
+            let feed = LiveFeed()
+            let view = KeyboardNSView(frame: CGRect(x: 0, y: 0, width: 817.25, height: 341.75))
+            let chord = (15 << 7) | 8
+            let next = (8 << 7) | 38
+            var row: Bucket = [0: Counts(presses: 1123), 49: Counts(presses: 100), 8: Counts(presses: 130),
+                               38: Counts(presses: 95), 61: Counts(presses: 120)]
+            func apply(_ selection: Int?, initial: Bool = false) {
+                feed.currentReport = Report([480000: row], board: board, start: 20000, end: 20000,
+                                            metric: metric, graph: .hours, key: nil, brush: nil)
+                view.configure(liveFeed: feed, board: board, pad: pc, numeric: pc, metric: metric,
+                               hover: nil, selected: selection, targetTilt: metric == .shortcuts ? 0 : 1,
+                               group: "All", pulseEnabled: false, reduced: false, initial: initial)
+            }
+            apply(nil, initial: true)
+            var previous = pixels(view, scale)
+            let inputs: [Int?] = metric == .shortcuts ? [next, chord, 61, 2, nil] : [nil, 8, 61, nil]
+            for (step, key) in inputs.enumerated() {
+                if metric == .shortcuts {
+                    row[chord] = Counts(presses: 114)
+                    row[next] = Counts(presses: 30)
+                } else {
+                    row[[8, 38, 49, 61][step], default: Counts()].presses += 357
+                }
+                apply(key)
+                _ = pixels(view, scale)
+                var middle = [UInt8]()
+                for phase in [0.09, 0.39, 0.72, 0.99, 1.0] {
+                    view.advancePose(to: phase)
+                    checkIncremental(view, scale, "motion \(metric) pc=\(pc) step=\(step) p=\(phase)")
+                    if phase == 0.39 { middle = pixels(view, scale) }
+                }
+                let final = pixels(view, scale)
+                precondition(middle != previous && middle != final, "The keyboard must interpolate between the two states")
+                previous = final
+            }
+        }
+    }
+}
+
+@MainActor
+private func testOverviewPartial(_ scale: CGFloat) {
+    let board = Board.cached(.us)
+    let feed = LiveFeed()
+    let view = OverviewStatsNSView(frame: CGRect(x: 0, y: 0, width: 552, height: 52))
+    var row: Bucket = [0: Counts(presses: 1200, ms: 60000, releases: 1200)]
+    func push() {
+        feed.currentReport = Report([480000: row], board: board, start: 20000, end: 20000,
+                                    metric: .presses, graph: .hours, key: nil, brush: nil)
+    }
+    push()
+    view.configure(liveFeed: feed, board: board, metric: .presses, selection: nil,
+                   hasBrush: false, days: 1, compact: false, reduced: false, initial: true)
+    _ = pixels(view, scale)
+    for n in [1201, 1202, 1299, 1300] {
+        row[0]!.presses = n
+        push()
+        view.stepDisplayedValue(to: Double(n))
+        checkIncremental(view, scale, "overview step \(n)")
+    }
+}
+
+@MainActor
 private func testShortcutHeading(_ scale: CGFloat) {
     for width: CGFloat in [364, 472, 552] {
         let board = Board.cached(.us)
@@ -212,6 +278,15 @@ private func testCharts(_ scale: CGFloat) {
         // frame with the same clip must leave all grid lines intact.
         chart.markDirty(CGRect(x: 36, y: 4, width: 744, height: 161))
         checkIncremental(chart, scale, "plot area \(graph.rawValue)")
+        if graph != .week {
+            report.bars[4] += 1200
+            feed.pushReport(report, liveTick: false)
+            _ = pixels(chart, scale)
+            for phase in [0.15, 0.5, 0.85, 1.0] {
+                chart.advanceAnimation(to: phase)
+                checkIncremental(chart, scale, "chart motion \(graph.rawValue) p=\(phase)")
+            }
+        }
     }
 
     var report = Report()
@@ -270,6 +345,68 @@ private func testRanking(_ scale: CGFloat) {
 }
 
 @MainActor
+private func testFingerOutlines(_ scale: CGFloat) {
+    for size in [CGSize(width: 260, height: 151), CGSize(width: 306, height: 176),
+                 CGSize(width: 329, height: 234), CGSize(width: 446, height: 318)] {
+        let w = Int(size.width * scale), h = Int(size.height * scale)
+        let bpr = (w + 63) & ~63
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr,
+                            space: PlyArt.graySpace, bitmapInfo: 0)!
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: scale, y: -scale)
+        let s = min((size.width - 128) / 315, (size.height - 43) / 181)
+        ctx.concatenate(CGAffineTransform(translationX: size.width / 2 - 154.5 * s,
+                                          y: (size.height - 15) / 2 - 87 * s).scaledBy(x: s, y: s))
+        ctx.setLineWidth(1.96)
+        ctx.setLineCap(.butt)
+        let outlines = FingerOutlines(ctx)!
+        let bytes = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        func draw(_ frame: Int, cached: Bool) -> Data {
+            memset(bytes, 21, bpr * h)
+            for i in 0..<10 {
+                for (j, poly) in FingerGeometry.strokes[i].enumerated() {
+                    let lit = (i + frame) % 4 == 0
+                    if cached {
+                        precondition(outlines.paint(i * 3 + j, lit: lit, into: ctx))
+                    } else {
+                        ctx.setStrokeColor(PlyArt.grayCG(lit ? 220 : 56))
+                        ctx.addPath(poly.path)
+                        ctx.strokePath()
+                    }
+                    let fraction = CGFloat((frame + 3 * i) % 7) / 6
+                    guard fraction > 0 else { continue }
+                    ctx.setStrokeColor(PlyArt.grayCG(lit ? 255 : 77 + 163 * Double(fraction)))
+                    let part = 0.04 + 0.39 * fraction
+                    FingerGeometry.addTrimmed(poly, from: 0.5 - part, to: 0.5 + part, to: ctx)
+                    ctx.strokePath()
+                }
+            }
+            ctx.flush()
+            return Data(bytes: bytes, count: bpr * h)
+        }
+        for frame in 0..<7 {
+            let reference = draw(frame, cached: false)
+            let actual = draw(frame, cached: true)
+            if actual != reference {
+                let changed = actual.indices.filter { actual[$0] != reference[$0] }
+                print("FAIL. Hand coverage", size, scale, frame, changed.count,
+                      changed.map { abs(Int(actual[$0]) - Int(reference[$0])) }.max() ?? 0)
+                failures += 1
+            }
+        }
+        let image = Data(bytes: bytes, count: bpr * h)
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: 30, height: 85))
+        precondition(!outlines.paint(0, lit: true, into: ctx), "Partial strokes must use the clipped path")
+        ctx.restoreGState()
+        ctx.translateBy(x: 1, y: 0)
+        precondition(!outlines.matches(ctx), "Never reuse outlines after a projection change")
+        precondition(!outlines.paint(0, lit: true, into: ctx))
+        precondition(Data(bytes: bytes, count: bpr * h) == image, "Fallback must leave the bitmap untouched")
+    }
+}
+
+@MainActor
 private func testNarrowLabels(_ scale: CGFloat) {
     // Core Text advances glyph origins separately from the text matrix.
     // The full line, including its last glyph, must fit in the reserved slot.
@@ -309,8 +446,52 @@ private func testSpeed(_ scale: CGFloat) {
     view.redrawIfChanged(endingAt: now + 3)
     let b = pixels(view, scale)
     precondition(a != b && speed.total(endingAt: now + 3) == 4, "Sparkline scrolls with the same total")
-    view.redrawIfChanged(endingAt: now + 60)
-    precondition(b != pixels(view, scale) && !speed.isActive(at: now + 60))
+    checkIncremental(view, scale, "speed scroll")
+    speed.update(anchorSec: now + 4, entries: [(0, 5), (4, 3)])
+    view.redrawIfChanged(endingAt: now + 4)
+    checkIncremental(view, scale, "speed increment")
+    view.redrawIfChanged(endingAt: now + 64)
+    precondition(b != pixels(view, scale) && !speed.isActive(at: now + 64))
+    checkIncremental(view, scale, "speed expired")
+}
+
+@MainActor
+private func testPracticeAndDetailRendering() {
+    // Verify PracticePromptView renders correct, mistake (red), caret, and untyped glyphs in bounds.
+    let promptView = PracticePromptView(frame: NSRect(x: 0, y: 0, width: 604, height: 100))
+    promptView.update(prompt: Array("open sun glass time"), results: [true, false, true])
+    let rep = promptView.bitmapImageRepForCachingDisplay(in: promptView.bounds)!
+    promptView.cacheDisplay(in: promptView.bounds, to: rep)
+    var redPixels = 0, brightPixels = 0, untypedPixels = 0
+    for y in 0..<rep.pixelsHigh {
+        for x in 0..<rep.pixelsWide {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+            if c.redComponent > 0.7 && c.greenComponent < 0.45 { redPixels += 1 }
+            else if c.redComponent > 0.85 && c.greenComponent > 0.85 { brightPixels += 1 }
+            else if c.redComponent > 0.4 && c.redComponent < 0.7 && abs(c.redComponent - c.blueComponent) < 0.05 {
+                untypedPixels += 1
+            }
+        }
+    }
+    precondition(redPixels > 5 && brightPixels > 20 && untypedPixels > 20,
+                 "PracticePromptView must draw red mistakes (\(redPixels)), bright typed/caret (\(brightPixels)), and untyped glyphs (\(untypedPixels))")
+
+    // Verify KeyDetailNSView renders switch, facts, and top shortcut callback.
+    let board = Board.cached(.us)
+    let chord = (8 << 7) | 0
+    let report = Report([480000: [0: Counts(presses: 42, ms: 4200, releases: 42, repeats: 3), chord: Counts(presses: 7)]],
+                        board: board, start: 20000, end: 20000, metric: .presses, graph: .hours, key: nil, brush: nil)
+    let detail = KeyDetailNSView(frame: NSRect(x: 0, y: 0, width: 290, height: 170))
+    var pickedShortcut: Int?
+    detail.configure(id: 0, report: report, board: board, metric: .presses, reduced: true) { pickedShortcut = $0 }
+    detail.layoutSubtreeIfNeeded()
+    let canvases = detail.subviews.compactMap { $0 as? MonochromeLayerView }
+    precondition(canvases.count == 3, "KeyDetailNSView has switch, facts, and shortcut canvases")
+    for canvas in canvases {
+        precondition(pixels(canvas, 2).contains { $0 > 120 }, "KeyDetail canvas \(type(of: canvas)) must render visible content")
+    }
+    let shortcutBtn = canvases.first { $0.accessibilityRole() == .button }!
+    precondition(shortcutBtn.accessibilityPerformPress() && pickedShortcut == chord, "Top shortcut row invokes callback")
 }
 
 @main
@@ -319,13 +500,17 @@ enum RenderingTests {
         _ = NSApplication.shared
         if CommandLine.arguments.contains("--windows") { try testWindows() }
         try testLegends()
+        testPracticeAndDetailRendering()
         for scale: CGFloat in [1, 2] {
             testKeyboard(scale)
+            testKeyboardMotion(scale)
+            testOverviewPartial(scale)
             testShortcutPaths(scale)
             testShortcutHeading(scale)
             testCharts(scale)
             testRanking(scale)
             testSpeed(scale)
+            testFingerOutlines(scale)
             testNarrowLabels(scale)
         }
         if failures > 0 { print("FAIL. \(failures) incremental renders differed."); exit(1) }

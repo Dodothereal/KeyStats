@@ -2,7 +2,6 @@ import AppKit
 import CoreGraphics
 import Darwin
 import QuartzCore
-import SwiftUI
 import UniformTypeIdentifiers
 
 // MARK: - AppKit controls
@@ -29,7 +28,7 @@ final class PlyClickButton: NSView {
     var trailingGlyph: PlyIcons.Glyph? { didSet { if trailingGlyph != oldValue { markRender() } } }
     var leadingDot: Bool = false { didSet { if leadingDot != oldValue { markRender() } } }
     var fontSize: CGFloat = 13 { didSet { if fontSize != oldValue { markRender() } } }
-    var fontWeight: Font.Weight = .regular { didSet { if fontWeight != oldValue { markRender() } } }
+    var fontWeight: PlyWeight = .regular { didSet { if fontWeight != oldValue { markRender() } } }
     var tracking: CGFloat = 0 { didSet { if tracking != oldValue { markRender() } } }
     var iconSize: CGFloat = 15 { didSet { if iconSize != oldValue { markRender() } } }
     var fgGray: Double = 167 { didSet { if fgGray != oldValue { markRender() } } }
@@ -44,7 +43,7 @@ final class PlyClickButton: NSView {
     var cornerRadius: CGFloat = 6 { didSet { if cornerRadius != oldValue { markRender() } } }
     var horizontalPadding: CGFloat = 0 { didSet { if horizontalPadding != oldValue { markRender() } } }
     var spacing: CGFloat = 6 { didSet { if spacing != oldValue { markRender() } } }
-    var alignment: UnitPoint = .center { didSet { if alignment != oldValue { markRender() } } }
+    var alignment: PlyAnchor = .center { didSet { if alignment != oldValue { markRender() } } }
     var isActive: Bool = false { didSet { if isActive != oldValue { markRender() } } }
     var isEnabled: Bool = true { didSet { if isEnabled != oldValue { markRender() } } }
     var onClick: (() -> Void)?
@@ -56,13 +55,26 @@ final class PlyClickButton: NSView {
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { opaqueSurface }
-    override var isHidden: Bool { didSet { if oldValue && !isHidden { markRender() } } }
+    override var isHidden: Bool {
+        didSet {
+            if !oldValue && isHidden {
+                layer?.contents = nil
+            } else if oldValue && !isHidden {
+                markRender()
+            }
+        }
+    }
     override var canBecomeKeyView: Bool { onClick != nil && isEnabled && !isHiddenOrHasHiddenAncestor }
     override var acceptsFirstResponder: Bool { canBecomeKeyView }
     override var focusRingMaskBounds: NSRect { bounds }
 
     override func drawFocusRingMask() {
         NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        layer?.contents = nil
     }
 
     override func viewDidUnhide() {
@@ -636,8 +648,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private let handBalanceView = HandBalanceNSView()
     private let breakdownBarsView = BreakdownBarsNSView()
 
-    // SwiftUI hosts exist only while the matching view is visible.
-    private var keyDetailHostView: NSHostingView<AnyView>?
+    // Key detail view exists only while a key or shortcut is selected.
+    private var keyDetailView: KeyDetailNSView?
     private var keyDetailShownID: Int?
     private(set) var activePopover: NSPopover?
     private var showingAlert = false
@@ -682,6 +694,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         syncChrome()
         layoutAll()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
             malloc_zone_pressure_relief(nil, 0)
         }
     }
@@ -1267,7 +1282,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
                 reveal(heatLegendView, duration: 0.3)
             }
             if old.selection != selection || old.lens != lens {
-                if let detail = keyDetailHostView {
+                if let detail = keyDetailView {
                     reveal(detail, duration: 0.3)
                     move(detail, dy: 6, duration: 0.3)
                 } else {
@@ -1479,7 +1494,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let bdRect = CGRect(x: sp, y: bdBodyY, width: siw, height: bdBodyH)
         handBalanceView.frame = bdRect
         breakdownBarsView.frame = bdRect
-        keyDetailHostView?.frame = bdRect
+        keyDetailView?.frame = bdRect
     }
 
     private func layoutToolbar(width W: CGFloat) {
@@ -1723,10 +1738,20 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func syncBreakdown() {
         if let k = selection {
-            PlyArt.registerFont()
             handBalanceView.isHidden = true
             breakdownBarsView.isHidden = true
-            let view = KeyDetail(id: k, report: liveFeed.currentReport, board: board, metric: metric) { [weak self] id in
+            let detail: KeyDetailNSView
+            if let existing = keyDetailView, keyDetailShownID == k {
+                detail = existing
+            } else {
+                teardownKeyDetailHost()
+                detail = KeyDetailNSView(frame: handBalanceView.frame)
+                sidebarBg.addSubview(detail)
+                keyDetailView = detail
+                keyDetailShownID = k
+            }
+            detail.configure(id: k, report: liveFeed.currentReport, board: board, metric: metric, reduced: reduced) {
+                [weak self] id in
                 guard let self else { return }
                 self.group = "All"
                 self.hover = nil
@@ -1736,18 +1761,6 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
                 self.recalculate()
                 self.syncChrome()
                 self.layoutAll()
-            }
-            .foregroundStyle(gray(234)).tint(.white).preferredColorScheme(.dark).font(.ply(size: 13))
-            if let host = keyDetailHostView, keyDetailShownID == k {
-                host.rootView = AnyView(view)
-            } else {
-                teardownKeyDetailHost()
-                let host = NSHostingView(rootView: AnyView(view))
-                host.wantsLayer = true
-                host.frame = handBalanceView.frame
-                sidebarBg.addSubview(host)
-                keyDetailHostView = host
-                keyDetailShownID = k
             }
         } else {
             teardownKeyDetailHost()
@@ -1766,9 +1779,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func teardownKeyDetailHost() {
-        if let host = keyDetailHostView {
-            host.removeFromSuperview()
-            keyDetailHostView = nil
+        if let detail = keyDetailView {
+            detail.removeFromSuperview()
+            keyDetailView = nil
             keyDetailShownID = nil
         }
     }
@@ -2434,19 +2447,19 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     func showPracticeSheet(seconds: Int) {
         guard let win = window, win.attachedSheet == nil else { return }
-        PlyArt.registerFont()
         let sheet = DashboardNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 260),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 274),
             styleMask: [.titled], backing: .buffered, defer: false)
         sheet.appearance = NSAppearance(named: .darkAqua)
+        sheet.backgroundColor = PlyArt.grayNS(17)
         let dismiss = { [weak win, weak sheet] in
             if let win, let sheet, sheet.sheetParent === win { win.endSheet(sheet) }
         }
         sheet.onEscape = dismiss
-        let hc = NSHostingController(
-            rootView: Practice(seconds: seconds, windowID: ObjectIdentifier(sheet), onDismiss: dismiss)
-            .preferredColorScheme(.dark).foregroundStyle(gray(234)).tint(.white))
-        sheet.contentViewController = hc
+        let vc = PracticeViewController(seconds: seconds, windowID: ObjectIdentifier(sheet), onDismiss: dismiss)
+        sheet.contentViewController = vc
+        sheet.initialFirstResponder = vc.view
+        sheet.makeFirstResponder(vc.view)
         win.beginSheet(sheet) { [weak sheet] _ in
             sheet?.contentViewController = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {

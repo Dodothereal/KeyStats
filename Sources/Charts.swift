@@ -1,10 +1,6 @@
 import AppKit
 import CoreGraphics
 import QuartzCore
-import SwiftUI
-
-let soft = gray(167)
-let paper = gray(17)
 
 final class ActivityPeakReadoutNSView: MonochromeLayerView {
     private weak var feed: LiveFeed?
@@ -82,6 +78,7 @@ final class ActivityNSView: MonochromeLayerView {
 
     private var animating = false
     private var animStart: CFTimeInterval = 0
+    private var animProgress: Double = 1.0
     private var displayLink: CADisplayLink?
     private var trackingArea: NSTrackingArea?
 
@@ -295,11 +292,13 @@ final class ActivityNSView: MonochromeLayerView {
                 self.oldBars = prevBars
                 self.oldMatrix = prevMatrix
                 self.animStart = CACurrentMediaTime()
+                self.animProgress = 0.0
                 self.animating = true
                 startDisplayLink()
             } else {
                 self.oldBars = bars
                 self.oldMatrix = plot.graph == .week
+                self.animProgress = 1.0
                 self.animating = false
                 stopDisplayLink()
             }
@@ -341,18 +340,40 @@ final class ActivityNSView: MonochromeLayerView {
         }
     }
 
-    @objc private func onDisplayLink(_ link: CADisplayLink) {
-        if CACurrentMediaTime() - animStart >= 0.415 {
+    func advanceAnimation(to phase: Double) {
+        guard animating else { return }
+        let p = unit(phase)
+        animProgress = p
+        if p >= 1.0 {
             animating = false
             oldBars = bars
             oldMatrix = plot.graph == .week
             stopDisplayLink()
             markFullRedraw()
+            return
+        }
+        // When both poses share the same bar columns and neither is empty,
+        // each bar stays within its column; skip stationary zero or unchanged bars.
+        let oldPeak = oldBars.max() ?? 0
+        if !oldMatrix && plot.graph != .week && oldBars.count == bars.count && oldPeak > 0 && peak > 0 {
+            let oldCeil = ceiling(oldBars)
+            let newCeil = ceiling(bars)
+            let sameCeil = oldCeil == newCeil
+            let step = (bounds.width - 43) / CGFloat(max(1, bars.count))
+            for i in bars.indices {
+                if sameCeil ? (bars[i] == oldBars[i]) : (bars[i] == 0 && oldBars[i] == 0) { continue }
+                let x = 39 + CGFloat(i) * step
+                markDirty(CGRect(x: x - 1, y: plotBounds.minY, width: step + 2, height: plotBounds.height))
+            }
         } else {
             // The first complete frame installs the new labels. Only the plot
             // area changes while the bars interpolate between the two layouts.
             markDirty(plotBounds)
         }
+    }
+
+    @objc private func onDisplayLink(_ link: CADisplayLink) {
+        advanceAnimation(to: (CACurrentMediaTime() - animStart) / 0.415)
         renderNowIfNeeded()
     }
 
@@ -361,7 +382,7 @@ final class ActivityNSView: MonochromeLayerView {
         let h = Double(bounds.height) - 38
         guard w > 0, h > 0, !bars.isEmpty else { return }
 
-        let stepTime = (!reduced && animating) ? unit((CACurrentMediaTime() - animStart) / 0.415) : 1.0
+        let stepTime = (!reduced && animating) ? animProgress : 1.0
         let softCG = PlyArt.grayCG(167)
         let matrix = plot.graph == .week
         let columns = matrix ? 24 : plot.count
@@ -407,12 +428,13 @@ final class ActivityNSView: MonochromeLayerView {
         let barWidth = max(1, step - min(4, step * 0.27))
         let cornerRadius: CGFloat = matrix ? 3 : CGFloat(min(2, barWidth / 3))
 
+        let alignedColumns = stepTime >= 1 || (!oldMatrix && !matrix && oldBars.count == barCount)
         for i in 0..<barCount {
             let n = bars[i]
             let x = 39 + Double(i % columns) * step
             // Bars may cross column boundaries while changing graph type.
-            // At rest the live update can skip all unrelated columns.
-            if stepTime >= 1 && (x + step + 1 <= dirtyRect.minX || x - 1 >= dirtyRect.maxX) { continue }
+            // When columns stay aligned, skip all unrelated columns.
+            if alignedColumns && (x + step + 1 <= dirtyRect.minX || x - 1 >= dirtyRect.maxX) { continue }
             let intense = Double(n) / scaleCeil
             let selected = brush?.contains(i) ?? true
             let shade: Double
@@ -494,7 +516,7 @@ final class ActivityNSView: MonochromeLayerView {
 }
 
 // Reuse sampled finger contours across hand renders.
-private enum FingerGeometry {
+enum FingerGeometry {
     struct Polyline {
         let points: [CGPoint]
         let cumLen: [CGFloat]
@@ -618,6 +640,109 @@ private enum FingerGeometry {
     }
 }
 
+/// Keep the coverage of each outline separately. The three strokes of a
+/// finger overlap, so the changing highlights must stay in painting order.
+final class FingerOutlines {
+    private let width: Int, height: Int, stride: Int
+    private let transform: CGAffineTransform
+    private struct Stroke {
+        let bounds: CGRect
+        let samples: [UInt32]
+    }
+    private var strokes = [Stroke]()
+
+    // Core Graphics rounds alpha blends differently from a simple weighted
+    // average. Ask it once for all 256 coverages over the 256 possible grays.
+    private static let dim = blendTable(56)
+    private static let bright = blendTable(220)
+
+    private static func blendTable(_ tone: Double) -> [UInt8]? {
+        var table = [UInt8](repeating: 0, count: 256 * 256)
+        var mask = Data(count: table.count)
+        for i in table.indices {
+            table[i] = UInt8(truncatingIfNeeded: i)
+            mask[i] = UInt8(255 - (i >> 8))
+        }
+        guard let source = CGDataProvider(data: mask as CFData),
+              let image = CGImage(maskWidth: 256, height: 256, bitsPerComponent: 8, bitsPerPixel: 8,
+                                  bytesPerRow: 256, provider: source, decode: nil, shouldInterpolate: false)
+        else { return nil }
+        let ok = table.withUnsafeMutableBytes { raw -> Bool in
+            guard let c = CGContext(data: raw.baseAddress, width: 256, height: 256, bitsPerComponent: 8,
+                                    bytesPerRow: 256, space: PlyArt.graySpace, bitmapInfo: 0) else { return false }
+            c.setFillColor(PlyArt.grayCG(tone))
+            c.interpolationQuality = .none
+            c.draw(image, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+            c.flush()
+            return true
+        }
+        return ok ? table : nil
+    }
+
+    init?(_ ctx: CGContext) {
+        width = ctx.width
+        height = ctx.height
+        stride = ctx.bytesPerRow
+        transform = ctx.ctm
+        guard ctx.bitsPerPixel == 8, ctx.bitsPerComponent == 8,
+              transform.b == 0, transform.c == 0, width > 0, stride >= width, height > 0,
+              stride <= (1 << 24) / height,
+              let mask = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                   bytesPerRow: 0, space: PlyArt.graySpace, bitmapInfo: 0),
+              let pixels = mask.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let canvas = CGRect(x: 0, y: 0, width: width, height: height)
+        mask.setFillColor(PlyArt.grayCG(0))
+        mask.setStrokeColor(PlyArt.grayCG(255))
+        mask.setLineWidth(1.96)
+        mask.setLineCap(.butt)
+        // Keep the original device origin. Translating every stroke into
+        // a smaller context changes rounding at the antialiased edges.
+        for finger in FingerGeometry.strokes {
+            for poly in finger {
+                let box = poly.path.boundingBox.insetBy(dx: -2, dy: -2).applying(transform)
+                    .integral.intersection(canvas)
+                guard !box.isEmpty else { return nil }
+                mask.fill(box)
+                mask.saveGState()
+                mask.concatenate(transform)
+                mask.addPath(poly.path)
+                mask.strokePath()
+                mask.restoreGState()
+                mask.flush()
+                var samples = [UInt32]()
+                for y in (height - Int(box.maxY))..<(height - Int(box.minY)) {
+                    let row = pixels + y * mask.bytesPerRow
+                    for x in Int(box.minX)..<Int(box.maxX) where row[x] != 0 {
+                        // 24-bit byte offset into this canvas, 8-bit coverage.
+                        samples.append(UInt32(y * stride + x) << 8 | UInt32(row[x]))
+                    }
+                }
+                strokes.append(Stroke(bounds: box, samples: samples))
+            }
+        }
+    }
+
+    func matches(_ ctx: CGContext) -> Bool {
+        ctx.width == width && ctx.height == height && ctx.bytesPerRow == stride
+            && ctx.bitsPerPixel == 8 && ctx.bitsPerComponent == 8 && ctx.ctm == transform
+    }
+
+    func paint(_ index: Int, lit: Bool, into ctx: CGContext) -> Bool {
+        // Each canvas pass uses one rectangular clip. Apply it in device
+        // pixels, including the antialiased edges, before touching raw bytes.
+        guard matches(ctx), strokes.indices.contains(index),
+              ctx.boundingBoxOfClipPath.applying(transform).contains(strokes[index].bounds),
+              let lookup = lit ? Self.bright : Self.dim,
+              let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        ctx.flush()
+        for sample in strokes[index].samples {
+            let offset = Int(sample >> 8)
+            data[offset] = lookup[Int(sample & 255) << 8 | Int(data[offset])]
+        }
+        return true
+    }
+}
+
 /// Complete Hand Balance pane (Left %, 10-finger contours, Right %, hover caption, split bar)
 /// rendered in a single grayscale layer subscribed to LiveFeed.
 final class HandBalanceNSView: MonochromeLayerView {
@@ -628,12 +753,36 @@ final class HandBalanceNSView: MonochromeLayerView {
 
     private var fingers = [Int](repeating: 0, count: 10)
     private var oldFingers = [Int](repeating: 0, count: 10)
+    private var outlines: FingerOutlines?
+    private var discardOutlines: DispatchSourceTimer?
+
+    override func releaseBitmap() {
+        discardOutlines?.cancel()
+        discardOutlines = nil
+        outlines = nil
+        super.releaseBitmap()
+    }
+
+    private func keepOutlinesForUpdates() {
+        if discardOutlines == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                self?.outlines = nil
+                self?.discardOutlines = nil
+            }
+            discardOutlines = timer
+            timer.activate()
+        }
+        discardOutlines?.schedule(deadline: .now() + 5)
+    }
+
     private var linkedFocus = [Int]()
     private var hoveredFinger: Int?
     private var reduced = false
 
     private var animating = false
     private var animStart: CFTimeInterval = 0
+    private var animProgress: Double = 1.0
     private var displayLink: CADisplayLink?
     private var trackingArea: NSTrackingArea?
 
@@ -769,6 +918,7 @@ final class HandBalanceNSView: MonochromeLayerView {
             return
         }
         if newFingers != fingers {
+            if liveTick || window != nil { keepOutlinesForUpdates() }
             let prev = fingers
             let oldMax = Double(max(1, prev.max() ?? 0))
             let newMax = Double(max(1, newFingers.max() ?? 0))
@@ -916,6 +1066,9 @@ final class HandBalanceNSView: MonochromeLayerView {
             ctx.setLineWidth(1.96)
             ctx.setLineCap(.butt)
 
+            if discardOutlines != nil && !inLiveResize && outlines?.matches(ctx) != true {
+                outlines = FingerOutlines(ctx)
+            }
             let high = Double(max(1, fingers.max() ?? 0))
             let oldHigh = Double(max(1, oldFingers.max() ?? 0))
             let dimStroke = PlyArt.grayCG(56)
@@ -930,10 +1083,12 @@ final class HandBalanceNSView: MonochromeLayerView {
                 let baseColor = lit ? litBaseStroke : dimStroke
                 let fillColor = lit ? litFillStroke : PlyArt.grayCG(77 + 163 * progress)
 
-                for poly in FingerGeometry.strokes[i] {
-                    ctx.setStrokeColor(baseColor)
-                    ctx.addPath(poly.path)
-                    ctx.strokePath()
+                for (j, poly) in FingerGeometry.strokes[i].enumerated() {
+                    if outlines?.paint(i * 3 + j, lit: lit, into: ctx) != true {
+                        ctx.setStrokeColor(baseColor)
+                        ctx.addPath(poly.path)
+                        ctx.strokePath()
+                    }
                     if part > 0 {
                         ctx.setStrokeColor(fillColor)
                         FingerGeometry.addTrimmed(poly, from: CGFloat(0.5 - part), to: CGFloat(0.5 + part), to: ctx)

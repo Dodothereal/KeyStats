@@ -85,6 +85,7 @@ final class Tracker {
     let speedState = SpeedState()
 
     private var db: Store?
+    private let ownsStore: Bool
     private var dayTimer: Timer?
     private var viewing = false
     private var pace = [Int: Pace]()
@@ -101,10 +102,13 @@ final class Tracker {
 
     var status: String { paused ? "Paused" : listening ? "Tracking" : "Input Monitoring needed" }
 
-    init(store: Store) { db = store }
+    init(store: Store) {
+        db = store
+        ownsStore = false
+    }
 
     private init() {
-        do { db = try Store(readOnly: true) } catch { problem = error.localizedDescription }
+        ownsStore = true
         if Channel.isDashboard {
             Channel.shared.attach(self)
             let nc = NotificationCenter.default
@@ -197,29 +201,35 @@ final class Tracker {
         dayTimer = timer
     }
 
-    private func storage() throws -> Store {
-        if let db { return db }
-        let reopened = try Store(readOnly: true)
-        db = reopened
-        return reopened
+    private func withStorage<T>(_ work: (Store) throws -> T) throws -> T {
+        if let db { return try work(db) }
+        let opened = try Store(readOnly: true)
+        if !ownsStore { db = opened }
+        return try work(opened)
     }
 
     // Pace and key counts must describe the same SQLite commit. Both overlays
     // are applied on the main queue before another live frame can arrive.
     func readHistory(from: Int, through: Int) throws -> (Hours, [Int: Pace]) {
-        try storage().readSnapshot {
-            (try read(from: from, through: through), try readPace(from: from, through: through))
+        try withStorage { store in
+            try store.readSnapshot {
+                var hours = try store.read(from: from, through: through)
+                for (h, row) in liveHours where h >= from && h <= through { hours[h] = row }
+                var paces = try store.readPace(from: from, through: through)
+                for (h, p) in pace where h >= from && h <= through { paces[h] = p }
+                return (hours, paces)
+            }
         }
     }
 
     func readPace(from: Int, through: Int) throws -> [Int: Pace] {
-        var result = try storage().readPace(from: from, through: through)
+        var result = try withStorage { try $0.readPace(from: from, through: through) }
         for (h, p) in pace where h >= from && h <= through { result[h] = p }
         return result
     }
 
     func read(from: Int = 0, through: Int = Int.max) throws -> Hours {
-        var result = try storage().read(from: from, through: through)
+        var result = try withStorage { try $0.read(from: from, through: through) }
         // Every cached row started from a full combined baseline. Replacing
         // the entire hour avoids mixing two snapshots when SQLite commits.
         for (h, row) in liveHours where h >= from && h <= through { result[h] = row }
@@ -227,7 +237,7 @@ final class Tracker {
     }
 
     func history() -> [Run] {
-        do { return try storage().history() } catch {
+        do { return try withStorage { try $0.history() } } catch {
             problem = error.localizedDescription
             return []
         }
