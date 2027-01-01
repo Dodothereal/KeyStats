@@ -31,7 +31,33 @@ extension PadArtTests {
                              "Discontinuous frame at \(width), x=\(x), \(above) → \(below)")
             }
         }
+        checkGrilles()
         print("PASS. Continuous MacBook lighting at four widths and both speaker grilles.")
+    }
+
+    /// The perforation fills the strip beside the keyboard, as on the machine.
+    /// It was once a narrow band with bare metal all around it.
+    private static func checkGrilles() {
+        for width: CGFloat in [590, 902, 1000, 1366] {
+            for scale: CGFloat in [1, 2] {
+                let g = PadGeometry(size: CGSize(width: width, height: width * 0.722), device: .macBook, expanded: false, combined: true)
+                let ctx = bitmap(g.size, scale: scale)
+                PadArtwork.drawDeck(in: ctx, geometry: g, scale: scale)
+                ctx.flush()
+                let unit = width / 1000 * scale
+                // Dark holes per column, in the middle of the speakers.
+                func holes(_ x: CGFloat) -> Int {
+                    (Int(150 * unit)..<Int(250 * unit)).filter { pixel(ctx, Int(x * unit), $0) < 44 }.count
+                }
+                func found(_ range: ClosedRange<CGFloat>) -> Bool {
+                    stride(from: range.lowerBound, through: range.upperBound, by: 0.5 / unit).contains { holes($0) > Int(8 * unit) }
+                }
+                for (near, far, bare) in [(CGFloat(5)...10, CGFloat(83)...88.5, CGFloat(89.4)...90.4), (990...995, 911.5...917, 909.6...910.6)] {
+                    precondition(found(near) && found(far), "The speakers must reach both sides at \(width), \(scale)x")
+                    precondition(!found(bare), "Solid metal beside the keyboard at \(width), \(scale)x")
+                }
+            }
+        }
     }
 
     static func checkLayers() {

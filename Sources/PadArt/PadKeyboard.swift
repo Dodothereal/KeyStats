@@ -2,27 +2,11 @@ import CoreGraphics
 import Foundation
 
 extension PadArtwork {
-    // Quartz's ellipse primitive avoids tessellating thousands of tiny
-    // circular subpaths every time the window changes size.
-    private static let grilles = holes(rows: 39)
-    private static let fullGrilles = holes(rows: 181)
-    private static func holes(rows: Int) -> [CGRect] {
-        var holes = [CGRect]()
-        holes.reserveCapacity(2 * rows * 16)
-        // The 14-inch Pro has narrower perforated strips centered in each
-        // speaker land. Mirror the stagger so both margins stay identical.
-        for mirrored in [false, true] {
-            for j in 0..<rows {
-                for i in 0..<16 {
-                    let column = 30.38 + CGFloat(i) * 2.08 + CGFloat(j % 2) * 1.04
-                    let x = mirrored ? 1000 - column : column
-                    let y = 74 - CGFloat(j) * 1.83
-                    holes.append(CGRect(x: x - 0.61, y: y - 0.61, width: 1.22, height: 1.22))
-                }
-            }
-        }
-        return holes
-    }
+    // Measured on a 16-inch Pro. The perforation fills the strip between the
+    // keyboard and the edge. Only about a millimeter stays solid on each side.
+    private static let grilleOuter: CGFloat = 5.2, grilleInner: CGFloat = 88
+    private static let grilleTop: CGFloat = -247, grilleBottom: CGFloat = 68
+    private static let holePitch: CGFloat = 2.14
 
     private static let keyWell = gradient([(0, 0x16), (0.7, 0x20), (1, 0x23)])
     private static let keyBevel = gradient([
@@ -33,15 +17,51 @@ extension PadArtwork {
     ])
     private static let keyDish = gradient([(0, 0, 0x19), (0.66, 5, 0x0e), (1, 255, 2)])
 
+    /// The holes form a square grid. Its pitch is rounded to whole pixels, so
+    /// every hole is drawn alike and no size of window shows a moiré.
     static func speakerGrilles(_ ctx: CGContext, full: Bool) {
-        let holes = full ? fullGrilles : grilles
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: 0.4)
-        ctx.setFillColor(PlyArt.grayCG(255, alpha: 0x22 / 255))
-        for hole in holes { ctx.fillEllipse(in: hole) }
-        ctx.restoreGState()
-        ctx.setFillColor(PlyArt.grayCG(0x19))
-        for hole in holes { ctx.fillEllipse(in: hole) }
+        let unit = ctx.convertToDeviceSpace(CGSize(width: 1, height: 1))
+        let pixels = abs(unit.width)
+        let pitch = max(2, (holePitch * pixels).rounded())
+        guard pixels > 0, let tile = grilleTile(pitch: Int(pitch), flipped: unit.height < 0) else { return }
+        let top = full ? grilleTop : max(grilleTop, ctx.boundingBoxOfClipPath.minY - 2 * holePitch)
+        for mirrored in [false, true] {
+            let x = mirrored ? 1000 - grilleInner : grilleOuter
+            let area = ctx.convertToDeviceSpace(CGRect(x: x, y: top, width: grilleInner - grilleOuter,
+                                                       height: grilleBottom - top)).standardized
+            // Whole holes only, centered in the strip. Anchor the rows at the
+            // palm rest, where the close-up and the full view must agree.
+            let columns = (area.width / pitch).rounded(.down), rows = (area.height / pitch).rounded(.down)
+            guard columns > 0, rows > 0 else { continue }
+            let left = (area.midX - columns * pitch / 2).rounded()
+            let base = unit.height < 0 ? area.minY.rounded() : area.maxY.rounded() - rows * pitch
+            let grid = CGRect(x: left, y: base, width: columns * pitch, height: rows * pitch)
+            ctx.saveGState()
+            ctx.concatenate(ctx.userSpaceToDeviceSpaceTransform.inverted())
+            ctx.clip(to: grid)
+            ctx.interpolationQuality = .none
+            ctx.draw(tile, in: CGRect(x: left, y: base, width: pitch, height: pitch), byTiling: true)
+            ctx.restoreGState()
+        }
+    }
+
+    /// One hole with the light catching its lower lip.
+    private static func grilleTile(pitch: Int, flipped: Bool) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: pitch, height: pitch, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: PlyArt.graySpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let size = CGFloat(pitch), hole = max(1, (size * 0.56).rounded())
+        let inset = ((size - hole) / 2).rounded(.down)
+        // Device rows run upward exactly when the drawing's run downward.
+        let lip = (flipped ? -1 : 1) * size * 0.16
+        let box = CGRect(x: inset, y: inset, width: hole, height: hole)
+        func dot(_ rect: CGRect) { hole < 2 ? ctx.fill(rect) : ctx.fillEllipse(in: rect) }
+        if hole >= 2 {
+            ctx.setFillColor(PlyArt.grayCG(255, alpha: 0.13))
+            dot(box.offsetBy(dx: 0, dy: lip))
+        }
+        ctx.setFillColor(PlyArt.grayCG(0x12, alpha: hole < 2 ? 0.8 : 1))
+        dot(box)
+        return ctx.makeImage()
     }
 
     static func keyboard(_ ctx: CGContext, small: Bool, scale: CGFloat, origin: CGPoint) {
