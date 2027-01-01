@@ -1193,6 +1193,17 @@ def main():
         assert r_live.returncode == 0 and any(
             k in r_live.stdout for k in ("NO_RELEASES", "UP_TO_DATE", "UPDATE_AVAILABLE")
         ), f"Live GitHub API check failed: rc={r_live.returncode} out={r_live.stdout} err={r_live.stderr}"
+        # The same check from a build with Edge Controls must ask the private
+        # channel, and say so when this Mac has no sign-in for it.
+        live_edge = work / "LiveEdge/Key Stats.app"
+        make_variant_app(base_app, live_edge, version="0.0.1", bundle_id=test_bid, edge_controls=True)
+        edge_live = work / "live-edge"
+        r_edge = run([str(base_app / "Contents/Helpers/KeyStatsUpdater"), "--check", "--force", "--app", str(live_edge)],
+                     env=dict(live_env, KEYSTATS_UPDATE_DIR=str(edge_live)), check=False)
+        edge_source = json.loads((edge_live / "state.json").read_text())["source"]
+        assert "/ply-edge/releases?" in edge_source, edge_source
+        assert ("UPDATE_AVAILABLE" in r_edge.stdout and "tag=key-stats-v" in r_edge.stdout) or "gh auth login" in r_edge.stderr, r_edge
+        print(f"PASS. Live Edge Controls channel ({(r_edge.stdout or r_edge.stderr).strip()[:80]}).")
         print(f"PASS [9/9]. Live GitHub API check succeeded ({r_live.stdout.strip()}).")
         print("PASS. All 9 updater scenarios." if dev_id else "PASS. 8 updater scenarios, signing comparison skipped.")
 

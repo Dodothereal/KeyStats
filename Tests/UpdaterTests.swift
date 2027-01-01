@@ -215,6 +215,18 @@ func updaterTests(directory: URL) throws {
         precondition(GitHubReleaseParser.selectZipAsset(from: choices, includesEdgeControls: true)?.name == full.name)
     }
     precondition(ReleaseNotes.plain("## New\n\n![Overlay](https://x/y.png)\n\n\n- **Dots** in [Trackpad](https://x)\n* `gh`\n<img src=\"a\">") == "New\n\n• Dots in Trackpad\n• gh")
+    // Use the plist that ships. Its public repository key must not win.
+    var shipped = try UpdaterTools.readPlist(URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Info.plist"))
+    for edges in [false, true] {
+        let contents = directory.appendingPathComponent("channel-\(edges).app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        shipped["KSIncludesEdgeControls"] = edges
+        try PropertyListSerialization.data(fromPropertyList: shipped, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let engine = try UpdaterEngine(appBundleURL: contents.deletingLastPathComponent())
+        precondition(engine.usesEdgeChannel == edges)
+        precondition(engine.apiURL.path == (edges ? "/repos/Dodothereal/ply-edge/releases" : "/repos/Dodothereal/KeyStats/releases/latest"))
+    }
     // The Edge Controls channel shares a repository with an unrelated app.
     func edgeRelease(_ tag: String, extra: String = "") -> String {
         """

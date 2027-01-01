@@ -1058,7 +1058,9 @@ final class UpdaterEngine {
             return url
         }
         let plist = (try? UpdaterTools.readPlist(appBundleURL.appendingPathComponent("Contents/Info.plist"))) ?? [:]
-        if plist["KSIncludesEdgeControls"] as? Bool == true, plist["KSGitHubRepository"] == nil,
+        // KSGitHubRepository names the public repository in every build, so it
+        // can't decide this. The feature set does.
+        if plist["KSIncludesEdgeControls"] as? Bool == true,
            ProcessInfo.processInfo.environment["KEYSTATS_UPDATE_REPO"] == nil {
             return URL(string: "https://api.github.com/repos/\(edgeRepository)/releases?per_page=30")!
         }
