@@ -225,16 +225,10 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func icon(active: Bool) -> NSImage {
         let size = NSSize(width: 13, height: 13)
-        // The newer Core Graphics overlay accepts an alpha-only bitmap.
-        // Xcode 16 exposes only the initializer requiring a color space.
-        #if compiler(>=6.4) && !KEY_STATS_LEGACY_BITMAP
-        let bitmap = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 26,
-                               space: nil, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue))
-        #else
-        let bitmap = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 104,
-                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        #endif
-        guard let ctx = bitmap else { return NSImage(size: size) }
+        guard let ctx = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 104,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return NSImage(size: size) }
         ctx.scaleBy(x: 2, y: 2)
         ctx.translateBy(x: 0, y: 13)
         ctx.scaleBy(x: 1, y: -1)
@@ -250,16 +244,13 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ctx.setFillColor(gray: 0, alpha: 1)
         bar(CGRect(x: 1, y: 10.5, width: 11, height: 1.75), radius: 0.8)
         guard let image = ctx.makeImage() else { return NSImage(size: size) }
-        #if compiler(>=6.4) && !KEY_STATS_LEGACY_BITMAP
-        let icon = NSImage(cgImage: image, size: size)
-        #else
-        // macOS 15 can lazily substitute the main display's scale when
-        // constructing a template from a CGImage. Keep the 2× raster explicit.
+        // A 1× primary display can cause NSImage(cgImage:size:) to
+        // discard the Retina raster. Preserve its dimensions explicitly so
+        // a running menu can move between displays without losing detail.
         let representation = NSBitmapImageRep(cgImage: image)
         representation.size = size
         let icon = NSImage(size: size)
         icon.addRepresentation(representation)
-        #endif
         icon.isTemplate = true
         return icon
     }
