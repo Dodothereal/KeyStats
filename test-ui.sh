@@ -5,7 +5,12 @@ sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 [[ -d "$sdk" ]] || sdk="$(xcrun --show-sdk-path)"
 mkdir -p .build
 work="$(mktemp -d "$PWD/.build/ui.XXXXXXXX")"
-trap 'rm -rf "$work"' EXIT
+cleanup_checks() {
+    if [[ -d "$work" && ! -L "$work" && "$work" == "$PWD"/.build/ui.???????? ]]; then
+        rm -r -- "$work"
+    fi
+}
+trap cleanup_checks EXIT
 export TMPDIR="$work"
 app="$work/KeyStatsUITests.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$work/home"
@@ -20,7 +25,8 @@ for flag in "$@"; do
         sources+=(-DKEY_STATS_TEST_REDUCED_MOTION)
     fi
 done
-for f in Sources/*.swift; do
+for f in Sources/*.swift Sources/Pad/*.swift Sources/PadArt/*.swift Sources/Workspace/*.swift; do
+    [[ -f "$f" ]] || continue
     [[ "$f" == Sources/KeyStats.swift ]] || sources+=("$f")
 done
 xcrun swiftc -sdk "$sdk" -target arm64-apple-macos15.0 -swift-version 5 -parse-as-library \

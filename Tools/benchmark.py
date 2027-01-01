@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / ".build" / "benchmark"
 BASE = "6fd871574acfe1d2227ffd9343a4776e8f91c050"
 FILES = ["Sources", "Resources", "Tools/Icon.swift", "Info.plist", "build.sh"]
+EXTRA = ["Tools/EdgeSources.sh", "Tests/Menu/TrackpadCompanion.swift"]
 FEED = ROOT / "Tests/BenchmarkFeed.h"
 WINDOWS = ROOT / "Tests/BenchmarkWindows.swift"
 REPORT = ROOT / "Tests/BenchmarkReport.swift"
@@ -78,7 +79,7 @@ def prepare(path, variant, sheets):
             archive.seek(0)
             subprocess.run(["tar", "-xf", "-"], cwd=path, check=True, stdin=archive)
     else:
-        for name in FILES:
+        for name in FILES + EXTRA:
             source = ROOT / name
             target = path / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -112,27 +113,19 @@ def prepare(path, variant, sheets):
              '@State private var stats = getenv("KS_SHOW_STATS") != nil')
         edit(src / "KeyStats.swift", "NSApp.activate(ignoringOtherApps: true)", "()")
     else:
-        menu = src / "MenuDaemon.m"
-        section(menu, "static CGEventRef key_tap_callback(", "- (instancetype)initWithBackground:", "")
-        edit(menu, "#import <AppKit/AppKit.h>", '#import "../BenchmarkFeed.h"')
-        section(menu, "- (void)openDatabase {", "- (void)closeDatabase {", """- (void)openDatabase {
-    NSString *dir = [NSString stringWithUTF8String:getenv("KS_FIXTURE_DIR")];
-    [self openStorageAtPath:[dir stringByAppendingPathComponent:@"Stats.sqlite"] attempt:0];
-}
-
-""")
-        section(menu, "- (void)recheck {", "- (void)toggleTracking {", """- (void)recheck {
-    _listening = _db && !_paused;
-    [self updateStatusButton];
-}
-- (void)enableTracking { [self recheck]; }
-
-""")
-        edit(menu, "    if (!_hasBackgroundArg) [self openDashboard];", """    if (!_hasBackgroundArg) [self openDashboard];
-    startBenchmarkFeed(^(CGEventType type, CGEventRef event) {
-        [self receiveEvent:type event:event];
-    }, ^{ [self flush]; });""")
-        menu.write_text(menu.read_text().replace("app.devved.keystats.dashboard", identity + ".dashboard"))
+        menu = src / "Menu" / "MenuDaemon.swift"
+        # Compile out the real tap, permission requests, automatic checks
+        # and hardware connection. Both variants use the exact same feed.
+        edit(path / "build.sh", "menu_flags=(-whole-module-optimization",
+             "menu_flags=(-D MENU_TESTING -import-objc-header BenchmarkFeed.h -whole-module-optimization")
+        edit(path / "build.sh", "Sources/Sensor/*.swift", "Tests/Menu/TrackpadCompanion.swift")
+        edit(path / "build.sh", "Sources/Companion/*.swift", "")
+        edit(menu, "#if !MENU_TESTING\n@main", "#if MENU_TESTING\n@main")
+        edit(menu, "    func openDashboard() {", "    @objc func openDashboard() {")
+        edit(menu, "        if !background { openDashboard() }", """        if !background { openDashboard() }
+        startBenchmarkFeed({ [weak self] type, event in
+            self?.input.receive(type, event: event)
+        }, { [weak self] in _ = self?.flush() })""")
         edit(src / "DashboardWindow.swift", "        updateStatistics(replacing: replaceLive ? liveHour : nil)\n",
              "        updateStatistics(replacing: replaceLive ? liveHour : nil)\n        checkFixtureTotal(nextReport)\n")
         edit(src / "DashboardWindow.swift", "        wc.showWindow(nil)",
@@ -154,7 +147,7 @@ def prepare(path, variant, sheets):
     executable = path / ".build/Key Stats.app/Contents/MacOS/KeyStats"
     helper = executable.parents[1] / "Helpers/Key Stats Dashboard.app/Contents/MacOS/KeyStatsDashboard"
     symbols = subprocess.check_output(["nm", "-u", executable, helper], text=True)
-    if "CGEventTapCreate" in symbols or "CGRequestListenEventAccess" in symbols:
+    if any(name in symbols for name in ("CGEventTapCreate", "CGRequestListenEventAccess", "MTDeviceStart")):
         raise RuntimeError("Unsafe benchmark binary")
     return executable
 
@@ -167,11 +160,11 @@ def build(variant, sheets=False):
         digest.update(WINDOWS.read_bytes())
     for compiler in ["swiftc", "clang"]:
         digest.update(subprocess.check_output(["xcrun", compiler, "--version"], stderr=subprocess.STDOUT))
-    digest.update(subprocess.check_output(["xcrun", "--show-sdk-version"]))
+    digest.update(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"]))
     if variant == "candidate":
-        for name in FILES:
+        for name in FILES + EXTRA:
             source = ROOT / name
-            for f in sorted(source.iterdir()) if source.is_dir() else [source]:
+            for f in sorted(source.rglob("*")) if source.is_dir() else [source]:
                 if f.is_file():
                     digest.update(str(f.relative_to(ROOT)).encode() + f.read_bytes())
     directory = OUT / (variant + "-" + digest.hexdigest()[:16])

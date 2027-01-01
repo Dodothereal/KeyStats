@@ -3,7 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build
 work="$(mktemp -d "$PWD/.build/test.XXXXXXXX")"
-trap 'rm -rf "$work"' EXIT
+cleanup_checks() {
+    if [[ -d "$work" && ! -L "$work" && "$work" == "$PWD"/.build/test.???????? ]]; then
+        rm -r -- "$work"
+    fi
+}
+trap cleanup_checks EXIT
 export TMPDIR="$work"
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 [[ -d "$sdk" ]] || sdk="$(xcrun --show-sdk-path)"

@@ -204,10 +204,31 @@ struct UpdateConfig: Codable, Equatable {
     var checkIntervalSeconds: Double = 86_400
 }
 
+/// A verified archive with the wrong feature set. This is separate from
+/// skipped versions and rollbacks so a corrected upload can be tried at once.
+struct IncompatiblePackage: Codable, Equatable {
+    let version: String
+    let requiresEdgeControls: Bool
+    let sha256: String
+    let assetURL: String
+    let assetSize: Int64
+    let etag: String?
+
+    func matches(_ release: ReleaseInfo, requiresEdgeControls: Bool, etag: String?) -> Bool {
+        guard self.requiresEdgeControls == requiresEdgeControls, version == release.version else { return false }
+        if let digest = release.expectedSHA256 { return sha256 == digest }
+        // Older releases may have no GitHub digest. Retry when the published
+        // asset or the release metadata changes.
+        return assetURL == release.assetURL && assetSize == release.assetSize && self.etag == etag
+    }
+}
+
 struct UpdateState: Codable, Equatable {
     var lastCheckedAt: Date?
     var etag: String?
     var latestRelease: ReleaseInfo?
+    var selectedForEdgeControls: Bool?
+    var incompatiblePackage: IncompatiblePackage?
     var stagedVersion: String?
     var stagedZipPath: String?
     var stagedBundlePath: String?
@@ -229,12 +250,20 @@ struct UpdateState: Codable, Equatable {
 }
 
 struct UpdateApplyPlan: Codable, Equatable {
+    enum AutomaticQuit: String, Codable {
+        case waitForExit       // Existing --daemon-pid callers
+        case waitForApproval   // Menu checks with a per-check ID
+    }
+
     let targetAppPath: String
     let stagedAppPath: String
     let expectedVersion: String
     let previousVersion: String
     let targetBundleID: String
     let expectedDaemonPID: Int32?
+    // Older plans and interactive installs explicitly request a clean quit.
+    // A background plan can only observe the menu's own decision to exit.
+    let automaticQuit: AutomaticQuit?
     let relaunchBackground: Bool
     let allowConfirmationSigning: Bool
     let updatesDirPath: String
@@ -247,6 +276,14 @@ struct UpdateError: LocalizedError, Equatable {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+}
+
+private struct EdgeControlsMismatch: LocalizedError {
+    let required: Bool
+    var errorDescription: String? {
+        required ? "This release lacks Edge Controls. Install a matching build to keep your gestures."
+                 : "This release includes Edge Controls. Install a matching statistics-only build."
+    }
 }
 
 // MARK: - GitHub Release JSON Decoding
@@ -544,7 +581,7 @@ enum UpdaterSecurity {
 // MARK: - Release Parsing
 
 enum GitHubReleaseParser {
-    static func parse(_ data: Data) throws -> ReleaseInfo {
+    static func parse(_ data: Data, includesEdgeControls: Bool = false) throws -> ReleaseInfo {
         let payload: GitHubReleasePayload
         do {
             payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
@@ -560,7 +597,7 @@ enum GitHubReleaseParser {
         guard let ver = SemVer(payload.tagName) else {
             throw UpdateError("Could not parse release version from tag \"\(payload.tagName)\".")
         }
-        guard let asset = selectZipAsset(from: payload.assets) else {
+        guard let asset = selectZipAsset(from: payload.assets, includesEdgeControls: includesEdgeControls) else {
             throw UpdateError("Release \(payload.tagName) does not contain a macOS arm64 .zip archive.")
         }
         guard asset.size > 0, asset.size <= UpdaterSecurity.maxDownloadBytes else {
@@ -585,7 +622,9 @@ enum GitHubReleaseParser {
         )
     }
 
-    static func selectZipAsset(from assets: [GitHubReleasePayload.Asset]) -> GitHubReleasePayload.Asset? {
+    static func selectZipAsset(
+        from assets: [GitHubReleasePayload.Asset], includesEdgeControls: Bool = false
+    ) -> GitHubReleasePayload.Asset? {
         var best: (score: Int, asset: GitHubReleasePayload.Asset)?
         for asset in assets {
             let lower = asset.name.lowercased()
@@ -604,6 +643,11 @@ enum GitHubReleaseParser {
             if lower.contains("keystats") || lower.contains("key-stats") || lower.contains("key_stats") || lower.contains("key stats") {
                 score += 15
             }
+            // Existing statistics-only releases use an unqualified filename.
+            // This is a preference only. The signed plist decides compatibility.
+            let labels = lower.split { !$0.isLetter && !$0.isNumber }
+            let full = labels.contains { ["edge", "edges", "edgecontrols", "full"].contains($0) }
+            if full == includesEdgeControls { score += 100 }
             if best == nil || score > best!.score {
                 best = (score, asset)
             }
@@ -628,7 +672,12 @@ enum GitHubReleaseParser {
                 return hit
             }
         }
-        return assets.first(where: { $0.name.lowercased().hasSuffix(".sha256") })
+        // A bare digest in another build's sidecar must never be associated
+        // with this zip. Retain the generic checksum-file fallback.
+        return assets.first {
+            let name = $0.name.lowercased()
+            return name.hasSuffix(".sha256") && !name.hasSuffix(".zip.sha256")
+        }
     }
 }
 
@@ -745,22 +794,27 @@ enum UpdaterTools {
         return dict
     }
 
-    static func runningPIDs(insideApp appURL: URL, executableSubpath: String? = nil) -> [pid_t] {
+    static func runningPIDs(
+        insideApp appURL: URL, executableSubpath: String? = nil,
+        listPIDs: (UnsafeMutableRawPointer?, Int32) -> Int32 = proc_listallpids
+    ) throws -> [pid_t] {
         let canonicalApp = appURL.resolvingSymlinksInPath().standardizedFileURL.path
         let prefix = canonicalApp.hasSuffix("/") ? canonicalApp : canonicalApp + "/"
         let exactTarget = executableSubpath.map { prefix + $0 }
 
-        let capacity = max(256, Int(proc_listallpids(nil, 0)))
+        // libproc takes the buffer size in bytes but returns a count of PIDs.
+        // An unavailable or truncated list is not proof that the app exited.
+        let capacity = max(256, Int(listPIDs(nil, 0)))
         var pids = [pid_t](repeating: 0, count: capacity * 2)
-        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-        guard bytes > 0 else { return [] }
-        let count = Int(bytes) / MemoryLayout<pid_t>.stride
+        let count = pids.withUnsafeMutableBytes { Int(listPIDs($0.baseAddress, Int32($0.count))) }
+        guard count > 0, count < pids.count else {
+            throw UpdateError("Could not enumerate all running processes.")
+        }
         let selfPID = getpid()
 
         var matches = [pid_t]()
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        for i in 0..<count {
-            let pid = pids[i]
+        for pid in pids.prefix(count) {
             if pid <= 0 || pid == selfPID { continue }
             let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
             guard len > 0 else { continue }
@@ -890,6 +944,7 @@ final class UpdaterEngine {
     let storage: UpdateStorage
     let currentVersion: SemVer
     let bundleIdentifier: String
+    let includesEdgeControls: Bool
     let apiURL: URL
     let allowLocalhost: Bool
 
@@ -944,6 +999,7 @@ final class UpdaterEngine {
 
         let plistURL = self.appBundleURL.appendingPathComponent("Contents/Info.plist")
         let plist = (try? UpdaterTools.readPlist(plistURL)) ?? [:]
+        self.includesEdgeControls = plist["KSIncludesEdgeControls"] as? Bool == true
 
         if let v = currentVersionOverride {
             self.currentVersion = v
@@ -985,6 +1041,15 @@ final class UpdaterEngine {
     func checkForUpdates(force: Bool = false) throws -> CheckOutcome {
         var state = storage.loadState()
         let config = storage.loadConfig()
+
+        // Both builds can share the same updates directory. A cached asset
+        // choice (including a 304) is only valid for the build that selected it.
+        if (state.selectedForEdgeControls ?? false) != includesEdgeControls {
+            state.lastCheckedAt = nil
+            state.etag = nil
+            state.latestRelease = nil
+        }
+        state.selectedForEdgeControls = includesEdgeControls
 
         if !force, let last = state.lastCheckedAt, Date().timeIntervalSince(last) < config.checkIntervalSeconds {
             if let avail = state.availableRelease(
@@ -1044,13 +1109,13 @@ final class UpdaterEngine {
             throw UpdateError(msg)
 
         case 200:
-            let release = try GitHubReleaseParser.parse(data)
-            state.latestRelease = release
-            state.etag = http.value(forHTTPHeaderField: "ETag")
-            // Clear stale staged info if a different version is now latest.
-            if state.stagedVersion != release.version {
+            let release = try GitHubReleaseParser.parse(data, includesEdgeControls: includesEdgeControls)
+            if state.stagedVersion != release.version || state.latestRelease?.assetURL != release.assetURL ||
+                (release.expectedSHA256 != nil && state.stagedSHA256 != release.expectedSHA256) {
                 cleanupStagedArtifacts(from: &state)
             }
+            state.latestRelease = release
+            state.etag = http.value(forHTTPHeaderField: "ETag")
             try storage.saveState(state)
             storage.appendLog("Check 200: latest=\(release.version) current=\(currentVersion.normalized)")
 
@@ -1171,13 +1236,27 @@ final class UpdaterEngine {
         }
 
         let appURL = try locateExtractedApp(in: extractDir)
-        let (compatibility, notice) = try verifyExtractedBundle(bundleURL: appURL, expectedVersion: targetVer)
+        let (compatibility, notice): (SigningCompatibility, String?)
+        do {
+            (compatibility, notice) = try verifyExtractedBundle(bundleURL: appURL, expectedVersion: targetVer)
+        } catch let mismatch as EdgeControlsMismatch {
+            var state = storage.loadState()
+            state.incompatiblePackage = IncompatiblePackage(
+                version: release.version, requiresEdgeControls: mismatch.required, sha256: actualSHA,
+                assetURL: release.assetURL, assetSize: release.assetSize, etag: state.etag
+            )
+            try storage.saveState(state)
+            throw mismatch
+        }
         guard compatibility != .incompatible else {
             throw UpdateError(notice ?? "The downloaded update has an incompatible code signature.")
         }
 
         var state = storage.loadState()
         cleanupStagedArtifacts(from: &state, keeping: stageRoot)
+        if state.incompatiblePackage?.requiresEdgeControls == includesEdgeControls {
+            state.incompatiblePackage = nil
+        }
         state.stagedVersion = release.version
         state.stagedZipPath = stagedZip.path
         state.stagedBundlePath = appURL.path
@@ -1274,6 +1353,13 @@ final class UpdaterEngine {
 
         try UpdaterTools.verifyCodeSignature(bundleURL: bundleURL)
 
+        // Only remember a feature mismatch from a verified archive. A broken
+        // signature or a transient download failure must remain retryable.
+        let currentInfo = try UpdaterTools.readPlist(appBundleURL.appendingPathComponent("Contents/Info.plist"))
+        let required = currentInfo["KSIncludesEdgeControls"] as? Bool == true
+        if required != (plist["KSIncludesEdgeControls"] as? Bool == true) {
+            throw EdgeControlsMismatch(required: required)
+        }
         let currentSigning = UpdaterTools.inspectCodeSigning(bundleURL: appBundleURL)
         let candidateSigning = UpdaterTools.inspectCodeSigning(bundleURL: bundleURL)
         return CodeSigningInfo.compatibility(from: currentSigning, to: candidateSigning)
@@ -1286,6 +1372,7 @@ final class UpdaterEngine {
         relaunchBackground: Bool,
         allowConfirmationSigning: Bool,
         expectedDaemonPID: Int32? = nil,
+        checkID: UUID? = nil,
         relaunchArgs: [String]? = nil
     ) throws {
         if isAppTranslocated {
@@ -1306,8 +1393,13 @@ final class UpdaterEngine {
             throw UpdateError("Updater helper executable is missing from \(appBundleURL.path).")
         }
 
-        let runnerDir = storage.stagingURL.appendingPathComponent("apply-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let runnerID = checkID ?? UUID()
+        let runnerDir = storage.stagingURL.appendingPathComponent("apply-\(runnerID.uuidString)", isDirectory: true)
+        try storage.ensureDirectories()
+        // A pre-existing runner directory might contain a stale approval.
+        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var launched = false
+        defer { if !launched { try? FileManager.default.removeItem(at: runnerDir) } }
 
         let copiedUpdater = runnerDir.appendingPathComponent("KeyStatsUpdater")
         let dittoCopy = try UpdaterTools.run("/usr/bin/ditto", arguments: [updaterSource.path, copiedUpdater.path])
@@ -1322,6 +1414,7 @@ final class UpdaterEngine {
             previousVersion: currentVersion.normalized,
             targetBundleID: bundleIdentifier,
             expectedDaemonPID: expectedDaemonPID,
+            automaticQuit: expectedDaemonPID == nil ? nil : (checkID == nil ? .waitForExit : .waitForApproval),
             relaunchBackground: relaunchBackground,
             allowConfirmationSigning: allowConfirmationSigning,
             updatesDirPath: storage.directory.path,
@@ -1335,6 +1428,7 @@ final class UpdaterEngine {
         try enc.encode(plan).write(to: planURL, options: .atomic)
 
         try spawnDetached(executable: copiedUpdater.path, arguments: ["--apply", planURL.path], logURL: storage.logURL)
+        launched = true
         storage.appendLog("Launched detached updater for \(staged.release.version) (plan: \(planURL.path))")
     }
 
@@ -1388,8 +1482,6 @@ final class UpdaterEngine {
             directory: URL(fileURLWithPath: plan.updatesDirPath, isDirectory: true),
             backupsDirectory: URL(fileURLWithPath: plan.backupsDirPath, isDirectory: true)
         )
-        storage.appendLog("Apply started: \(plan.previousVersion) -> \(plan.expectedVersion) at \(plan.targetAppPath)")
-
         let runnerDir = planURL.deletingLastPathComponent()
         defer {
             // Remove temporary runner dir (safe on POSIX even while executable runs).
@@ -1398,6 +1490,22 @@ final class UpdaterEngine {
             }
         }
 
+        // The dashboard may have opened while the check was in flight, or a
+        // failed save may have vetoed quit. Wait without holding the update
+        // lock, making a backup, or sending another termination request.
+        if let automaticQuit = plan.automaticQuit {
+            guard let pid = plan.expectedDaemonPID, pid > 0, waitForPIDExit(pid, timeout: 15) else {
+                storage.appendLog("Deferred automatic update: the menu did not exit.")
+                return
+            }
+            let approval = runnerDir.appendingPathComponent("approved")
+            if automaticQuit == .waitForApproval && !FileManager.default.fileExists(atPath: approval.path) {
+                storage.appendLog("Deferred automatic update: the menu did not approve this check.")
+                return
+            }
+        }
+
+        storage.appendLog("Apply started: \(plan.previousVersion) -> \(plan.expectedVersion) at \(plan.targetAppPath)")
         try storage.withLock {
             let fm = FileManager.default
             let targetURL = URL(fileURLWithPath: plan.targetAppPath, isDirectory: true).standardizedFileURL
@@ -1489,14 +1597,21 @@ final class UpdaterEngine {
                 storage.appendLog("Warning: could not create backup: \(error.localizedDescription)")
             }
 
-            // Request clean quit of running target app (never SIGKILL so SQLite flushes safely).
-            requestCleanTermination(targetURL: targetURL, bundleID: plan.targetBundleID, expectedPID: plan.expectedDaemonPID)
-            let exited = waitForAppExit(targetURL: targetURL, timeout: 15.0)
-            guard exited else {
-                try? fm.removeItem(at: sameFSStage)
-                let msg = "The previous instance of Key Stats did not quit cleanly (unsaved data may be retrying). Update cancelled."
-                recordFailure(msg)
-                throw UpdateError(msg)
+            // A newly opened instance or remaining dashboard must also veto the swap.
+            if plan.automaticQuit != nil {
+                guard waitForAppExit(targetURL: targetURL, timeout: 0) else {
+                    try? fm.removeItem(at: sameFSStage)
+                    storage.appendLog("Deferred automatic update: Key Stats is still running.")
+                    return
+                }
+            } else {
+                requestCleanTermination(targetURL: targetURL, bundleID: plan.targetBundleID, expectedPID: plan.expectedDaemonPID)
+                guard waitForAppExit(targetURL: targetURL, timeout: 15) else {
+                    try? fm.removeItem(at: sameFSStage)
+                    let msg = "The previous instance of Key Stats did not quit cleanly (unsaved data may be retrying). Update cancelled."
+                    recordFailure(msg)
+                    throw UpdateError(msg)
+                }
             }
 
             // Perform atomic swap.
@@ -1523,7 +1638,11 @@ final class UpdaterEngine {
                 storage.appendLog("Swap/launch failed (\(error.localizedDescription)); rolling back to \(plan.previousVersion)")
                 // Terminate any half-started failed instance before moving it.
                 requestCleanTermination(targetURL: targetURL, bundleID: plan.targetBundleID, expectedPID: nil)
-                _ = waitForAppExit(targetURL: targetURL, timeout: 3.0)
+                guard waitForAppExit(targetURL: targetURL, timeout: 3.0) else {
+                    let msg = "Rollback cancelled because Key Stats did not quit cleanly. The previous app is at \(previousSlot.path)."
+                    recordFailure(msg, markFailedVersion: true)
+                    throw UpdateError(msg)
+                }
                 if swapped && fm.fileExists(atPath: targetURL.path) {
                     try? fm.moveItem(at: targetURL, to: failedSlot)
                 }
@@ -1646,22 +1765,31 @@ final class UpdaterEngine {
                 terminatedAny = true
             }
         }
-        if !terminatedAny, let pid = expectedPID, pid > 0 {
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                _ = app.terminate()
-            }
+        if !terminatedAny, let pid = expectedPID, pid > 0,
+           let app = NSRunningApplication(processIdentifier: pid),
+           app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == canonicalTarget {
+            _ = app.terminate()
         }
     }
 
-    private static func waitForAppExit(targetURL: URL, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if UpdaterTools.runningPIDs(insideApp: targetURL).isEmpty {
-                return true
-            }
+    private static func waitForPIDExit(_ pid: pid_t, timeout: TimeInterval) -> Bool {
+        let deadline = DispatchTime.now() + timeout
+        repeat {
+            // Signal zero tests for existence without asking the process to quit.
+            // Only ESRCH proves absence, even when proc_pidpath is inaccessible.
+            if kill(pid, 0) == -1 && errno == ESRCH { return true }
+            if DispatchTime.now() >= deadline { return false }
             usleep(100_000)
-        }
-        return UpdaterTools.runningPIDs(insideApp: targetURL).isEmpty
+        } while true
+    }
+
+    private static func waitForAppExit(targetURL: URL, timeout: TimeInterval) -> Bool {
+        let deadline = DispatchTime.now() + timeout
+        repeat {
+            if (try? UpdaterTools.runningPIDs(insideApp: targetURL).isEmpty) == true { return true }
+            if DispatchTime.now() >= deadline { return false }
+            usleep(100_000)
+        } while true
     }
 
     private static func launchApp(targetURL: URL, background: Bool, extraArgs: [String]?) throws {
@@ -1744,7 +1872,7 @@ final class UpdaterEngine {
         let deadline = Date().addingTimeInterval(launchTimeout)
         var detectedPIDs = [pid_t]()
         while Date() < deadline {
-            detectedPIDs = UpdaterTools.runningPIDs(insideApp: targetURL, executableSubpath: daemonSubpath)
+            detectedPIDs = (try? UpdaterTools.runningPIDs(insideApp: targetURL, executableSubpath: daemonSubpath)) ?? []
             if !detectedPIDs.isEmpty { break }
             usleep(100_000)
         }
@@ -1752,7 +1880,7 @@ final class UpdaterEngine {
 
         // Confirm the relaunched daemon stays healthy (does not crash immediately on launch).
         usleep(useconds_t(stabilityDelay * 1_000_000))
-        let stillRunning = UpdaterTools.runningPIDs(insideApp: targetURL, executableSubpath: daemonSubpath)
+        let stillRunning = (try? UpdaterTools.runningPIDs(insideApp: targetURL, executableSubpath: daemonSubpath)) ?? []
         return stillRunning.contains(where: { detectedPIDs.contains($0) })
     }
 

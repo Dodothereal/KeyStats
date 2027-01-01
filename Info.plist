@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.1</string>
+	<string>2.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>KSGitHubRepository</key>
 	<string>Dodothereal/KeyStats</string>
 	<key>LSMinimumSystemVersion</key>
@@ -27,6 +27,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSInputMonitoringUsageDescription</key>
-	<string>Count keyboard activity across apps. Key Stats stores only local hourly totals and session summaries, never text or key sequences.</string>
+	<string>Count key presses and match clicks to your trackpad. Local history stores hourly totals and simplified touch paths. Key Stats never reads typed text or screen locations for statistics.</string>
 </dict>
 </plist>

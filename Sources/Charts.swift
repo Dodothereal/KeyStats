@@ -184,6 +184,7 @@ final class ActivityNSView: MonochromeLayerView {
 
     private func ceiling(_ values: [Int]) -> Double {
         let n = Double(values.max() ?? 0)
+        if plot.isTrackpad { return Plot.gestureCeiling(n) }
         if n < 5 { return max(1, n) }
         let power = pow(10.0, floor(log10(n)))
         return ceil(n / power * 4) / 4 * power
@@ -293,7 +294,13 @@ final class ActivityNSView: MonochromeLayerView {
 
             cancelDissolve()
             if !reduced && (maxRatioDelta >= 0.008 || movesBar) {
-                self.oldBars = prevBars
+                if plot.isTrackpad && !prevMatrix && plot.graph != .week && bars.count != prevBars.count {
+                    // Grow each new bar from its own column. Starting with an
+                    // empty graph must not expand one full-width rectangle.
+                    self.oldBars = bars.indices.map { index in
+                        prevBars.isEmpty ? 0 : prevBars[index * prevBars.count / bars.count]
+                    }
+                } else { self.oldBars = prevBars }
                 self.oldMatrix = prevMatrix
                 self.animStart = CACurrentMediaTime()
                 self.animProgress = 0.0
@@ -410,6 +417,7 @@ final class ActivityNSView: MonochromeLayerView {
             ctx.setLineWidth(1)
             ctx.setLineDash(phase: 0, lengths: [2, 3])
             for i in 0...2 {
+                if plot.isTrackpad && i == 1 && scaleCeil == 1 { continue }
                 let y = 6 + h * Double(2 - i) / 2
                 ctx.move(to: CGPoint(x: 39, y: y))
                 ctx.addLine(to: CGPoint(x: w + 39, y: y))
@@ -419,6 +427,7 @@ final class ActivityNSView: MonochromeLayerView {
 
             for i in 0...2 where dirtyRect.minX < 36 && (peak > 0 || i == 0) {
                 let y = 6 + h * Double(2 - i) / 2
+                if plot.isTrackpad && i == 1 && scaleCeil == 1 { continue }
                 let level = scaleCeil * Double(i) / 2
                 let text =
                     metric != .held && level < 1000 && level.rounded() != level
@@ -493,7 +502,8 @@ final class ActivityNSView: MonochromeLayerView {
                     size: 11, color: softCG)
             }
         } else {
-            let every = plot.days <= 7 ? 24 : max(1, (columns + 6) / 7)
+            let every = plot.days <= 7 ? 24 : plot.isTrackpad && plot.stride == 6 ?
+                4 * max(1, Int(ceil(Double(plot.days) / max(3, floor(w / 66))))) : max(1, (columns + 6) / 7)
             let divColor = PlyArt.grayCG(38)
             for i in stride(from: 0, to: columns, by: every) {
                 let x = 39 + Double(i) * step
@@ -504,7 +514,7 @@ final class ActivityNSView: MonochromeLayerView {
                 guard drawsLabels else { continue }
                 let text = Clock.label(plot.start + i * plot.stride / 24, plot.days <= 7 ? "EEE d" : "MMM d")
                 PlyArt.drawText(
-                    text, in: ctx, at: CGPoint(x: min(w + 14, x + Double(every) * step / 2), y: h + 23),
+                    text, in: ctx, at: CGPoint(x: min(w + 14, x + Double(min(every, columns - i)) * step / 2), y: h + 23),
                     size: 11, color: softCG)
             }
         }

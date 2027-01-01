@@ -1,4 +1,103 @@
+import Darwin
 import Foundation
+
+#if UPDATER_E2E
+// The isolated updater suite runs the actual menu check, dashboard pipes and
+// quit veto without starting AppKit, an input tap, or the trackpad driver.
+@main
+enum UpdaterMenuFixture {
+    @MainActor static func main() throws {
+        let env = ProcessInfo.processInfo.environment
+        let home = URL(fileURLWithPath: env["CFFIXED_USER_HOME"]!, isDirectory: true)
+        let directory = URL(fileURLWithPath: env["KEYSTATS_UPDATE_DIR"]!, isDirectory: true)
+        let root = home.deletingLastPathComponent()
+        precondition(root.lastPathComponent.hasPrefix("e2e-updater.") &&
+                     root.deletingLastPathComponent().lastPathComponent == ".build" &&
+                     directory.path.hasPrefix(root.path + "/") && Bundle.main.bundleURL.path.hasPrefix(root.path + "/"))
+        func marker(_ name: String) -> URL { directory.appendingPathComponent(name) }
+        if CommandLine.arguments.contains("--dashboard") {
+            try Data().write(to: marker("dashboard-ready"))
+            _ = FileHandle.standardInput.readDataToEndOfFile()
+            return
+        }
+
+        let updates = MenuUpdates.forMainBundle()
+        let companion = TrackpadCompanion()
+        companion.canFlush = !FileManager.default.fileExists(atPath: marker("fail-save").path)
+        let keyboard = MenuKeyboard()
+        keyboard.open(at: home.appendingPathComponent("Library/Application Support/Key Stats/Stats.sqlite"))
+        precondition(keyboard.storage != nil)
+        var menu: MenuDaemon!
+        menu = MenuDaemon(background: true, companion: companion, keyboard: keyboard, paused: true,
+                          dashboardPath: CommandLine.arguments[0], updates: updates) {
+            guard menu.shouldTerminate() == .terminateNow else { return }
+            menu.applicationWillTerminate(Notification(name: Notification.Name("FixtureQuit")))
+            exit(0)
+        }
+        menu.startCompanion()
+        let finished = updates.finished
+        updates.finished = { quit in
+            finished(quit)
+            try! Data((quit ? "refused" : "deferred").utf8).write(to: marker("completion"), options: .atomic)
+        }
+        signal(SIGUSR1, SIG_IGN)
+        let openDashboard = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        openDashboard.setEventHandler { menu.openDashboard() }
+        openDashboard.resume()
+        signal(SIGUSR2, SIG_IGN)
+        let quitLater = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+        quitLater.setEventHandler { menu.handleCommand(UInt8(ascii: "Q")) }
+        quitLater.resume()
+        updates.schedule(.init(initial: env["KEYSTATS_UPDATE_INITIAL_DELAY"], interval: env["KEYSTATS_UPDATE_POLL_INTERVAL"]))
+        withExtendedLifetime((openDashboard, quitLater)) { RunLoop.main.run() }
+    }
+}
+#else
+private func runningPIDTests(in directory: URL) throws {
+    let app = directory.appendingPathComponent("PID Probe.app", isDirectory: true)
+    let subpath = "Contents/MacOS/KeyStats"
+    let executable = app.appendingPathComponent(subpath)
+    try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+    // macOS may kill a relocated platform binary before it reaches main.
+    let signed = try UpdaterTools.run("/usr/bin/codesign",
+        arguments: ["--force", "--timestamp=none", "--sign", "-", executable.path])
+    precondition(signed.status == 0, signed.stderr)
+    let child = Process()
+    child.executableURL = executable
+    child.arguments = ["60"]
+    try child.run()
+    defer {
+        if child.isRunning { child.terminate() }
+        child.waitUntilExit()
+    }
+    let pid = child.processIdentifier
+    let real = try UpdaterTools.runningPIDs(insideApp: app)
+    precondition(real == [pid])
+    let wrong = try UpdaterTools.runningPIDs(insideApp: app, executableSubpath: "Contents/Helpers/Other")
+    precondition(wrong.isEmpty)
+
+    // Keep proc_pidpath real while placing the running executable in every
+    // slot of a non-multiple-of-four list, independent of OS process order.
+    let count = 13
+    for index in 0..<count {
+        let matches = try UpdaterTools.runningPIDs(insideApp: app, executableSubpath: subpath) { buffer, bytes in
+            if let buffer {
+                precondition(bytes >= count * MemoryLayout<pid_t>.stride)
+                buffer.assumingMemoryBound(to: pid_t.self)[index] = pid
+            }
+            return Int32(count)
+        }
+        precondition(matches == [pid], "Missed process at index \(index)")
+    }
+    for result in [-1, 0, 1] {
+        let incomplete = try? UpdaterTools.runningPIDs(insideApp: app) { buffer, bytes in
+            if buffer == nil { return 1 }
+            return result == 1 ? bytes / Int32(MemoryLayout<pid_t>.stride) : Int32(result)
+        }
+        precondition(incomplete == nil, "An incomplete process scan must not look like a clean exit")
+    }
+}
 
 func updaterTests(directory: URL) throws {
     // 1. SemVer parsing & ordering
@@ -107,6 +206,17 @@ func updaterTests(directory: URL) throws {
     let parsed = try GitHubReleaseParser.parse(Data(releaseJSON.utf8))
     precondition(parsed.version == "1.2.0" && parsed.assetName == "KeyStats-1.2.0-arm64.zip")
     precondition(parsed.expectedSHA256 == validHash && parsed.checksumAssetName == "SHA256SUMS.txt")
+    let assets = try JSONDecoder().decode(GitHubReleasePayload.self, from: Data(releaseJSON.utf8)).assets
+    let full = GitHubReleasePayload.Asset(name: "KeyStats-1.2.0-with-edges-universal.zip",
+        browserDownloadURL: "https://github.com/download/full.zip", size: 100, digest: otherHash, contentType: nil)
+    for choices in [[full] + assets, assets + [full]] {
+        precondition(GitHubReleaseParser.selectZipAsset(from: choices)?.name == parsed.assetName)
+        precondition(GitHubReleaseParser.selectZipAsset(from: choices, includesEdgeControls: true)?.name == full.name)
+    }
+    let sidecar = GitHubReleasePayload.Asset(name: parsed.assetName + ".sha256",
+        browserDownloadURL: parsed.assetURL + ".sha256", size: 65, digest: nil, contentType: nil)
+    precondition(GitHubReleaseParser.selectChecksumAsset(from: [sidecar], forZip: full.name) == nil)
+    precondition(GitHubReleaseParser.selectChecksumAsset(from: [sidecar], forZip: parsed.assetName)?.name == sidecar.name)
 
     let draftJSON = releaseJSON.replacingOccurrences(of: "\"draft\": false", with: "\"draft\": true")
     precondition((try? GitHubReleaseParser.parse(Data(draftJSON.utf8))) == nil)
@@ -215,9 +325,19 @@ func updaterTests(directory: URL) throws {
     st.lastCheckedAt = Date(timeIntervalSince1970: 1_766_700_000)
     st.etag = "\"etag-120\""
     st.latestRelease = parsed
+    st.incompatiblePackage = IncompatiblePackage(version: parsed.version, requiresEdgeControls: true,
+        sha256: validHash, assetURL: parsed.assetURL, assetSize: parsed.assetSize, etag: st.etag)
     try storage.saveState(st)
     let reloaded = storage.loadState()
     precondition(reloaded.etag == "\"etag-120\"" && reloaded.latestRelease == parsed)
+    let rejected = reloaded.incompatiblePackage!
+    precondition(rejected.matches(parsed, requiresEdgeControls: true, etag: "new metadata"))
+    precondition(!rejected.matches(parsed, requiresEdgeControls: false, etag: st.etag))
+    let changed = try GitHubReleaseParser.parse(Data(releaseJSON.replacingOccurrences(of: validHash, with: otherHash).utf8))
+    precondition(!rejected.matches(changed, requiresEdgeControls: true, etag: st.etag))
+    let digestless = try GitHubReleaseParser.parse(Data(releaseJSON.replacingOccurrences(of: validHash, with: "").utf8))
+    precondition(rejected.matches(digestless, requiresEdgeControls: true, etag: st.etag))
+    precondition(!rejected.matches(digestless, requiresEdgeControls: true, etag: "replacement"))
     precondition(reloaded.availableRelease(currentVersion: SemVer("1.1.1")!, includeSkipped: false, skippedVersion: "1.2.0") == nil)
     precondition(reloaded.availableRelease(currentVersion: SemVer("1.1.1")!, includeSkipped: true, skippedVersion: "1.2.0") == parsed)
     precondition(reloaded.availableRelease(currentVersion: SemVer("1.2.0")!, includeSkipped: true, skippedVersion: nil) == nil)
@@ -236,5 +356,7 @@ func updaterTests(directory: URL) throws {
         precondition(blocked, "Concurrent non-blocking flock must fail")
     }
 
-    print("PASS. Updater SemVer, release parsing, SHA-256, redirect pinning, signing policy, Mach-O and lock.")
+    try runningPIDTests(in: sampleDir)
+    print("PASS. Updater SemVer, build selection, SHA-256, redirect pinning, signing, Mach-O, lock and PID placement.")
 }
+#endif

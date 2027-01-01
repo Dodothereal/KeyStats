@@ -5,6 +5,13 @@ app="$HOME/Applications/Key Stats.app"
 label=app.devved.keystats.login
 agent="$HOME/Library/LaunchAgents/$label.plist"
 src="./Key Stats.app"
+if [[ "${1:-}" == --edges && $# == 1 ]]; then
+    ./build.sh --edges
+    src=".build/with-edges/Key Stats.app"
+elif [[ $# != 0 ]]; then
+    echo "Usage: ./install.sh [--edges]" >&2
+    exit 2
+fi
 if [[ ! -d "$src" ]]; then
     ./build.sh
     src=".build/Key Stats.app"

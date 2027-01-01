@@ -5,7 +5,7 @@ import Foundation
 // Never initializes NSApplication so it never shows a Dock icon or steals focus.
 // Exit codes for --background-check:
 //   0  - check completed (up to date, or update staged for UI confirmation)
-//   42 - compatible update staged and detached --apply spawned; caller should quit cleanly now
+//   42 - compatible update staged; --apply waits for the menu to approve and quit cleanly
 //   1  - check or staging failed (details logged to Updates/update.log and state.json)
 
 @main
@@ -73,6 +73,7 @@ enum KeyStatsUpdaterCLI {
             let dashboardOpen = args.contains("--dashboard-open")
             let force = args.contains("--force")
             let daemonPID = argValue("--daemon-pid").flatMap(Int32.init)
+            let checkID = argValue("--check-id").flatMap(UUID.init(uuidString:))
             let appURL = resolveAppURL()
             do {
                 let engine = try UpdaterEngine(appBundleURL: appURL)
@@ -93,12 +94,22 @@ enum KeyStatsUpdaterCLI {
                     guard config.autoInstall else {
                         return false
                     }
+                    if state.incompatiblePackage?.matches(
+                        release, requiresEdgeControls: engine.includesEdgeControls, etag: state.etag
+                    ) == true {
+                        engine.storage.appendLog("Skipping incompatible package for \(release.version) (\(release.assetName))")
+                        return false
+                    }
                     let staged = try engine.downloadAndVerify(release: release)
-                    // Only silently install when dashboard is closed, signature is fully compatible,
-                    // and destination bundle is writable.
+                    // A detached background installer may only wait for the original
+                    // menu process. Never turn a missing or stale PID into a manual plan.
                     guard !dashboardOpen,
                           staged.signingCompatibility == .compatible,
-                          engine.isTargetWritable
+                          engine.isTargetWritable,
+                          let daemonPID, daemonPID > 0,
+                          !args.contains("--check-id") || checkID != nil,
+                          try UpdaterTools.runningPIDs(insideApp: appURL, executableSubpath: "Contents/MacOS/KeyStats")
+                            .contains(daemonPID)
                     else {
                         engine.storage.appendLog(
                             "Staged \(release.version) awaiting interactive install (dashboardOpen=\(dashboardOpen), signing=\(staged.signingCompatibility.rawValue), writable=\(engine.isTargetWritable))"
@@ -109,7 +120,8 @@ enum KeyStatsUpdaterCLI {
                         staged: staged,
                         relaunchBackground: true,
                         allowConfirmationSigning: false,
-                        expectedDaemonPID: daemonPID
+                        expectedDaemonPID: daemonPID,
+                        checkID: checkID
                     )
                     return true
                 }

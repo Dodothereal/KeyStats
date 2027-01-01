@@ -43,6 +43,10 @@ jobs:
       - name: Run test suite
         run: |
           ./test.sh
+          ./test-menu.sh
+          ./test-sensor.sh
+          ./test-trackpad.sh
+          ./test-pad-art.sh
           ./test-ui.sh
 
       - name: Configure optional Developer ID signing
@@ -62,7 +66,7 @@ jobs:
             security import "$cert" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
             security list-keychain -d user -s "$keychain"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$P12_PASSWORD" "$keychain"
-            rm -f "$cert"
+            if [[ -f "$cert" ]]; then rm -- "$cert"; fi
             echo "sign_id=$SIGN_ID" >> "$GITHUB_OUTPUT"
           else
             echo "sign_id=-" >> "$GITHUB_OUTPUT"
@@ -89,7 +93,7 @@ jobs:
           verify_dir="$(mktemp -d)"
           ditto -x -k "dist/${zip_name}" "$verify_dir"
           codesign --verify --deep --strict --verbose=2 "$verify_dir/Key Stats.app"
-          rm -rf "$verify_dir"
+          if [[ -d "$verify_dir/Key Stats.app" ]]; then rm -r -- "$verify_dir"; fi
 
       - name: Optional notarization
         if: ${{ steps.sign.outputs.sign_id != '-' && env.NOTARY_APPLE_ID != '' && env.NOTARY_TEAM_ID != '' && env.NOTARY_PASSWORD != '' }}

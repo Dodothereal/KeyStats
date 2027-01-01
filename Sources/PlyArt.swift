@@ -936,6 +936,7 @@ enum PlyArt {
 enum PlyIcons {
     enum Glyph: String {
         case keyboard, chartBar, command, timer, repeatIcon, clock, grid3x3, hand, textCursor, info
+        case laptop, trackpad, magicPad, edges, adjust, padClick, padSwipe, zones, stop
         case chevronDown, chevronUp, chevronLeft, chevronRight
         case exportArrow, importArrow, pause, play, lockOpen, xmark, xmarkCircle
         case number, numpad, expand, collapse, heatGrid, reliefLayers, search, statsXAxis, updateArrow
@@ -995,6 +996,58 @@ enum PlyIcons {
         }
 
         switch glyph {
+        case .laptop:
+            rc(2, 2.8, 12, 8.6, 1.3)
+            ctx.move(to: pt(2, 10.9)); ctx.addLine(to: pt(0.9, 12.8))
+            ctx.addLine(to: pt(15.1, 12.8)); ctx.addLine(to: pt(14, 10.9))
+            ctx.move(to: pt(6.7, 11)); ctx.addLine(to: pt(9.3, 11)); ctx.strokePath()
+        case .magicPad, .trackpad:
+            rc(1.2, 3, 13.6, 10, 2.1)
+            if glyph == .magicPad {
+                ctx.move(to: pt(2.6, 11.6)); ctx.addLine(to: pt(13.4, 11.6))
+            } else {
+                ctx.addEllipse(in: CGRect(x: ox + 4.7 * u, y: oy + 8.1 * u, width: 2.1 * u, height: 2.1 * u))
+                ctx.move(to: pt(8, 6.5)); ctx.addQuadCurve(to: pt(11, 5.9), control: pt(9.5, 5.2))
+            }
+            ctx.strokePath()
+        case .edges:
+            rc(1.1, 2.7, 13.8, 10.6, 2.3)
+            ctx.strokePath()
+            ctx.move(to: pt(3.35, 6.2)); ctx.addLine(to: pt(3.35, 9.8))
+            ctx.move(to: pt(6.3, 4.9)); ctx.addLine(to: pt(9.7, 4.9))
+            ctx.move(to: pt(12.65, 6.2)); ctx.addLine(to: pt(12.65, 9.8))
+            ctx.move(to: pt(6.3, 11.1)); ctx.addLine(to: pt(9.7, 11.1))
+            ctx.strokePath()
+        case .adjust:
+            for (x, y): (CGFloat, CGFloat) in [(6, 4.7), (10, 11.3)] {
+                ctx.move(to: pt(1.8, y)); ctx.addLine(to: pt(x - 1.9, y))
+                ctx.move(to: pt(x + 1.9, y)); ctx.addLine(to: pt(14.2, y))
+                ctx.addEllipse(in: CGRect(x: ox + (x-1.9)*u, y: oy + (y-1.9)*u, width: 3.8*u, height: 3.8*u))
+            }
+            ctx.strokePath()
+        case .padClick:
+            for r: CGFloat in [1.4, 4.0] {
+                ctx.addEllipse(in: CGRect(x: ox + (8-r)*u, y: oy + (8-r)*u, width: 2*r*u, height: 2*r*u))
+            }
+            for i in 0..<4 {
+                let v = CGFloat(i) * .pi / 2
+                ctx.move(to: pt(8 + 5.8*cos(v), 8 + 5.8*sin(v)))
+                ctx.addLine(to: pt(8 + 6.8*cos(v), 8 + 6.8*sin(v)))
+            }
+            ctx.strokePath()
+        case .padSwipe:
+            ctx.addEllipse(in: CGRect(x: ox + 1.3*u, y: oy + 10.1*u, width: 2.9*u, height: 2.9*u))
+            ctx.move(to: pt(4.2, 11.5)); ctx.addCurve(to: pt(13.4, 4.4), control1: pt(9, 11.5), control2: pt(5.5, 4.4))
+            ctx.move(to: pt(10.5, 1.9)); ctx.addLine(to: pt(13.4, 4.4)); ctx.addLine(to: pt(10.5, 6.9))
+            ctx.strokePath()
+        case .zones:
+            for x: CGFloat in [1.7, 9.1] {
+                for y: CGFloat in [1.7, 9.1] { rc(x, y, 5.2, 5.2, 1.2) }
+            }
+            ctx.strokePath()
+        case .stop:
+            rc(3.2, 3.2, 9.6, 9.6, 1.5)
+            ctx.fillPath()
         case .keyboard:
             rc(1.5, 4, 13, 8.5, 1.8)
             ctx.strokePath()

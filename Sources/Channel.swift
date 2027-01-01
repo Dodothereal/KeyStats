@@ -2,8 +2,9 @@ import AppKit
 import Darwin
 import Foundation
 
-// Compact binary pipe protocol matching MenuDaemon.m (little-endian).
+// Compact binary pipe protocol matching MenuWire.swift (little-endian).
 let kSnapshotMagic: UInt32 = 0x3153534B  // "KSS1"
+let kPadMagic: UInt32 = 0x3150534B       // "KSP1"
 
 struct Snapshot {
     let listening: Bool
@@ -166,7 +167,8 @@ struct SnapshotStream {
     }
 
     mutating func receive(
-        _ input: ArraySlice<UInt8>, onSnapshot: (Snapshot) -> Void, resync: () -> Void
+        _ input: ArraySlice<UInt8>, onSnapshot: (Snapshot) -> Void,
+        onPad: (Data) -> Bool = { _ in true }, resync: () -> Void
     ) {
         bytes.append(contentsOf: input)
         var offset = 0
@@ -175,7 +177,15 @@ struct SnapshotStream {
                 (b.loadUnaligned(fromByteOffset: offset, as: UInt32.self),
                  Int(b.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self)))
             }
-            if magic == kSnapshotMagic && (16...4_194_304).contains(size) {
+            if magic == kPadMagic && (1...4_194_304).contains(size) {
+                guard bytes.count - offset >= size + 8 else { break }
+                let data = Data(bytes[(offset + 8)..<(offset + 8 + size)])
+                offset += size + 8
+                // Every pad frame is an independent replacement. A rejected
+                // pad payload cannot invalidate the keyboard's baseline.
+                if !onPad(data) { resync() }
+                continue
+            } else if magic == kSnapshotMagic && (16...4_194_304).contains(size) {
                 guard bytes.count - offset >= size + 8 else { break }
                 let frame = bytes.withUnsafeBytes { b in
                     Snapshot.decodeBinary(UnsafeRawBufferPointer(rebasing: b[(offset + 8)..<(offset + 8 + size)]))
@@ -218,6 +228,7 @@ final class Channel {
     private var stream = SnapshotStream()
     private var incompleteRead: DispatchWorkItem?
     private weak var tracker: Tracker?
+    var onPad: ((Data) -> Bool)?
 
     private init() { signal(SIGPIPE, SIG_IGN) }
 
@@ -237,7 +248,8 @@ final class Channel {
             guard let self else { return }
             let n = Darwin.read(STDIN_FILENO, &temp, temp.count)
             if n > 0 {
-                self.stream.receive(temp[0..<n], onSnapshot: { tracker?.apply($0) }, resync: { self.send(.resync) })
+                self.stream.receive(temp[0..<n], onSnapshot: { tracker?.apply($0) },
+                    onPad: { self.onPad?($0) ?? true }, resync: { self.send(.resync) })
                 self.incompleteRead?.cancel()
                 self.incompleteRead = nil
                 if self.stream.hasPartialFrame {
@@ -262,13 +274,17 @@ final class Channel {
     // One atomic byte. Send before returning so an immediate window close
     // cannot discard a confirmed clear or quit command queued on another thread.
     func send(_ action: Action) {
+        sendByte(action.rawValue)
+    }
+
+    func sendByte(_ command: UInt8) {
         guard Self.isDashboard else { return }
-        var byte = action.rawValue
+        var byte = command
         while true {
             let result = Darwin.write(STDOUT_FILENO, &byte, 1)
             if result == 1 { return }
             if result < 0 && errno == EINTR { continue }
-            if action != .closing {
+            if command != Action.closing.rawValue {
                 tracker?.problem = "Could not send the command to Key Stats. Reopen the dashboard and try again."
                 tracker?.onStateChange?()
             }

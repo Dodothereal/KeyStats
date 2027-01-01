@@ -16,7 +16,17 @@ struct Plot: Equatable {
     let graph: Graph
     let start: Int
     let days: Int
-    var stride: Int { graph != .activity || days <= 7 ? 1 : 24 * max(1, (days + 179) / 180) }
+    var isTrackpad = false
+    var stride: Int {
+        if graph != .activity || days <= 7 { return 1 }
+        if isTrackpad && days <= 31 { return 6 }
+        return 24 * max(1, (days + 179) / 180)
+    }
+    static func gestureCeiling(_ maximum: Double) -> Double {
+        guard maximum >= 2 else { return 1 }
+        let increment: Double = maximum < 20 ? 2 : maximum < 100 ? 10 : pow(10, floor(log10(maximum))) / 2
+        return ceil(maximum / increment) * increment
+    }
     var count: Int { graph == .hours ? 24 : graph == .week ? 168 : (days * 24 + stride - 1) / stride }
     @inline(__always)
     func index(_ hour: Int) -> Int {
@@ -37,7 +47,7 @@ struct Plot: Equatable {
             return Clock.label(start + t / 24) + " – "
                 + Clock.label(min(start + days - 1, start + (t + stride - 1) / 24))
         }
-        return Clock.label(start + t / 24) + (stride == 1 ? " · " + hour : "")
+        return Clock.label(start + t / 24) + (stride < 24 ? " · " + hour : "")
     }
 }
 

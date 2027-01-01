@@ -7,3 +7,5 @@
 *.png binary
 *.icns binary
 *.ttf binary
+
+*.mp4 binary

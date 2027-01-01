@@ -18,10 +18,19 @@ DerivedData/
 *.sqlite-shm
 *.log
 
-# Avoid accidentally committing exported personal keyboard statistics
+# Keep exported personal statistics outside source control
 Key Stats - *.csv
 Key Stats - *.tsv
 Key Stats - *.json
 
 .env
 .env.*
+
+Key Stats - *.png
+Ply-Trackpad-*.json
+Ply-Trackpad-*.csv
+Ply-Trackpad-*.png
+Ply-MacBook*.png
+Trackpad Stats - *.json
+Trackpad Stats - *.csv
+Trackpad Stats - *.png

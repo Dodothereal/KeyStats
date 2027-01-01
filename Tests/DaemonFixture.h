@@ -1,7 +1,7 @@
-// Compile the shipping implementation in this translation unit. These binaries
+// Compile the frozen 1.1.1 compatibility fixture in this translation unit. These binaries
 // cannot attach a global event tap, change user preferences, or run the app.
 #define KEYSTATS_DAEMON_TESTING 1
-#import "../Sources/MenuDaemon.m"
+#import "Legacy/MenuDaemon.m"
 #import <assert.h>
 
 @implementation MenuDaemon (Fixture)

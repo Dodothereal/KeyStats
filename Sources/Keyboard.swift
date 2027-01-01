@@ -536,7 +536,38 @@ final class KeyboardNSView: MonochromeLayerView {
     private var casePrefilledCurrentRect = false
     private var tracePrefilledCurrentRect = false
 
-    override var backgroundGray: Double { 17.0 }
+    var joinedToDeck = false {
+        didSet {
+            guard joinedToDeck != oldValue else { return }
+            releaseBitmap()
+            updateWellMask()
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if joinedToDeck { updateWellMask() }
+    }
+
+    private func updateWellMask() {
+        guard joinedToDeck, !bounds.isEmpty else { layer?.mask = nil; return }
+        let g = Projection(bounds.size, 14.5, 0)
+        let path = wellMask(g)
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        mask.path = path
+        layer?.mask = mask
+    }
+
+    private func wellMask(_ g: Projection) -> CGPath {
+        let rect = CGRect(x: 0, y: 0, width: g.width, height: g.height)
+            .insetBy(dx: -0.132 * g.u, dy: -0.132 * g.u).applying(g.transform)
+        return CGPath(roundedRect: rect, cornerWidth: g.u * 0.234, cornerHeight: g.u * 0.234, transform: nil)
+    }
+
+    func wellPath() -> CGPath { wellMask(Projection(bounds.size, 14.5, 0)) }
+
+    override var backgroundGray: Double { joinedToDeck ? 23 : 17 }
 
     private var alternateSize: (pose: Pose, tilt: Double, frame: CompletedFrame)?
 
@@ -1287,6 +1318,16 @@ final class KeyboardNSView: MonochromeLayerView {
             paintRim(gradient, from: frame.minY, to: frame.maxY)
             ctx.restoreGState()
             return p
+        }
+        if joinedToDeck {
+            shellSolid(0.128, 0.234, 12)
+            let rect = base.insetBy(dx: -0.128 * g.u, dy: -0.128 * g.u)
+            ctx.setStrokeColor(PlyArt.grayCG(255, alpha: 0.32))
+            ctx.setLineWidth(max(0.65, g.u * 0.021))
+            ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 0.234 * g.u, cornerHeight: 0.234 * g.u, transform: nil))
+            ctx.strokePath()
+            shellSolid(0.104, 0.215, 23)
+            return
         }
         let depth = 0.026 + 0.149 * g.relief
         shellSolid(0.221, 0.34, 7, depth)

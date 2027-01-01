@@ -266,7 +266,7 @@ final class PlyClickButton: NSView {
         DispatchQueue.main.async { [weak self] in self?.renderNow() }
     }
 
-    fileprivate func renderNow() {
+    func renderNow() {
         guard renderQueued else { return }
         renderQueued = false
         let fade = fadePending
@@ -391,7 +391,7 @@ private final class MenuActionBox: NSObject {
     @objc func run(_ sender: Any?) { fn() }
 }
 
-private func makeMenuItem(_ title: String, checked: Bool = false, key: String = "", _ action: @escaping () -> Void) -> NSMenuItem {
+func makeMenuItem(_ title: String, checked: Bool = false, key: String = "", _ action: @escaping () -> Void) -> NSMenuItem {
     let box = MenuActionBox(action)
     let item = NSMenuItem(title: title, action: #selector(MenuActionBox.run(_:)), keyEquivalent: key)
     item.target = box
@@ -400,7 +400,7 @@ private func makeMenuItem(_ title: String, checked: Bool = false, key: String = 
     return item
 }
 
-private func popMenu(_ menu: NSMenu, below view: NSView) {
+func popMenu(_ menu: NSMenu, below view: NSView) {
     menu.appearance = NSAppearance(named: .darkAqua)
     let pt = NSPoint(x: 0, y: view.bounds.height + 4)
     menu.popUp(positioning: nil, at: pt, in: view)
@@ -447,6 +447,9 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         setupMainMenu()
         let wc = DashboardWindowController()
         controller = wc
+        if Channel.isDashboard && getenv("KS_FIXTURE_DIR") == nil {
+            wc.openWorkspace(.macBook, animated: false)
+        }
         wc.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -507,6 +510,14 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         // View menu (Cmd+I toggle Statistics / Keyboard)
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        for (i, page) in WorkspacePage.allCases.enumerated() {
+            if page == .controls && Bundle.main.object(forInfoDictionaryKey: "KSIncludesEdgeControls") as? Bool != true { continue }
+            let item = makeMenuItem(page.rawValue, key: String(i + 1)) { [weak self] in
+                self?.controller?.openWorkspace(page)
+            }
+            viewMenu.addItem(item)
+        }
+        viewMenu.addItem(.separator())
         let statsItem = NSMenuItem(title: "Toggle Statistics", action: #selector(toggleStats(_:)), keyEquivalent: "i")
         statsItem.target = self
         viewMenu.addItem(statsItem)
@@ -676,6 +687,17 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     // Rail buttons
     private let railBtns: [PlyClickButton] = (0..<10).map { _ in PlyClickButton() }
     private let railSep = SolidView(41)
+    private let bookButton = PlyClickButton()
+    private let padButton = PlyClickButton()
+    private let edgesButton = PlyClickButton()
+    private let padTools = (0..<5).map { _ in PlyClickButton() }
+    private(set) var inputPage = WorkspacePage.keyboard
+    private(set) var workspace: InputWorkspace?
+    private let padLibrary = PadLibrary()
+    private var hasDriver: Bool {
+        padLibrary.snapshot.controls != nil ||
+            Bundle.main.object(forInfoDictionaryKey: "KSIncludesEdgeControls") as? Bool == true
+    }
 
     // Instrument area
     private let metricDropBtn = PlyClickButton()
@@ -748,6 +770,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         win.autorecalculatesKeyViewLoop = true
 
         buildUI()
+        if Channel.isDashboard {
+            Channel.shared.onPad = { [weak self] data in
+                guard let frame = PadSnapshot.decode(data) else { return false }
+                self?.receivePad(frame)
+                return true
+            }
+        }
         layoutAll()
 
         board = Board.cached(legend, pc: pc)
@@ -801,7 +830,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let config = storage.loadConfig()
         let state = storage.loadState()
         let installedStr = (try? UpdaterEngine(storage: storage).currentVersion.normalized)
-            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1")
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0")
         if let current = SemVer(installedStr) {
             availableUpdate = state.availableRelease(
                 currentVersion: current, includeSkipped: false, skippedVersion: config.skippedVersion)
@@ -831,6 +860,12 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func syncVisibility() {
         let suspended = appHidden || minimized
+        workspace?.suspend(suspended)
+        if inputPage != .keyboard {
+            tracker.visible(!suspended)
+            liveRateView.suspended = true
+            return
+        }
         guard liveRateView.suspended != suspended else { return }
         liveRateView.suspended = suspended
         tracker.visible(!suspended)
@@ -847,6 +882,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func windowWillClose(_ notification: Notification) {
+        workspace?.hide(closing: true)
+        Channel.shared.onPad = nil
         Channel.shared.send(.closing)
         reloadRetry?.cancel()
         tracker.onLiveUpdate = nil
@@ -889,6 +926,9 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         brandLabel.hoverFgGray = 234
         brandLabel.surfaceGray = 19
         brandLabel.alignment = .leading
+        brandLabel.trailingGlyph = .chevronDown
+        brandLabel.toolTip = "Switch view"
+        brandLabel.onClick = { [weak self] in self?.showWorkspaceMenu() }
         toolbarBg.addSubview(brandLabel)
         toolbarBg.addSubview(tbDiv1)
 
@@ -990,9 +1030,15 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func buildRail() {
         let specs: [(PlyIcons.Glyph, String, () -> Void)] = [
-            (.keyboard, "Keyboard", { [weak self] in self?.showMetric(.presses) }),
+            (.keyboard, "Keyboard", { [weak self] in
+                guard let self else { return }
+                if self.inputPage == .keyboard { self.showMetric(.presses) } else { self.openWorkspace(.keyboard) }
+            }),
             (.chartBar, "Statistics", { [weak self] in self?.toggleStatistics() }),
-            (.command, "Shortcuts", { [weak self] in self?.showMetric(.shortcuts) }),
+            (.command, "Shortcuts", { [weak self] in
+                self?.openWorkspace(.keyboard)
+                self?.showMetric(.shortcuts)
+            }),
             (.timer, "Time held", { [weak self] in self?.showMetric(.held) }),
             (.repeatIcon, "Auto-repeats", { [weak self] in self?.showMetric(.repeats) }),
             (.clock, "Time of day", { [weak self] in self?.setGraph(.hours, fromRail: true) }),
@@ -1020,7 +1066,34 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             b.onClick = specs[i].2
             railBg.addSubview(b)
         }
+        for (button, page) in [(bookButton, WorkspacePage.macBook), (padButton, .trackpad), (edgesButton, .controls)] {
+            configureWorkspaceIcon(button, page.glyph, page == .trackpad ? "Trackpad Stats" : page.rawValue)
+            button.onClick = { [weak self] in self?.openWorkspace(page) }
+        }
+        let tools: [(PlyIcons.Glyph, String)] = [(.heatGrid, "Gesture heatmap"), (.padClick, "Clicks"),
+            (.padSwipe, "Swipes"), (.clock, "Gestures by hour"), (.grid3x3, "Gestures by weekday")]
+        for (i, button) in padTools.enumerated() {
+            configureWorkspaceIcon(button, tools[i].0, tools[i].1)
+            button.onClick = { [weak self] in
+                if i < 3 { self?.workspace?.setMode(PadMode.allCases[i]) }
+                else { self?.workspace?.setGraph(i == 3 ? .hours : .week) }
+            }
+        }
         railBg.addSubview(railSep)
+    }
+
+    private func configureWorkspaceIcon(_ button: PlyClickButton, _ glyph: PlyIcons.Glyph, _ label: String) {
+        button.glyph = glyph
+        button.iconSize = 19
+        button.fgGray = 167
+        button.hoverFgGray = 230
+        button.activeFgGray = 245
+        button.opaqueSurface = false
+        button.hoverBgGray = 29
+        button.cornerRadius = 12
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        railBg.addSubview(button)
     }
 
     private func buildContent() {
@@ -1507,6 +1580,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         let cw = W - cx
         viewport.frame = CGRect(x: cx, y: bodyY, width: cw, height: bodyH)
         contentContainer.frame = viewport.bounds
+        if inputPage != .keyboard, let workspace {
+            workspace.frame = viewport.bounds
+            workspace.bar.frame = toolbarBg.frame
+            return
+        }
 
         let side = stats ? max(348, cw * 0.306) : max(314, min(500, cw * 0.28))
         let margin = stats ? 38 : min(64, max(22, (cw + 66) * 0.03))
@@ -1787,27 +1865,54 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func layoutRail(height H: CGFloat) {
-        let bx: CGFloat = (65 - 42) * 0.5
+        let bx: CGFloat = 11.5
         var y: CGFloat = 18
-        for i in 0..<5 {
-            railBtns[i].frame = CGRect(x: bx, y: y, width: 42, height: 42)
-            y += 49
+        let step = max(42, min(49, (H - 141) / CGFloat(hasDriver ? 11 : 10)))
+        bookButton.isActive = inputPage == .macBook
+        padButton.isActive = inputPage == .trackpad
+        edgesButton.isActive = inputPage == .controls
+        edgesButton.isHidden = !hasDriver
+        railBtns[0].isActive = inputPage == .keyboard && !stats && mode != .chords && measure == .presses
+        let main = [bookButton, railBtns[0], padButton, edgesButton]
+        func place(_ b: PlyClickButton) {
+            b.frame = CGRect(x: bx, y: y, width: 42, height: 42)
+            y += step
         }
-        let current = railBtns.prefix(5).first { $0.isActive }
+        for b in main where !b.isHidden { place(b) }
+        railSep.frame = CGRect(x: 20, y: y + 6, width: 25, height: 1)
+        y += 14
+        let keyboard = inputPage == .keyboard
+        railSep.isHidden = inputPage == .controls
+        for i in 1...7 {
+            let b = railBtns[i]
+            b.isHidden = !keyboard && !(inputPage == .macBook && i <= 2)
+            if !keyboard { b.isActive = false }
+            if !b.isHidden { place(b) }
+        }
+        for (i, button) in padTools.enumerated() {
+            button.isHidden = inputPage != .trackpad
+            if !button.isHidden {
+                button.isActive = i < 3 ? workspace?.mode == PadMode.allCases[i] :
+                    workspace?.graph == (i == 3 ? .hours : .week)
+                button.activeBgGray = 34
+                place(button)
+            }
+        }
+        let current = main.first { $0.isActive } ?? (keyboard ? railBtns[1...4].first { $0.isActive } : nil)
         railBg.moveIndicator(to: current?.frame, animated: !reduced)
-        railSep.frame = CGRect(x: 20, y: y + 7, width: 25, height: 1)
-        y += 15
-        for i in 5..<8 {
-            railBtns[i].frame = CGRect(x: bx, y: y, width: 42, height: 42)
-            y += 49
-        }
-        railBtns[9].frame = CGRect(x: bx, y: H - 18 - 42, width: 42, height: 42)
-        railBtns[8].frame = CGRect(x: (65 - 40) * 0.5, y: railBtns[9].frame.minY - 7 - 36, width: 40, height: 36)
+        railBtns[9].frame = CGRect(x: bx, y: H - 60, width: 42, height: 42)
+        railBtns[8].frame = CGRect(x: 12.5, y: H - 103, width: 40, height: 36)
+        railBtns[8].isHidden = inputPage == .trackpad || inputPage == .controls
     }
 
     // MARK: - Chrome & View Synchronization
 
     private func syncChrome() {
+        if inputPage != .keyboard {
+            workspace?.refreshBar()
+            layoutRail(height: railBg.bounds.height)
+            return
+        }
         sourceBtn.title = source.rawValue
         exportBtn.isEnabled = historyReady
         dateBtn.title = periodTitle
@@ -2064,6 +2169,10 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     // MARK: - State Mutations & Actions
 
     func toggleStatistics() {
+        if inputPage != .keyboard {
+            openWorkspace(.keyboard)
+            if stats { return }
+        }
         if stats { closeStatistics() } else { openStatistics() }
         resetFilters()
         mode = .heat
@@ -2221,6 +2330,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func handleEscape() {
+        if inputPage != .keyboard { workspace?.escape(); return }
         if selection != nil {
             setSelection(nil)
         } else if brush != nil {
@@ -2251,6 +2361,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         }
         if tracker.listening && autoSample {
             changeSource(.mine)
+            workspace?.changeSource(.mine)
         }
         syncChrome()
         layoutAll()
@@ -2274,6 +2385,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func handleLiveUpdate(_ update: LiveUpdate) {
+        if inputPage != .keyboard {
+            workspace?.keyboardChanged(update)
+            pendingRefresh = true
+            return
+        }
         if autoSample && (tracker.listening || tracker.paused) {
             changeSource(.mine)
             return
@@ -2421,7 +2537,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             self.presentUpdates(checkNow: self.availableUpdate == nil)
         })
         m.addItem(makeMenuItem("Test history") { [weak self] in self?.showHistorySheet() })
-        m.addItem(makeMenuItem("Clear my stats…") { [weak self] in self?.confirmClearStats() })
+        m.addItem(makeMenuItem("Clear keyboard history…") { [weak self] in self?.confirmClearStats() })
         m.addItem(.separator())
         m.addItem(makeMenuItem("Quit Key Stats") { Channel.shared.send(.quit) })
         popMenu(m, below: sourceBtn)
@@ -2592,7 +2708,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         var paragraphs = [
             "Key Stats counts physical presses across apps, separates auto-repeats and measures the time between press and release. A shortcut includes Command, Option or Control. Some system keys and secure input may be unavailable.",
             "Hourly key and shortcut totals, typing pace and test summaries are saved on this Mac. No typed text, key order or app names. Hand balance is an estimate based on touch typing positions.",
-            "Close the window to keep tracking in the menu bar. Pause tracking from the menu bar to stop all counting.",
+            "Trackpad history groups matching clicks, swipes and scrolls by hour and simplified path. No screen coordinates are stored. Each gesture counts once, in its starting zone.",
+            "A session keeps gesture timing in memory for replay. Close the dashboard to discard the session and keep counting in the menu bar. Pausing statistics leaves edge controls available.",
         ]
         if needAccess {
             paragraphs.append("Enable Key Stats in System Settings › Privacy & Security › Input Monitoring. Quit and reopen Key Stats if macOS asks.")
@@ -2759,8 +2876,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         guard let win = window else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Clear all personal stats?"
-        alert.informativeText = "Deletes all counts, pace records and typing history on this Mac. This cannot be undone."
+        alert.messageText = "Clear keyboard history?"
+        alert.informativeText = "Deletes key counts, shortcuts, pace records and typing history on this Mac. Trackpad history and edge settings are preserved."
         alert.addButton(withTitle: "Clear")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
@@ -2803,7 +2920,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 }
 
-private final class DateRangePopoverVC: NSViewController {
+final class DateRangePopoverVC: NSViewController {
     private let fromPicker = NSDatePicker()
     private let toPicker = NSDatePicker()
     private let applyBtn = NSButton(title: "Apply", target: nil, action: nil)
@@ -2860,5 +2977,101 @@ private final class DateRangePopoverVC: NSViewController {
 
     @objc private func applyClicked() {
         onApply(fromPicker.dateValue, toPicker.dateValue)
+    }
+}
+
+// MARK: Shared workspace navigation
+
+extension DashboardWindowController {
+    private func showWorkspaceMenu() {
+        let menu = NSMenu()
+        for page in WorkspacePage.allCases where page != .controls || hasDriver {
+            menu.addItem(makeMenuItem(page.rawValue, checked: inputPage == page) { [weak self] in
+                self?.openWorkspace(page)
+            })
+        }
+        popMenu(menu, below: brandLabel)
+    }
+
+    func receivePad(_ frame: PadSnapshot) {
+        let hadDriver = hasDriver
+        if let workspace { workspace.receive(frame) }
+        else {
+            padLibrary.receive(frame)
+            if let destination = frame.destination { openWorkspace(destination == .trackpad ? .trackpad : .controls) }
+        }
+        if hadDriver != hasDriver { layoutRail(height: railBg.bounds.height) }
+    }
+
+    func openWorkspace(_ page: WorkspacePage, animated: Bool = true) {
+        if let window, window.isMiniaturized { window.deminiaturize(nil) }
+        guard inputPage != page && (page != .controls || hasDriver) else { return }
+        let prior = inputPage
+        let moving = animated && !reduced && window?.isVisible == true
+        activePopover?.close()
+        window?.makeFirstResponder(nil)
+        viewport.cancelTransition()
+        if moving && (prior == .keyboard || page == .keyboard || prior == .controls || page == .controls) {
+            WorkspaceMotion.fade(viewport.layer, duration: 0.275, key: "switchWorkspace")
+            WorkspaceMotion.fade(rootView.layer, duration: 0.17, key: "switchChrome")
+        }
+        inputPage = page
+        let keyboard = page == .keyboard
+        toolbarBg.isHidden = !keyboard
+        contentContainer.isHidden = !keyboard
+        statistics?.overlay.isHidden = !keyboard
+        liveRateView.suspended = !keyboard || appHidden || minimized
+        if keyboard {
+            guard let workspace else { return }
+            workspace.hide()
+            workspace.isHidden = true
+            workspace.bar.isHidden = true
+            if workspace.source == .sample || workspace.source == .mine {
+                let next: DataSource = workspace.source == .sample ? .sample : .mine
+                if next != source {
+                    source = next
+                    autoSample = false
+                    resetFilters()
+                    if next == .sample { inputs = demoHours() }
+                }
+                days = workspace.days
+                last = workspace.last
+            }
+            pendingRefresh = false
+            reload()
+            syncChrome()
+            layoutAll()
+            if moving { WorkspaceMotion.arrive(contentContainer, y: -7) }
+        } else {
+            let surface: InputWorkspace
+            if let workspace { surface = workspace }
+            else {
+                surface = InputWorkspace(tracker: tracker, library: padLibrary)
+                workspace = surface
+                surface.onNavigate = { [weak self] in self?.openWorkspace($0) }
+                surface.onUpdates = { [weak self] in self?.presentUpdates() }
+                surface.onShortcut = { [weak self] id in
+                    guard let self else { return }
+                    self.openWorkspace(.keyboard)
+                    self.showMetric(.shortcuts)
+                    self.setSelection(id)
+                }
+                surface.onChange = { [weak self] in
+                    guard let self else { return }
+                    self.layoutRail(height: self.railBg.bounds.height)
+                }
+                viewport.addSubview(surface)
+                rootView.addSubview(surface.bar)
+            }
+            surface.frame = viewport.bounds
+            surface.bar.frame = toolbarBg.frame
+            surface.isHidden = false
+            surface.bar.isHidden = false
+            surface.suspend(appHidden || minimized)
+            let inherit = prior == .keyboard && source != .imported
+            surface.show(page, animated: moving, initialSource: inherit ? (source == .sample ? .sample : .mine) : nil,
+                         range: inherit ? (days, last) : nil)
+            layoutRail(height: railBg.bounds.height)
+        }
     }
 }

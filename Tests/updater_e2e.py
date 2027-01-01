@@ -3,8 +3,12 @@
 
 Runs completely isolated inside .build/ so ~/Applications/Key Stats.app and
 ~/Library/Application Support/Key Stats/Stats.sqlite are never touched.
+Pass --isolated to also avoid the signing keychain, live GitHub and input hardware.
 """
 
+from __future__ import annotations
+
+import argparse
 import hashlib
 import http.server
 import json
@@ -55,6 +59,14 @@ def plist_version(app_path: Path) -> str:
         return plistlib.load(f)["CFBundleShortVersionString"]
 
 
+def wait_until(predicate, label: str, timeout: float = 10):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out waiting for {label}")
+        time.sleep(0.05)
+
+
 def make_variant_app(
     base_app: Path,
     dest_app: Path,
@@ -63,8 +75,9 @@ def make_variant_app(
     bundle_id: str,
     sign_id: str = "-",
     min_os: str | None = None,
-    crashing_daemon: Path | None = None,
+    daemon_binary: Path | None = None,
     corrupt_after_sign: bool = False,
+    edge_controls: bool = False,
 ):
     if dest_app.exists():
         shutil.rmtree(dest_app)
@@ -81,13 +94,17 @@ def make_variant_app(
             data = plistlib.load(f)
         data["CFBundleShortVersionString"] = version
         data["CFBundleIdentifier"] = bid
+        if edge_controls:
+            data["KSIncludesEdgeControls"] = True
+        else:
+            data.pop("KSIncludesEdgeControls", None)
         if min_os is not None:
             data["LSMinimumSystemVersion"] = min_os
         with open(p, "wb") as f:
             plistlib.dump(data, f)
 
-    if crashing_daemon is not None:
-        shutil.copy2(crashing_daemon, dest_app / "Contents/MacOS/KeyStats")
+    if daemon_binary is not None:
+        shutil.copy2(daemon_binary, dest_app / "Contents/MacOS/KeyStats")
         os.chmod(dest_app / "Contents/MacOS/KeyStats", 0o755)
 
     for target in [updater_bin, helper_app, dest_app]:
@@ -113,8 +130,10 @@ def zip_app(app_path: Path, zip_path: Path) -> str:
 
 
 def pids_for_app(app_path: Path, subpath: str | None = None) -> list[int]:
-    resolved = str(app_path.resolve())
-    prefix = resolved + "/"
+    resolved = app_path.resolve()
+    relative = resolved.relative_to((ROOT / ".build").resolve())
+    assert relative.parts[0].startswith("e2e-updater."), resolved
+    prefix = str(resolved) + "/"
     exact = prefix + subpath if subpath else None
     out = run(["/bin/ps", "-axo", "pid=,comm="]).stdout
     found = []
@@ -127,14 +146,7 @@ def pids_for_app(app_path: Path, subpath: str | None = None) -> list[int]:
             continue
         pid = int(parts[0])
         comm = parts[1].strip()
-        try:
-            comm_res = str(Path(comm).resolve())
-        except OSError:
-            comm_res = comm
-        if exact:
-            if comm_res == exact:
-                found.append(pid)
-        elif comm_res.startswith(prefix):
+        if comm.startswith(prefix) and (exact is None or comm == exact):
             found.append(pid)
     return found
 
@@ -164,6 +176,9 @@ class MockGitHubState:
         self.files: dict[str, bytes] = {}
         self.redirect_map: dict[str, str] = {}
         self.requests: list[tuple[str, str | None]] = []
+        self.blocked_path: str | None = None
+        self.request_started = threading.Event()
+        self.resume_request = threading.Event()
 
 
 def start_mock_server(state: MockGitHubState):
@@ -180,6 +195,13 @@ def start_mock_server(state: MockGitHubState):
                 release_json = state.release_json
                 redirect = state.redirect_map.get(self.path)
                 blob = state.files.get(self.path)
+                blocked = self.path == state.blocked_path
+
+            if blocked:
+                state.request_started.set()
+                if not state.resume_request.wait(timeout=15):
+                    self.send_error(504)
+                    return
 
             if self.path == "/repos/Dodothereal/KeyStats/releases/latest":
                 if mode == "404":
@@ -272,6 +294,11 @@ def build_release_payload(
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isolated", action="store_true",
+                        help="Use a synthetic menu with no hardware access, ad-hoc signing and loopback HTTP only.")
+    isolated = parser.parse_args().isolated
+    (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="e2e-updater.", dir=ROOT / ".build"))
     tracked_apps: list[Path] = []
     server = None
@@ -299,6 +326,20 @@ def main():
         token = uuid.uuid4().hex[:8]
         test_bid = f"app.devved.keystats.e2etest.{token}"
 
+        # Exercise the production scheduler, pipes, final dashboard check and
+        # shouldTerminate() with synthetic input and a controllable save failure.
+        menu_bin = work / "fixture-menu"
+        run(["xcrun", "swiftc", "-sdk", sdk, "-target", "arm64-apple-macos15.0",
+             "-swift-version", "5", "-parse-as-library", "-D", "MENU_TESTING", "-D", "UPDATER_E2E",
+             str(ROOT / "Sources/Model.swift"), str(ROOT / "Sources/Store.swift"),
+             *map(str, sorted((ROOT / "Sources/Menu").glob("*.swift"))),
+             str(ROOT / "Tests/Menu/TrackpadCompanion.swift"), str(ROOT / "Tests/UpdaterTests.swift"),
+             "-o", str(menu_bin)])
+        fixture_app = work / "Fixture/Key Stats.app"
+        make_variant_app(base_app, fixture_app, version="1.0.0", bundle_id=test_bid, daemon_binary=menu_bin)
+        if isolated:
+            base_app = fixture_app
+
         home = work / "home"
         updates_dir = home / "Library/Application Support/Key Stats/Updates"
         backups_dir = home / "Library/Application Support/Key Stats/Backups"
@@ -321,7 +362,7 @@ def main():
         # Prepare v1.3.0 crashing (but validly signed arm64!) release archive for rollback test.
         v130_app = releases_dir / "v1.3.0/Key Stats.app"
         make_variant_app(
-            base_app, v130_app, version="1.3.0", bundle_id=test_bid, sign_id="-", crashing_daemon=crash_bin
+            base_app, v130_app, version="1.3.0", bundle_id=test_bid, sign_id="-", daemon_binary=crash_bin
         )
         v130_zip = releases_dir / "KeyStats-1.3.0-arm64.zip"
         v130_sha = zip_app(v130_app, v130_zip)
@@ -461,9 +502,11 @@ def main():
             )
         expect_bg_reject("Wrong bundle ID", "bundle identifier mismatch")
 
-        # 2f. Broken code signature
+        # 2f. A broken signature must take priority over a feature mismatch and
+        # must not cause this archive to enter the incompatible-package cache.
         bad_sig_app = releases_dir / "v1.2.6/Key Stats.app"
-        make_variant_app(base_app, bad_sig_app, version="1.2.6", bundle_id=test_bid, sign_id="-", corrupt_after_sign=True)
+        make_variant_app(base_app, bad_sig_app, version="1.2.6", bundle_id=test_bid,
+                         edge_controls=True, corrupt_after_sign=True)
         bad_sig_zip = releases_dir / "KeyStats-1.2.6-arm64.zip"
         bad_sig_sha = zip_app(bad_sig_app, bad_sig_zip)
         with mock.lock:
@@ -474,6 +517,7 @@ def main():
                 asset_size=bad_sig_zip.stat().st_size, download_path="/cdn/bad-sig.zip", api_digest=bad_sig_sha,
             )
         expect_bg_reject("Broken code signature", "code signature verification failed")
+        assert not json.loads((updates_dir / "state.json").read_text()).get("incompatiblePackage")
 
         # 2g. Incompatible LSMinimumSystemVersion
         high_os_app = releases_dir / "v1.2.7/Key Stats.app"
@@ -503,14 +547,85 @@ def main():
                 asset_size=sym_zip.stat().st_size, download_path="/cdn/symlink.zip", api_digest=sym_sha,
             )
         expect_bg_reject("Symlink escape", "symlink outside")
-        print("PASS [2/9]. All 8 security rejections (tampered SHA, conflict, untrusted redirect, version mismatch, bundle ID, bad sig, min OS, symlink escape).")
+        # 2i. Updating a full installation with a statistics-only bundle
+        # must preserve the engine and permission identity already installed.
+        full_app = work / "Controls" / "Key Stats.app"
+        make_variant_app(base_app, full_app, version="1.0.0", bundle_id=test_bid, edge_controls=True)
+        full_updates = work / "controls-updates"
+        full_env = make_env({"KEYSTATS_UPDATE_DIR": str(full_updates)})
+        full_check = [str(updater_bin), "--background-check", "--dashboard-open", "--app", str(full_app)]
+        package_path = "/cdn/feature-check.zip"
+        with mock.lock:
+            mock.etag = '"etag-full-to-base"'
+            mock.requests.clear()
+            mock.files[package_path] = v120_zip.read_bytes()
+            mock.release_json = build_release_payload(
+                port, tag="v1.2.0", asset_name="KeyStats-1.2.0-arm64.zip",
+                asset_size=v120_zip.stat().st_size, download_path=package_path, api_digest=v120_sha,
+            )
+        blocked = run(full_check + ["--force"], env=full_env, check=False)
+        assert blocked.returncode == 1 and "lacks Edge Controls" in blocked.stderr, blocked
+        assert plist_version(full_app) == "1.0.0"
+        # A six-hour poll reuses cached metadata. A forced refresh can return
+        # 304 or a new ETag with the same digest. None should fetch the zip again.
+        run(full_check, env=full_env)
+        run(full_check + ["--force"], env=full_env)
+        with mock.lock:
+            mock.etag = '"etag-edited-notes"'
+        run(full_check + ["--force"], env=full_env)
+        with mock.lock:
+            assert sum(p == package_path for p, _ in mock.requests) == 1, mock.requests
+        rejected = json.loads((full_updates / "state.json").read_text())
+        assert rejected["incompatiblePackage"]["sha256"] == v120_sha
+        assert not rejected.get("failedVersion") and not rejected.get("stagedVersion"), rejected
+
+        # The same version, name and URL can be republished with a matching digest.
+        full_v120 = releases_dir / "v1.2.0-full/Key Stats.app"
+        make_variant_app(base_app, full_v120, version="1.2.0", bundle_id=test_bid, edge_controls=True)
+        full_zip = releases_dir / "KeyStats-1.2.0-with-edges-arm64.zip"
+        full_sha = zip_app(full_v120, full_zip)
+        with mock.lock:
+            mock.etag = '"etag-same-tag-fixed"'
+            mock.files[package_path] = full_zip.read_bytes()
+            mock.release_json = build_release_payload(
+                port, tag="v1.2.0", asset_name=v120_zip.name, asset_size=full_zip.stat().st_size,
+                download_path=package_path, api_digest=full_sha,
+            )
+        run(full_check + ["--force"], env=full_env)
+        corrected = json.loads((full_updates / "state.json").read_text())
+        assert corrected["stagedSHA256"] == full_sha and not corrected.get("incompatiblePackage")
+        # A filename cannot opt a statistics-only installation into a full build.
+        expect_bg_reject("Unexpected Edge Controls", "includes Edge Controls")
+
+        # Both packages published together, with the opposite build first.
+        # Switching builds in the same data directory must invalidate a cached choice.
+        with mock.lock:
+            mock.etag = '"etag-both-builds"'
+            payload = json.loads(build_release_payload(
+                port, tag="v1.2.0", asset_name=v120_zip.name, asset_size=v120_zip.stat().st_size,
+                download_path="/cdn/KeyStats-1.2.0-arm64.zip", api_digest=v120_sha,
+            ))
+            payload["assets"].append({
+                "name": full_zip.name, "browser_download_url": f"http://127.0.0.1:{port}{package_path}",
+                "size": full_zip.stat().st_size, "digest": "sha256:" + full_sha,
+            })
+            mock.release_json = json.dumps(payload).encode()
+            mock.requests.clear()
+        run(full_check + ["--force"], env=full_env)
+        full_state = json.loads((full_updates / "state.json").read_text())
+        assert full_state["stagedSHA256"] == full_sha and full_state["latestRelease"]["assetName"] == full_zip.name
+        run([str(updater_bin), "--background-check", "--dashboard-open", "--app", str(installed_app)], env=full_env)
+        base_state = json.loads((full_updates / "state.json").read_text())
+        assert base_state["stagedSHA256"] == v120_sha and base_state["latestRelease"]["assetName"] == v120_zip.name
+        print("PASS. Feature mismatch cache, same-version replacement, and signed package selection for both builds.")
+        print("PASS [2/9]. Integrity, redirect, signature, OS, symlink and bidirectional feature rejections.")
 
         # ------------------------------------------------------------------
         # Scenario 3: Non-writable target directory refuses silent auto-install
         # ------------------------------------------------------------------
         ro_dir = work / "ReadOnlyApps"
         ro_app = ro_dir / "Key Stats.app"
-        make_variant_app(base_app, ro_app, version="1.0.0", bundle_id=test_bid, sign_id="-")
+        make_variant_app(base_app, ro_app, version="1.0.0", bundle_id=test_bid, daemon_binary=stubborn_bin)
         with mock.lock:
             mock.etag = '"etag-v120-ro"'
             mock.release_json = build_release_payload(
@@ -522,18 +637,89 @@ def main():
                 checksum_size=len(sums_bytes),
             )
         ro_updates = work / "ro-updates"
-        os.chmod(ro_dir, 0o555)
+        ro_env = make_env({"KEYSTATS_UPDATE_DIR": str(ro_updates)})
+        # Supply a valid live PID so the no-menu guard cannot mask either veto.
+        ro_proc = subprocess.Popen([str(ro_app / "Contents/MacOS/KeyStats")], env=ro_env)
         try:
-            r = run(
-                [str(ro_app / "Contents/Helpers/KeyStatsUpdater"), "--background-check", "--force", "--app", str(ro_app)],
-                env=make_env({"KEYSTATS_UPDATE_DIR": str(ro_updates)}),
-                check=False,
-            )
+            ro_check = [str(ro_app / "Contents/Helpers/KeyStatsUpdater"), "--background-check", "--force",
+                        "--app", str(ro_app), "--daemon-pid", str(ro_proc.pid)]
+            os.chmod(ro_dir, 0o555)
+            r = run(ro_check, env=ro_env, check=False)
             assert r.returncode == 0, f"Read-only dir should stage without applying (rc=0), got {r.returncode}: {r.stderr}"
-            assert plist_version(ro_app) == "1.0.0"
+            os.chmod(ro_dir, 0o755)
+            run(ro_check + ["--dashboard-open"], env=ro_env)
+            assert plist_version(ro_app) == "1.0.0" and ro_proc.poll() is None
+            assert not list((ro_updates / "staging").glob("apply-*"))
+            assert json.loads((ro_updates / "state.json").read_text())["stagedSHA256"] == v120_sha
         finally:
             os.chmod(ro_dir, 0o755)
+            if ro_proc.poll() is None:
+                ro_proc.terminate()
+            ro_proc.wait(timeout=5)
         print("PASS [3/9]. Non-writable target directory refuses automatic replacement cleanly.")
+
+        # A check with no verified menu PID is stage-only, even for a writable target.
+        no_menu = work / "no-menu-updates"
+        for pid_args in [[], ["--daemon-pid", "0"], ["--daemon-pid", "999999"]]:
+            run([str(updater_bin), "--background-check", "--force", "--app", str(installed_app), *pid_args],
+                env=make_env({"KEYSTATS_UPDATE_DIR": str(no_menu)}))
+        assert not list((no_menu / "staging").glob("apply-*"))
+        assert json.loads((no_menu / "state.json").read_text())["stagedSHA256"] == v120_sha
+
+        # Force the precise race: the real HTTP download has begun with the
+        # dashboard closed. Hold it until the menu has spawned a dashboard.
+        # Then repeat with a failed save vetoing the menu's own quit request.
+        for reason in ("dashboard", "save", "later-quit"):
+            veto_app = work / reason / "Key Stats.app"
+            tracked_apps.append(veto_app)
+            make_variant_app(fixture_app, veto_app, version="1.0.0", bundle_id=test_bid)
+            veto_updates = work / f"{reason}-updates"
+            veto_backups = work / f"{reason}-backups"
+            veto_updates.mkdir()
+            if reason == "save":
+                (veto_updates / "fail-save").touch()
+            with mock.lock:
+                mock.request_started.clear()
+                mock.resume_request.clear()
+                mock.blocked_path = "/cdn/KeyStats-1.2.0-arm64.zip"
+            process = subprocess.Popen(
+                [str(veto_app / "Contents/MacOS/KeyStats"), "--background"], start_new_session=True,
+                env=make_env({"KEYSTATS_UPDATE_DIR": str(veto_updates), "KEYSTATS_BACKUP_DIR": str(veto_backups),
+                              "KEYSTATS_UPDATE_INITIAL_DELAY": "0", "KEYSTATS_UPDATE_POLL_INTERVAL": "3600"}),
+            )
+            try:
+                assert mock.request_started.wait(timeout=10), f"Missing download for {reason} veto: {process.poll()}"
+                if reason != "save":
+                    process.send_signal(signal.SIGUSR1)
+                    wait_until((veto_updates / "dashboard-ready").exists, "dashboard open during download")
+                mock.resume_request.set()
+                completion = veto_updates / "completion"
+                wait_until(completion.exists, f"menu completion after {reason} veto")
+                assert completion.read_text() == ("refused" if reason == "save" else "deferred")
+                if reason == "later-quit":
+                    # A user's normal quit just after the veto is not approval.
+                    process.send_signal(signal.SIGUSR2)
+                    assert process.wait(timeout=5) == 0
+                log = veto_updates / "update.log"
+                wait_until(lambda: "Deferred automatic update" in log.read_text()
+                           and not list((veto_updates / "staging").glob("apply-*")),
+                           f"silent cancellation after {reason} veto", timeout=22)
+                if reason != "later-quit":
+                    assert process.poll() is None, log.read_text()
+                assert plist_version(veto_app) == "1.0.0", log.read_text()
+                state = json.loads((veto_updates / "state.json").read_text())
+                assert state.get("stagedVersion") == "1.2.0" and not state.get("lastError") and not state.get("failedVersion")
+                assert not veto_backups.exists() and not list(veto_app.parent.glob(".KeyStats-update.*"))
+                assert (veto_updates / "dashboard-ready").exists()
+            finally:
+                mock.resume_request.set()
+                with mock.lock:
+                    mock.blocked_path = None
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=5)
+                kill_app_processes(veto_app)
+            print(f"PASS. Slow background check, {reason} veto, no termination request, backup, swap or failure.")
 
         # ------------------------------------------------------------------
         # Scenario 4: FULL live end-to-end automatic background update (1.0.0 -> 1.2.0)
@@ -566,10 +752,14 @@ def main():
                 checksum_size=len(sums_bytes),
             )
 
-        # Launch REAL v1.0.0 app with isolated env; its own 1s timer will auto-update it!
+        # Let both automatic updates run from the menu's own timer. Only the
+        # menu is allowed to decide to exit after receiving status 42.
         # Direct launch inherits the runner's external-volume TCC grant so macOS never pops a
         # Removable Volumes prompt for .build/ on /Volumes/externalssd.
-        launch_env = make_env()
+        updates_dir.mkdir(parents=True, exist_ok=True)
+        config_path = updates_dir / "config.json"
+        config_path.write_text(json.dumps({"autoCheck": True, "autoInstall": True, "checkIntervalSeconds": 0}))
+        launch_env = make_env({"KEYSTATS_UPDATE_POLL_INTERVAL": "3"})
         v100_proc = subprocess.Popen(
             [str(installed_app / "Contents/MacOS/KeyStats"), "--background"],
             env=launch_env,
@@ -586,6 +776,7 @@ def main():
         deadline = time.monotonic() + 40
         updated_ok = False
         while time.monotonic() < deadline:
+            v100_proc.poll()  # Reap the original daemon before testing for PID absence.
             state_file = updates_dir / "state.json"
             if state_file.exists():
                 try:
@@ -635,23 +826,9 @@ def main():
                 checksum_size=len(sums_130),
             )
 
-        r = run(
-            [
-                str(installed_app / "Contents/Helpers/KeyStatsUpdater"),
-                "--background-check",
-                "--force",
-                "--app",
-                str(installed_app),
-                "--daemon-pid",
-                str(v120_pid),
-            ],
-            env=make_env(),
-            check=False,
-        )
-        assert r.returncode == 42, f"Expected rc=42 (staged + apply spawned), got {r.returncode}: {r.stderr}"
-
-        # Wait for detached apply to quit 1.2.0, try 1.3.0, detect crash, roll back to 1.2.0, and relaunch!
-        deadline = time.monotonic() + 30
+        # The relaunched 1.2.0 must approve its own quit. The detached helper
+        # then tries 1.3.0, detects its crash and restores 1.2.0.
+        deadline = time.monotonic() + 40
         rolled_back = False
         while time.monotonic() < deadline:
             st = json.loads((updates_dir / "state.json").read_text())
@@ -668,6 +845,8 @@ def main():
 
         run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(installed_app)])
         restored_pid = pids_for_app(installed_app, "Contents/MacOS/KeyStats")[0]
+        assert restored_pid != v120_pid
+        config_path.write_text(json.dumps({"autoCheck": False, "autoInstall": True, "checkIntervalSeconds": 0}))
 
         # Anti-crash-loop: subsequent background check must skip previously failed 1.3.0 (rc=0, not 42).
         r_loop = run(
@@ -694,7 +873,7 @@ def main():
         stubborn_app = work / "StubbornApps/Key Stats.app"
         tracked_apps.append(stubborn_app)
         make_variant_app(
-            base_app, stubborn_app, version="1.0.0", bundle_id=test_bid, sign_id="-", crashing_daemon=stubborn_bin
+            base_app, stubborn_app, version="1.0.0", bundle_id=test_bid, sign_id="-", daemon_binary=stubborn_bin
         )
         stub_updates = work / "stubborn-updates"
         stub_backups = work / "stubborn-backups"
@@ -728,15 +907,58 @@ def main():
         finally:
             stub_proc.terminate()
             stub_proc.wait(timeout=5)
-        print("PASS [6/9]. Refusal to quit cleanly aborts swap safely without force-killing or mutating app.")
+
+        # A failed relaunch can also leave another helper inside the new
+        # bundle. Hold a real helper in a loopback request through rollback.
+        plan = json.loads(plan_path.read_text())
+        plan.update(stagedAppPath=str(v130_app), expectedVersion="1.3.0", expectedDaemonPID=None)
+        plan_path.write_text(json.dumps(plan))
+        with mock.lock:
+            mock.request_started.clear()
+            mock.resume_request.clear()
+            mock.blocked_path = "/repos/Dodothereal/KeyStats/releases/latest"
+        apply = subprocess.Popen(
+            [str(base_app / "Contents/Helpers/KeyStatsUpdater"), "--apply", str(plan_path)],
+            env=make_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        blocker = None
+        try:
+            def swapped():
+                try:
+                    return plist_version(stubborn_app) == "1.3.0"
+                except FileNotFoundError:
+                    return False
+
+            wait_until(swapped, "crashing version installed")
+            blocker = subprocess.Popen(
+                [str(stubborn_app / "Contents/Helpers/KeyStatsUpdater"), "--check", "--force", "--app", str(stubborn_app)],
+                env=make_env({"KEYSTATS_UPDATE_DIR": str(work / "rollback-blocker")}),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            assert mock.request_started.wait(timeout=5)
+            _, error = apply.communicate(timeout=18)
+            assert apply.returncode == 1 and "Rollback cancelled" in error, error
+            assert blocker.poll() is None and plist_version(stubborn_app) == "1.3.0"
+            previous = list(stubborn_app.parent.glob(".KeyStats-update.*/previous.app"))
+            assert len(previous) == 1 and plist_version(previous[0]) == "1.0.0"
+        finally:
+            mock.resume_request.set()
+            with mock.lock:
+                mock.blocked_path = None
+            if blocker:
+                blocker.wait(timeout=5)
+            apply.wait(timeout=20)
+        print("PASS [6/9]. Refused quit prevents swap, and a live helper prevents rollback from moving either app.")
 
         # ------------------------------------------------------------------
         # Scenario 7: Real Apple Development vs ad-hoc signing compatibility
         # ------------------------------------------------------------------
-        ident_out = run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"], check=False).stdout
+        ident_out = "" if isolated else run(
+            ["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"], check=False
+        ).stdout
         dev_id = None
         for line in ident_out.splitlines():
-            if "Apple Development:" in line:
+            if "Apple Development:" in line and "CSSMERR" not in line:
                 parts = line.strip().split()
                 if len(parts) >= 2:
                     dev_id = parts[1]
@@ -788,10 +1010,12 @@ def main():
             dev_state2 = json.loads((dev_updates2 / "state.json").read_text())
             assert dev_state2.get("signingCompatibility") == "compatible", dev_state2
             print("PASS [7/9]. Real codesign verification: Apple Dev -> ad-hoc requires confirmation; same-team Apple Dev is compatible.")
+        elif isolated:
+            print("SKIP [7/9]. Isolated run does not access the signing keychain.")
         else:
-            print("SKIP [7/9]. No local Apple Development signing identity installed.")
+            print("SKIP [7/9]. No valid local Apple Development signing identity.")
 
-        # Scenario 9: Interactive --dashboard-open staging, tampered staged zip re-download, & backup pruning
+        # Scenario 8: Interactive --dashboard-open staging, tampered staged zip re-download, & backup pruning
         # ------------------------------------------------------------------
         dash_dir = work / "DashboardOpenApps"
         dash_app = dash_dir / "Key Stats.app"
@@ -872,8 +1096,12 @@ def main():
         print("PASS [8/9]. Dashboard-open staging, corrupted cache re-download, interactive apply and backup pruning (5 max).")
 
         # ------------------------------------------------------------------
-        # Scenario 8: Live GitHub Releases API connectivity check
+        # Scenario 9: Live GitHub Releases API connectivity check
         # ------------------------------------------------------------------
+        if isolated:
+            print("SKIP [9/9]. Isolated run uses loopback HTTP only.")
+            print("PASS. All isolated updater scenarios.")
+            return
         live_updates = work / "live-github"
         live_env = dict(os.environ, KEYSTATS_UPDATE_DIR=str(live_updates))
         live_env.pop("KEYSTATS_UPDATE_API_URL", None)
@@ -887,7 +1115,7 @@ def main():
             k in r_live.stdout for k in ("NO_RELEASES", "UP_TO_DATE", "UPDATE_AVAILABLE")
         ), f"Live GitHub API check failed: rc={r_live.returncode} out={r_live.stdout} err={r_live.stderr}"
         print(f"PASS [9/9]. Live GitHub API check succeeded ({r_live.stdout.strip()}).")
-        print("ALL 9 END-TO-END AUTO-UPDATE SCENARIOS PASSED.")
+        print("PASS. All 9 updater scenarios." if dev_id else "PASS. 8 updater scenarios, signing comparison skipped.")
 
     finally:
         for app in tracked_apps:
@@ -895,7 +1123,8 @@ def main():
         if server is not None:
             server.shutdown()
             server.server_close()
-        shutil.rmtree(work, ignore_errors=True)
+        if work.is_dir() and not work.is_symlink():
+            shutil.rmtree(work)
 
 
 if __name__ == "__main__":
