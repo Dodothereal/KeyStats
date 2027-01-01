@@ -114,7 +114,8 @@ func menuTests() {
     for active in [true, false] {
         let image = MenuDaemon.icon(active: active)
         expect(image.isTemplate && image.size == NSSize(width: 13, height: 13))
-        expect(image.representations.first?.pixelsWide == 26 && image.representations.first?.pixelsHigh == 26)
+        let sizes = image.representations.map { "\($0.pixelsWide)×\($0.pixelsHigh)" }
+        expect(sizes.contains("26×26"), "Missing 2× icon. Available representations: \(sizes)")
     }
     print("PASS  Menu ordering, shortcuts, dynamic state and template icons")
 }

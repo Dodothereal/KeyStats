@@ -250,7 +250,16 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ctx.setFillColor(gray: 0, alpha: 1)
         bar(CGRect(x: 1, y: 10.5, width: 11, height: 1.75), radius: 0.8)
         guard let image = ctx.makeImage() else { return NSImage(size: size) }
+        #if compiler(>=6.4) && !KEY_STATS_LEGACY_BITMAP
         let icon = NSImage(cgImage: image, size: size)
+        #else
+        // macOS 15 can lazily substitute the main display's scale when
+        // constructing a template from a CGImage. Keep the 2× raster explicit.
+        let representation = NSBitmapImageRep(cgImage: image)
+        representation.size = size
+        let icon = NSImage(size: size)
+        icon.addRepresentation(representation)
+        #endif
         icon.isTemplate = true
         return icon
     }
