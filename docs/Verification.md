@@ -40,8 +40,11 @@ The integrated build was compiled on an M2 Mac mini, signed with the same Apple 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 120 seconds with real input | 0.2997% | 13.27 MiB | 13.78 MiB | 63.84 MiB | 1 |
 | 300 seconds with no activity | 0.0012% | 13.16 MiB | 13.78 MiB | 63.84 MiB | 0 |
+| 300 seconds after opening and closing the dashboard | 0.0032% | 13.61 MiB | 16.13 MiB | 64.27 MiB | 0 |
 
-One menu process ran throughout the idle sample. Neither database changed during that interval. Peak is the kernel’s running lifetime maximum for the measured process. Launch diagnostics were complete before the five-minute sample. The live installation recorded all four input categories, including primary and secondary clicks. The menu recognized the competing utility, remained on standby until it exited, and then enabled live controls.
+These measurements were taken on the signed build 4. Build 5 adds compatibility with the earlier Core Graphics overlay and explicit 2× icon handling on older SDKs. The [macOS 15 validation run](https://github.com/Dodothereal/KeyStats/actions/runs/53146200067) passed with both fixes.
+
+One menu process ran throughout both idle samples. Neither database changed during either interval. Peak is the kernel’s running lifetime maximum for the measured process. Launch diagnostics were complete before the five-minute sample. The live installation recorded all four input categories, including primary and secondary clicks. The menu recognized the competing utility, remained on standby until it exited, and then enabled live controls.
 
 Accessibility had not been granted to the integrated application at verification time. Pointer hold, window movement, Dock actions and global system shortcuts were tested using isolated fixtures. A user grant in System Settings is needed for those operations.
 

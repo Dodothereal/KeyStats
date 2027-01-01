@@ -2,6 +2,16 @@
 
 Both configurations produce a single native app for Apple silicon, targeting macOS 15 or later. Use the Command Line Tools from a recent Xcode with Swift 6 or later. The sources use Swift 5 language mode. The menu, device queue, dashboard and updater are Swift. Only the regression harness builds the frozen Objective-C counter from 1.1.1.
 
+## Where changes belong
+
+| Component | Source |
+| --- | --- |
+| App, startup, data, dashboard, editor and updater | This repository. The public and integrated builds share one app identity. |
+| Visual and motion reference | [Ply Designs](https://github.com/Dodothereal/ply-designs). The native app uses the Swift implementation in this repository. |
+| Edge recognition and output adapters | The pinned private driver. Its standalone app has no role in a Key Stats installation. |
+
+When changing the driver, update the revision and the ordered source digest together, run both build profiles, and verify a clean fetch before distributing the integrated build. Never place driver source or a private package in a public release. Build-specific update checks reject incompatible packages.
+
 ## Statistics build
 
 ```sh
