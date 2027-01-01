@@ -232,12 +232,18 @@ final class Channel {
 
     private init() { signal(SIGPIPE, SIG_IGN) }
 
+    /// The menu process is gone. An open sheet must not hold the window back.
+    private static func leave() {
+        for window in NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
+        NSApp.terminate(nil)
+    }
+
     func attach(_ tracker: Tracker) {
         guard Self.isDashboard else { return }
         self.tracker = tracker
         guard fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) == 0,
               fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) == 0 else {
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            DispatchQueue.main.async { Self.leave() }
             return
         }
         // Drain one bounded chunk per turn. A busy main thread now pushes
@@ -263,7 +269,7 @@ final class Channel {
             } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
                 self.incompleteRead?.cancel()
                 self.readSource?.cancel()
-                NSApp.terminate(nil)
+                Self.leave()
             }
         }
         readSource = src

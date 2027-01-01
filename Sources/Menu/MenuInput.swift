@@ -8,6 +8,7 @@ protocol MenuCompanion: AnyObject {
                openDashboard: @escaping () -> Void, openUpdates: @escaping () -> Void)
     func setPaused(_ paused: Bool)
     func recheckPermissions()
+    var needsAccessibility: Bool { get }
     func didPress(key: Int, hour: Int)
     func didClick(secondary: Bool, timestamp: UInt64)
     func releaseClick(timestamp: UInt64)
@@ -21,6 +22,7 @@ protocol MenuCompanion: AnyObject {
 
 extension MenuCompanion {
     func recheckPermissions() {}
+    var needsAccessibility: Bool { false }
     func didPress(key: Int, hour: Int) {}
     func releaseClick(timestamp: UInt64) {}
 }

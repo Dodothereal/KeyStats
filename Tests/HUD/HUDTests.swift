@@ -31,6 +31,7 @@ enum HUDTests {
         contacts()
         field()
         pointer()
+        nowPlaying()
         lifetime(reduced: false)
         lifetime(reduced: true)
         resources()
@@ -98,6 +99,14 @@ enum HUDTests {
         input.update(config)
         slide(0.02, from: 0.3, to: 0.8)
         check(moves == 0, "the setting turns it off")
+    }
+
+    /// Asks the real system service, which replies after the call returned.
+    /// The driver's block type once made that a fatal error.
+    static func nowPlaying() {
+        var replies = 0
+        for _ in 0..<4 { PlyReadMedia { _, _, _, _ in replies += 1 }; spin(0.08) }
+        check(replies <= 4, "a late now playing reply is harmless")
     }
 
     static func contacts() {

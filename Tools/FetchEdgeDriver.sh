@@ -2,7 +2,7 @@
 # Called only by an explicit --edges build with no local driver.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-commit="c8e1132e71a80235e3e935c747b3ebe3556edfe1"
+commit="34ee51d9bf3d346334b51f9c8b2a11930093078e"
 target="$PWD/.build/ply-edge"
 if [[ -e "$target" || -L "$target" ]]; then
     echo "Preserving the existing driver at $target. Set KEY_STATS_EDGE_SOURCE to use a different local source." >&2

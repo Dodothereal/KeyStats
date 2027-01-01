@@ -16,6 +16,7 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var activeIcon: NSImage?
     private var inactiveIcon: NSImage?
+    private var access: MenuAccess?
 
     init(background: Bool, companion: MenuCompanion, keyboard: MenuKeyboard, paused: Bool,
          dashboardPath: String, updates: MenuUpdates, terminate: @escaping () -> Void) {
@@ -60,6 +61,26 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusButton()
     }
 
+    private func watchAccess() {
+        #if !MENU_TESTING
+        let access = MenuAccess.live { [weak self] in
+            guard let self else { return [] }
+            var grant: MenuAccess.Grant = []
+            if !self.input.paused { grant.insert(.listen) }
+            if self.companion.needsAccessibility { grant.insert(.control) }
+            return grant
+        }
+        access.engaged = { [weak self] in self?.active != nil }
+        access.changed = { [weak self] in
+            self?.recheck()
+            self?.active?.writer.send([.keyboard, .companion])
+        }
+        access.restart = { [weak self] in MenuAccess.reopen($0, background: self?.active == nil) }
+        self.access = access
+        access.watch(for: 900)
+        #endif
+    }
+
     @discardableResult
     private func flush() -> Bool {
         // Both stores get a synchronous attempt even if the first one fails.
@@ -83,6 +104,7 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if input.paused { toggle() }
         #if !MENU_TESTING
         if !CGPreflightListenEventAccess() { CGRequestListenEventAccess() }
+        access?.watch(for: 900)
         #endif
         recheck()
         #if !MENU_TESTING
@@ -187,6 +209,7 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keyboard.live = MenuLive()
         companion.dashboardChanged(open: true)
         recheck()
+        access?.watch(for: 60)
         active?.writer.send([.full, .companion])
     }
 
@@ -332,6 +355,7 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         guard !stopping else { return }
         stopping = true
+        access?.stop()
         input.detach()
         updates.stop()
         if let dashboard {
@@ -372,9 +396,14 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startCompanion()
         recheck()
         if CommandLine.arguments.contains("--verify-input") {
+            MenuAccess.ask { grant in
+                let fresh = grant.map { "listen=\($0.contains(.listen)) control=\($0.contains(.control))" } ?? "none"
+                FileHandle.standardOutput.write(Data("pid=\(getpid()) freshProcess \(fresh)\n".utf8))
+            }
             let status = "pid=\(getpid()) singleInstance=true keyboardTap=\(input.listening) keyboardStore=\(keyboard.storage != nil)\n"
             FileHandle.standardOutput.write(Data(status.utf8))
         }
+        watchAccess()
         if !background { openDashboard() }
         updates.start()
         for delay in [1, 3] {
@@ -396,6 +425,9 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 enum KeyStatsMenu {
     @MainActor static func main() {
+        if CommandLine.arguments.contains(MenuAccess.probeArgument) {
+            exit(MenuAccess.answer + MenuAccess.Grant.current.rawValue)
+        }
         autoreleasepool {
             let instance: MenuInstance
             do { instance = try MenuInstance(in: Store.directory) }

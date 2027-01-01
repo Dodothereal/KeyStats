@@ -18,6 +18,7 @@ struct MenuTests {
         baselineTests()
         pipeTests()
         eventTests()
+        accessTests()
         menuTests()
         travelTests()
         startupTests()

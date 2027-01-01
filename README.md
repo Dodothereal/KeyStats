@@ -24,7 +24,7 @@ cd KeyStats
 
 A build from source has all statistics. Edge Controls use a driver whose source is private, so they are part of the download only. [The build guide](docs/Building.md) has the details.
 
-On first use, choose **Enable tracking** and allow Key Stats under **System Settings → Privacy & Security → Input Monitoring**. Reopen the app if macOS asks. The menu process owns the permission. Select **Sample data** to explore the interface independently of your history.
+On first use, choose **Enable tracking** and allow Key Stats under **System Settings → Privacy & Security → Input Monitoring**. Key Stats notices the switch within a few seconds. The menu process owns the permission. Select **Sample data** to explore the interface independently of your history.
 
 ## MacBook overview
 

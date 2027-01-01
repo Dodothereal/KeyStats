@@ -126,7 +126,10 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
         }
     }
 
+    var needsAccessibility: Bool { edges != nil }
+
     @objc func recheckPermissions() {
+        if active, !sleeping, let edges, AXIsProcessTrusted() != edges.state.trusted { edges.scan(); notify() }
         let next = shouldRecord
         if connection.recording != next {
             connection.recording = next

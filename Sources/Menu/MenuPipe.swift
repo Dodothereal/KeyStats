@@ -144,7 +144,7 @@ final class MenuChild {
     private var watcher: DispatchSourceProcess?
     private(set) var reaped = false
 
-    init(executable: String, arguments: [String],
+    init(executable: String, arguments: [String], detached: Bool = false,
          dashboard: (input: Int32, output: Int32, inheritStandardError: Bool)? = nil) throws {
         func check(_ code: Int32) throws {
             if code != 0 { throw StatsError("Could not open dashboard (\(code)).") }
@@ -155,7 +155,7 @@ final class MenuChild {
         defer { posix_spawn_file_actions_destroy(&actions) }
         try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
-        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)))
+        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | (detached ? POSIX_SPAWN_SETSID : 0))))
         if let dashboard {
             try check(posix_spawn_file_actions_adddup2(&actions, dashboard.input, STDIN_FILENO))
             try check(posix_spawn_file_actions_adddup2(&actions, dashboard.output, STDOUT_FILENO))
