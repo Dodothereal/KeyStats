@@ -37,6 +37,11 @@ jobs:
             echo "Tag version ($version) does not match Info.plist CFBundleShortVersionString ($plist_version)." >&2
             exit 1
           fi
+          # Every release page shows the version it describes.
+          if ! grep -q "raw.githubusercontent.com/.*/v$version/" "docs/releases/$version.md"; then
+            echo "docs/releases/$version.md is missing or has no image." >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -125,5 +130,5 @@ jobs:
           else
             gh release create "$TAG" "dist/${zip_name}" dist/SHA256SUMS.txt \
               --title "Key Stats ${VERSION}" \
-              --generate-notes
+              --notes-file "docs/releases/${VERSION}.md"
           fi

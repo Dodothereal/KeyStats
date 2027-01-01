@@ -255,7 +255,8 @@ final class UpdateSheetViewController: NSViewController {
         notesScroll.isHidden = !showNotes
         if let release {
             let trimmed = release.body.trimmingCharacters(in: .whitespacesAndNewlines)
-            notesTextView.string = trimmed.isEmpty ? "No release notes provided for \(release.tagName)." : trimmed
+            let notes = ReleaseNotes.plain(trimmed)
+            notesTextView.string = notes.isEmpty ? "No release notes provided for \(release.tagName)." : notes
         }
 
         autoCheckBox.state = config.autoCheck ? .on : .off

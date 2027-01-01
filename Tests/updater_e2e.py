@@ -176,6 +176,9 @@ class MockGitHubState:
         self.files: dict[str, bytes] = {}
         self.redirect_map: dict[str, str] = {}
         self.requests: list[tuple[str, str | None]] = []
+        self.authorized: list[tuple[str, str | None, str | None]] = []
+        self.edge_json = b"[]"
+        self.edge_token = ""
         self.blocked_path: str | None = None
         self.request_started = threading.Event()
         self.resume_request = threading.Event()
@@ -190,6 +193,9 @@ def start_mock_server(state: MockGitHubState):
             inm = self.headers.get("If-None-Match")
             with state.lock:
                 state.requests.append((self.path, inm))
+                auth = self.headers.get("Authorization")
+                state.authorized.append((self.path, auth, self.headers.get("Accept")))
+                edge_json, edge_token = state.edge_json, state.edge_token
                 mode = state.mode
                 etag = state.etag
                 release_json = state.release_json
@@ -201,6 +207,21 @@ def start_mock_server(state: MockGitHubState):
                 state.request_started.set()
                 if not state.resume_request.wait(timeout=15):
                     self.send_error(504)
+                    return
+
+            if self.path.startswith("/repos/private/"):
+                # GitHub hides a private repository behind a 404.
+                if auth != f"Bearer {edge_token}":
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":"Not Found"}')
+                    return
+                if self.path.startswith("/repos/private/releases?"):
+                    self.send_response(200)
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", str(len(edge_json)))
+                    self.end_headers()
+                    self.wfile.write(edge_json)
                     return
 
             if self.path == "/repos/Dodothereal/KeyStats/releases/latest":
@@ -618,6 +639,64 @@ def main():
         base_state = json.loads((full_updates / "state.json").read_text())
         assert base_state["stagedSHA256"] == v120_sha and base_state["latestRelease"]["assetName"] == v120_zip.name
         print("PASS. Feature mismatch cache, same-version replacement, and signed package selection for both builds.")
+
+        # Builds with Edge Controls read a private list with the GitHub CLI's
+        # sign-in. Storage is another host and must never receive it.
+        store = MockGitHubState()
+        store.files["/blob.zip"] = full_zip.read_bytes()
+        store_server, store_port = start_mock_server(store)
+        try:
+            token = "gho_" + uuid.uuid4().hex
+            stub = work / "gh-stub"
+            stub.write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'auth token' ] || exit 2\necho {token}\n")
+            stub.chmod(0o755)
+            api = f"http://127.0.0.1:{port}/repos/private/releases"
+            with mock.lock:
+                mock.etag = '"etag-edge"'
+                mock.edge_token = token
+                mock.redirect_map["/repos/private/releases/assets/7"] = f"http://127.0.0.1:{store_port}/blob.zip"
+                mock.edge_json = json.dumps([
+                    {"tag_name": "v9.0.0", "html_url": "https://github.com/x", "draft": False, "prerelease": False, "assets": []},
+                    {"tag_name": "key-stats-v1.2.0", "html_url": "https://github.com/x", "draft": False, "prerelease": False,
+                     "assets": [{"name": full_zip.name, "size": full_zip.stat().st_size, "digest": "sha256:" + full_sha,
+                                 "url": f"{api}/assets/7", "browser_download_url": "https://github.com/x/y.zip"}]},
+                ]).encode()
+                mock.authorized.clear()
+            edge_updates = work / "edge-updates"
+            edge_env = make_env({"KEYSTATS_UPDATE_DIR": str(edge_updates), "KEYSTATS_UPDATE_GH": str(stub),
+                                 "KEYSTATS_UPDATE_API_URL": api + "?per_page=30"})
+            for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+                edge_env.pop(key, None)
+            run(full_check + ["--force"], env=edge_env)
+            edge_state = json.loads((edge_updates / "state.json").read_text())
+            assert edge_state["stagedSHA256"] == full_sha and edge_state["latestRelease"]["version"] == "1.2.0", edge_state
+            with mock.lock, store.lock:
+                assert [a for _, a, _ in mock.authorized] == [f"Bearer {token}"] * 2, mock.authorized
+                assert mock.authorized[1][2] == "application/octet-stream", mock.authorized
+                assert store.authorized and all(a is None for _, a, _ in store.authorized), store.authorized
+            written = b"".join(p.read_bytes() for p in edge_updates.rglob("*") if p.is_file() and p.suffix in {".json", ".log"})
+            assert token.encode() not in written, "The sign-in was written to disk"
+            # An installation that just checked the old channel must ask the new
+            # one on its next scheduled check, without --force.
+            moved = work / "moved-updates"
+            moved.mkdir()
+            stale = {k: v for k, v in edge_state.items() if not k.startswith("staged") and k not in ("source", "latestRelease")}
+            stale.update(etag='"etag-edge"', lastCheckedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            (moved / "state.json").write_text(json.dumps(stale))
+            run(full_check, env=dict(edge_env, KEYSTATS_UPDATE_DIR=str(moved)))
+            assert json.loads((moved / "state.json").read_text())["stagedSHA256"] == full_sha
+            # Without a sign-in, explain what is missing and keep the app.
+            for gh in ("", "/usr/bin/false"):
+                missing = run(full_check[:1] + ["--check", "--force"] + full_check[full_check.index("--app"):],
+                              env=dict(edge_env, KEYSTATS_UPDATE_GH=gh), check=False)
+                assert missing.returncode == 1 and "gh auth login" in missing.stderr, missing.stderr
+            stub.write_text("#!/bin/sh\necho gho_expired_but_well_formed\n")
+            expired = run(full_check[:1] + ["--check", "--force"] + full_check[full_check.index("--app"):], env=edge_env, check=False)
+            assert expired.returncode == 1 and "gh auth login" in expired.stderr, expired.stderr
+        finally:
+            store_server.shutdown()
+            store_server.server_close()
+        print("PASS. Private Edge Controls channel, tag filtering, redirect without sign-in and missing access.")
         print("PASS [2/9]. Integrity, redirect, signature, OS, symlink and bidirectional feature rejections.")
 
         # ------------------------------------------------------------------

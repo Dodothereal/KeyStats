@@ -52,6 +52,12 @@ The integrated build includes the editor under **⌘4**. Its drawing is always s
 | Dock icon | Point, then swipe with two fingers | Show, hide or cycle its windows. |
 | Shared divider | Drag between neighboring windows | Resize both when the windows allow it. |
 
+While the dashboard is closed, a live gesture raises a small trackpad above the Dock, drawn as a field of sensor dots.
+
+![The overlay during brightness, volume, key light, playback, a tap and a window swipe](overlay.png)
+
+Your finger lights the dots beneath it. The level is a tide that rises and falls across the glass. A tap sends out a ripple, and a window or Dock swipe lights the area a window will take. The overlay belongs to the touch that raised it. It leaves about half a second after that finger lifts, and at once when the finger drifts off the edge or the next touch is ordinary pointer movement. Turn it off with **Options → Show trackpad overlay**.
+
 **Options** lets you limit the starting area, require Fn or Option, hold the pointer during a slide and use fine steps. Shift + Option gives quarter steps when enabled. The drawing shows active strips. Sensitivity, haptics and edge width are adjustable. Magic Mouse side gestures are optional and excluded from trackpad statistics.
 
 Window shortcuts are opt-in. Hold Control + Option with the arrows for halves, fill and restore, U/I/J/K for quarters, D/F/G for thirds, E/T for two thirds and C for center. Gesture-generated keys are tagged so the keyboard recorder ignores them.

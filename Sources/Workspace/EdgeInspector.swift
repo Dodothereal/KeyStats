@@ -435,6 +435,8 @@ struct EdgeInspector: View {
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 0) {
+            toggle(.hud, "Show trackpad overlay")
+            line.padding(.bottom, 14)
             Text("Where a side gesture can start").padding(.bottom, 12)
             EdgeSegments(names: ["Full", "Lower ¾", "Half", "Lower ¼"], selected: options.area) {
                 model.apply(.area($0))
@@ -446,8 +448,6 @@ struct EdgeInspector: View {
             toggle(.fine, "Shift + Option for fine steps").disabled(options[.precise]).opacity(options[.precise] ? 0.5 : 1)
             line
             toggle(.precise, "Always use fine steps")
-            line
-            toggle(.hud, "Show level indicator")
             heading("Devices")
             toggle(.mouse, "Magic Mouse side gestures")
             line

@@ -32,6 +32,7 @@ The controls use a private hardware driver from the existing Ply Edge repository
 
 ```sh
 ./test-trackpad.sh --edges
+./test-hud.sh
 ./build.sh --edges
 codesign --verify --deep --strict --verbose=2 ".build/with-edges/Key Stats.app"
 ```
@@ -52,11 +53,21 @@ For a reproducible installation, set `KEY_STATS_SIGN_ID` to the intended Apple s
 
 ## Verification on a Mac
 
+- Run `./test-hud.sh` with the private driver in a graphical login to check the live gesture overlay with synthetic touches. Add `--movie DIR` to record every animation from the test’s own window, with `--magic` or `--reduce-motion` for the variants.
 - Run `./test-ui.sh --windows` and `./test-ui.sh --windows --reduce-motion` in a graphical login. These tests use private data directories. The reduced-motion run leaves system settings unchanged.
 - `./test-sensor.sh --probe 30` opens built-in hardware and reports only frame and gesture totals. It installs no event tap and sends no actions. Zero frames mean no movement was available to evaluate.
 - To verify capabilities after an update, append `--verify-input "$PWD/.build/input.log"` to the update command. For three minutes the app supplies a handful of one-shot startup readings to standard output. These contain capability flags and aggregate counts. No touch coordinates or key contents are included. Normal launches do not run the probe.
 - Run `./test-updater.sh` in a graphical session with GitHub access. It uses disposable app identities, a loopback release server and a separate statistics directory. A real signing comparison runs only when a valid Apple Development identity is available.
 - Run `swift Tools/Usage.swift 120 "$(pgrep -x KeyStats)"` with the dashboard closed. The sampler reads two kernel snapshots and checks the process lifetime. The CPU percentage uses one core. Physical footprint and resident memory are reported separately.
+
+## Publish a release
+
+1. Set the version and build number in `Info.plist`.
+2. Write `docs/releases/VERSION.md`. Show what changed with images from `docs/`, addressed through the new tag. `./test-hud.sh --movie DIR --release-art` renders the overlay still and loop. `./test-workspace.sh --snapshots` renders the dashboard.
+3. Run `Tools/release.sh --check`, then commit and push `main`.
+4. Run `Tools/release.sh` on the Mac with the signing identity. It publishes the statistics build here and the build with Edge Controls in the private driver repository.
+
+Installed copies check every six hours. A build with Edge Controls reads the `key-stats-v*` tags in the private repository through the GitHub CLI's sign-in. The updater asks `gh` for a token per request, sends it only to `api.github.com` and never stores it. Without a sign-in the check explains what is missing and leaves the app alone.
 
 ### History benchmark
 

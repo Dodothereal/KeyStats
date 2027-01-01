@@ -61,6 +61,9 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
         connection.classifier.emit = { [weak self] in self?.record($0) }
         connection.didScan = { [weak self] _ in self?.notify() }
         connection.excluded = { [weak self] in self?.edges?.state.practicing == true }
+        connection.overlay = { [weak self] in self?.edges?.state.options[.hud] != false }
+        // The recognizer lets a slide drift 7.5% past its strip.
+        connection.strip = { [weak self] in Double(self?.edges?.state.options.width ?? 4) / 100 + 0.075 }
         openStore()
         connection.recording = shouldRecord
         let workspace = NSWorkspace.shared.notificationCenter
@@ -422,6 +425,8 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
         connection.stop()
         connection.classifier.emit = nil
         connection.excluded = nil
+        connection.overlay = nil
+        connection.strip = nil
         connection.didScan = nil
         connection.recording = false
         endSession()

@@ -201,7 +201,8 @@ struct UpdateConfig: Codable, Equatable {
     var autoCheck: Bool = true
     var autoInstall: Bool = true
     var skippedVersion: String? = nil
-    var checkIntervalSeconds: Double = 86_400
+    // Just under the menu's six-hour timer, so its leeway never skips a check.
+    var checkIntervalSeconds: Double = 20_000
 }
 
 /// A verified archive with the wrong feature set. This is separate from
@@ -228,6 +229,8 @@ struct UpdateState: Codable, Equatable {
     var etag: String?
     var latestRelease: ReleaseInfo?
     var selectedForEdgeControls: Bool?
+    /// Where the cached answer came from.
+    var source: String?
     var incompatiblePackage: IncompatiblePackage?
     var stagedVersion: String?
     var stagedZipPath: String?
@@ -286,12 +289,27 @@ private struct EdgeControlsMismatch: LocalizedError {
     }
 }
 
+/// Release pages carry images and Markdown. The update window shows text.
+enum ReleaseNotes {
+    static func plain(_ markdown: String) -> String {
+        var text = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+        for (pattern, replacement) in [
+            (#"!\[[^\]]*\]\([^)]*\)"#, ""), (#"<[^>\n]+>"#, ""), (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
+            (#"(?m)^#{1,6}[ \t]+"#, ""), (#"(?m)^([ \t]*)[-*][ \t]+"#, "$1• "), (#"\*\*([^*\n]+)\*\*"#, "$1"), (#"`([^`\n]+)`"#, "$1"),
+            (#"\n[ \t]*\n(?:[ \t]*\n)+"#, "\n\n"),
+        ] { text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 // MARK: - GitHub Release JSON Decoding
 
 struct GitHubReleasePayload: Decodable {
     struct Asset: Decodable {
         let name: String
         let browserDownloadURL: String
+        /// The API address. A private asset can only be downloaded from here.
+        var apiURL: String? = nil
         let size: Int64
         let digest: String?
         let contentType: String?
@@ -299,6 +317,7 @@ struct GitHubReleasePayload: Decodable {
         enum CodingKeys: String, CodingKey {
             case name
             case browserDownloadURL = "browser_download_url"
+            case apiURL = "url"
             case size
             case digest
             case contentType = "content_type"
@@ -581,6 +600,24 @@ enum UpdaterSecurity {
 // MARK: - Release Parsing
 
 enum GitHubReleaseParser {
+    /// Builds with Edge Controls are published beside their driver, in a
+    /// repository that has releases of its own. Only these tags are ours.
+    static let edgeTagPrefix = "key-stats-v"
+
+    /// Newest compatible version in the list, or nil when nothing was released.
+    static func parseEdgeList(_ data: Data) throws -> ReleaseInfo? {
+        let list: [GitHubReleasePayload]
+        do { list = try JSONDecoder().decode([GitHubReleasePayload].self, from: data) }
+        catch { throw UpdateError("Invalid GitHub release list: \(error.localizedDescription)") }
+        let ours = list.compactMap { payload -> (SemVer, GitHubReleasePayload)? in
+            guard !payload.draft, !payload.prerelease, payload.tagName.hasPrefix(edgeTagPrefix),
+                  let version = SemVer(String(payload.tagName.dropFirst(edgeTagPrefix.count))) else { return nil }
+            return (version, payload)
+        }
+        guard let (version, newest) = ours.max(by: { $0.0 < $1.0 }) else { return nil }
+        return try release(newest, version: version, includesEdgeControls: true, throughAPI: true)
+    }
+
     static func parse(_ data: Data, includesEdgeControls: Bool = false) throws -> ReleaseInfo {
         let payload: GitHubReleasePayload
         do {
@@ -596,6 +633,15 @@ enum GitHubReleaseParser {
         }
         guard let ver = SemVer(payload.tagName) else {
             throw UpdateError("Could not parse release version from tag \"\(payload.tagName)\".")
+        }
+        return try release(payload, version: ver, includesEdgeControls: includesEdgeControls, throughAPI: false)
+    }
+
+    private static func release(
+        _ payload: GitHubReleasePayload, version ver: SemVer, includesEdgeControls: Bool, throughAPI: Bool
+    ) throws -> ReleaseInfo {
+        func address(_ asset: GitHubReleasePayload.Asset) -> String {
+            throughAPI ? asset.apiURL ?? asset.browserDownloadURL : asset.browserDownloadURL
         }
         guard let asset = selectZipAsset(from: payload.assets, includesEdgeControls: includesEdgeControls) else {
             throw UpdateError("Release \(payload.tagName) does not contain a macOS arm64 .zip archive.")
@@ -614,11 +660,11 @@ enum GitHubReleaseParser {
             htmlURL: payload.htmlURL,
             publishedAt: payload.publishedAt,
             assetName: asset.name,
-            assetURL: asset.browserDownloadURL,
+            assetURL: address(asset),
             assetSize: asset.size,
             expectedSHA256: apiDigest,
             checksumAssetName: checksumAsset?.name,
-            checksumAssetURL: checksumAsset?.browserDownloadURL
+            checksumAssetURL: checksumAsset.map(address)
         )
     }
 
@@ -851,7 +897,14 @@ private final class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate, URL
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         if let url = request.url, UpdaterSecurity.isAllowedDownloadURL(url, allowLocalhost: allowLocalhost) {
-            completionHandler(request)
+            // GitHub redirects a private download to signed storage. The
+            // sign-in belongs to the API alone and never leaves it.
+            var next = request
+            let from = task.originalRequest?.url
+            if url.host != from?.host || url.port != from?.port || url.scheme != from?.scheme {
+                next.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+            completionHandler(next)
         } else {
             blockedRedirectURL = request.url?.absoluteString ?? "unknown"
             completionHandler(nil)
@@ -921,6 +974,31 @@ private final class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate, URL
     }
 }
 
+// MARK: - GitHub Sign-in
+
+/// Borrows the sign-in of the GitHub command line tool for one request at a
+/// time. The token is never written to disk, logged or passed as an argument.
+enum GitHubSignIn {
+    static let help = "Updates with Edge Controls come from a private repository. Install the GitHub CLI and run “gh auth login” with an account that has access."
+
+    static func executable(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        if let override = ProcessInfo.processInfo.environment["KEYSTATS_UPDATE_GH"] {
+            return override.isEmpty ? nil : override
+        }
+        return [home.appendingPathComponent(".local/bin/gh").path, "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+            .first { access($0, X_OK) == 0 }
+    }
+
+    static func token() -> String? {
+        guard let path = executable(),
+              let result = try? UpdaterTools.run(path, arguments: ["auth", "token", "--hostname", "github.com"], timeout: 15),
+              result.status == 0 else { return nil }
+        let token = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (20...512).contains(token.count), token.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        return token
+    }
+}
+
 // MARK: - Updater Engine
 
 enum CheckOutcome: Equatable {
@@ -949,6 +1027,7 @@ final class UpdaterEngine {
     let allowLocalhost: Bool
 
     static let defaultRepository = "Dodothereal/KeyStats"
+    static let edgeRepository = "Dodothereal/ply-edge"
 
     static func resolveOuterAppBundleURL(from bundle: Bundle = .main) -> URL {
         let url = bundle.bundleURL.standardizedFileURL
@@ -977,6 +1056,11 @@ final class UpdaterEngine {
                 throw UpdateError("Unsupported update API URL override.")
             }
             return url
+        }
+        let plist = (try? UpdaterTools.readPlist(appBundleURL.appendingPathComponent("Contents/Info.plist"))) ?? [:]
+        if plist["KSIncludesEdgeControls"] as? Bool == true, plist["KSGitHubRepository"] == nil,
+           ProcessInfo.processInfo.environment["KEYSTATS_UPDATE_REPO"] == nil {
+            return URL(string: "https://api.github.com/repos/\(edgeRepository)/releases?per_page=30")!
         }
         let repo = resolveRepository(from: appBundleURL)
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest"),
@@ -1027,6 +1111,17 @@ final class UpdaterEngine {
         self.allowLocalhost = UpdaterSecurity.isLocalhost(resolvedAPI)
     }
 
+    /// The release list, as opposed to one repository's latest release.
+    var usesEdgeChannel: Bool { includesEdgeControls && apiURL.lastPathComponent == "releases" }
+
+    private func prepare(_ request: inout URLRequest, asset: Bool) throws {
+        request.setValue("KeyStats/\(currentVersion.normalized) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+        guard usesEdgeChannel, request.url?.host == apiURL.host else { return }
+        guard let token = GitHubSignIn.token() else { throw UpdateError(GitHubSignIn.help) }
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if asset { request.setValue("application/octet-stream", forHTTPHeaderField: "Accept") }
+    }
+
     var isAppTranslocated: Bool {
         appBundleURL.path.contains("/AppTranslocation/")
     }
@@ -1044,12 +1139,14 @@ final class UpdaterEngine {
 
         // Both builds can share the same updates directory. A cached asset
         // choice (including a 304) is only valid for the build that selected it.
-        if (state.selectedForEdgeControls ?? false) != includesEdgeControls {
+        // The same goes for an answer from another release channel.
+        if (state.selectedForEdgeControls ?? false) != includesEdgeControls || state.source != apiURL.absoluteString {
             state.lastCheckedAt = nil
             state.etag = nil
             state.latestRelease = nil
         }
         state.selectedForEdgeControls = includesEdgeControls
+        state.source = apiURL.absoluteString
 
         if !force, let last = state.lastCheckedAt, Date().timeIntervalSince(last) < config.checkIntervalSeconds {
             if let avail = state.availableRelease(
@@ -1062,7 +1159,13 @@ final class UpdaterEngine {
         var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("KeyStats/\(currentVersion.normalized) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+        do { try prepare(&request, asset: false) }
+        catch {
+            state.lastError = error.localizedDescription
+            storage.appendLog("Check error: \(error.localizedDescription)")
+            try? storage.saveState(state)
+            throw error
+        }
         if let etag = state.etag, !etag.isEmpty, state.latestRelease != nil {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
@@ -1081,6 +1184,12 @@ final class UpdaterEngine {
                 return .updateAvailable(avail)
             }
             return .upToDate(current: currentVersion.normalized, latest: state.latestRelease?.version)
+
+        case 401 where usesEdgeChannel, 404 where usesEdgeChannel:
+            state.lastError = GitHubSignIn.help
+            storage.appendLog("Check \(http.statusCode): this GitHub account can't see the Edge Controls releases")
+            try? storage.saveState(state)
+            throw UpdateError(GitHubSignIn.help)
 
         case 404:
             state.latestRelease = nil
@@ -1109,7 +1218,15 @@ final class UpdaterEngine {
             throw UpdateError(msg)
 
         case 200:
-            let release = try GitHubReleaseParser.parse(data, includesEdgeControls: includesEdgeControls)
+            let found = usesEdgeChannel ? try GitHubReleaseParser.parseEdgeList(data)
+                : try GitHubReleaseParser.parse(data, includesEdgeControls: includesEdgeControls)
+            guard let release = found else {
+                state.latestRelease = nil
+                state.etag = nil
+                storage.appendLog("Check 200: no Key Stats release in the Edge Controls channel")
+                try storage.saveState(state)
+                return .noReleases
+            }
             if state.stagedVersion != release.version || state.latestRelease?.assetURL != release.assetURL ||
                 (release.expectedSHA256 != nil && state.stagedSHA256 != release.expectedSHA256) {
                 cleanupStagedArtifacts(from: &state)
@@ -1184,7 +1301,7 @@ final class UpdaterEngine {
            UpdaterSecurity.isAllowedDownloadURL(checksumURL, allowLocalhost: allowLocalhost)
         {
             var req = URLRequest(url: checksumURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            req.setValue("KeyStats/\(currentVersion.normalized) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+            try prepare(&req, asset: true)
             let (data, http) = try performDataRequest(req)
             if http.statusCode == 200, Int64(data.count) <= UpdaterSecurity.maxChecksumBytes {
                 let text = String(decoding: data, as: UTF8.self)
@@ -1726,7 +1843,7 @@ final class UpdaterEngine {
         }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        request.setValue("KeyStats/\(currentVersion.normalized) (macOS; arm64)", forHTTPHeaderField: "User-Agent")
+        try prepare(&request, asset: true)
         let task = session.downloadTask(with: request)
         task.resume()
         if sem.wait(timeout: .now() + 310) == .timedOut {

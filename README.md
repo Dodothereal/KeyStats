@@ -62,11 +62,17 @@ The title menu and left rail switch views. **Start session** creates a temporary
 
 Screenshots use synthetic data. The interface follows [Ply Designs v2.0.7](https://github.com/Dodothereal/ply-designs/releases/tag/v2.0.7). The MacBook shell, keycaps, legends, glass, heat field, fingerprints and control previews are rendered locally. The same geometry drives drawing, selection and export. Reduce Motion is supported throughout.
 
+## Edge gestures
+
+![The dot overlay during six gestures](docs/overlay.png)
+
+The integrated build shows a small trackpad while you adjust something from the edge of the glass. Dots light under your finger and fill to the level. [See it in motion](docs/overlay.gif).
+
 ## What stays in the background
 
 The resident Swift process owns the menu, a listen-only input tap, one shared trackpad connection and two local writers. A single delayed save batches dirty keyboard and trackpad data. Repeated proximity-only frames are dropped before the main queue wakes. There is no dashboard renderer, browser runtime, live chart or replay timer in the closed-window path.
 
-Opening the dashboard starts a separate native helper. Keyboard and trackpad updates travel over anonymous pipes. Closing it releases the view hierarchy, bitmaps, subscriptions and session data. The optional update helper runs outside the recorder and checks GitHub Releases. Automatic checking can be turned off in **Check for Updates…**.
+Opening the dashboard starts a separate native helper. Keyboard and trackpad updates travel over anonymous pipes. Closing it releases the view hierarchy, bitmaps, subscriptions and session data. The optional update helper runs outside the recorder. It checks GitHub Releases every six hours and installs a newer version while the dashboard is closed. Turn off checking or installing in **Check for Updates…**.
 
 ## Data and privacy
 

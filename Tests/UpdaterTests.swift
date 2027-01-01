@@ -214,6 +214,26 @@ func updaterTests(directory: URL) throws {
         precondition(GitHubReleaseParser.selectZipAsset(from: choices)?.name == parsed.assetName)
         precondition(GitHubReleaseParser.selectZipAsset(from: choices, includesEdgeControls: true)?.name == full.name)
     }
+    precondition(ReleaseNotes.plain("## New\n\n![Overlay](https://x/y.png)\n\n\n- **Dots** in [Trackpad](https://x)\n* `gh`\n<img src=\"a\">") == "New\n\n• Dots in Trackpad\n• gh")
+    // The Edge Controls channel shares a repository with an unrelated app.
+    func edgeRelease(_ tag: String, extra: String = "") -> String {
+        """
+        {"tag_name": "\(tag)", "html_url": "https://github.com/x/y/releases/tag/\(tag)", "draft": \(extra == "draft"),
+         "prerelease": \(extra == "pre"), "assets": [{"name": "KeyStats-with-edges-arm64.zip", "size": 900, "digest": "sha256:\(validHash)",
+         "url": "https://api.github.com/repos/x/y/releases/assets/\(tag.hashValue.magnitude % 1000)",
+         "browser_download_url": "https://github.com/x/y/releases/download/\(tag)/KeyStats.zip"}]}
+        """
+    }
+    let list = ["v9.0.0", "key-stats-v2.9.0", "key-stats-v2.10.0", "key-stats-v3.0.0-beta", "key-stats-vNext"].map { edgeRelease($0) }
+        + [edgeRelease("key-stats-v8.0.0", extra: "draft"), edgeRelease("key-stats-v7.0.0", extra: "pre")]
+    let edge = try GitHubReleaseParser.parseEdgeList(Data("[\(list.joined(separator: ","))]".utf8))
+    precondition(edge?.tagName == "key-stats-v3.0.0-beta")
+    let stable = try GitHubReleaseParser.parseEdgeList(Data("[\(list[0]),\(list[1]),\(list[2])]".utf8))
+    precondition(stable?.version == "2.10.0" && stable?.tagName == "key-stats-v2.10.0")
+    precondition(stable?.assetURL.hasPrefix("https://api.github.com/") == true)
+    let unrelated = try GitHubReleaseParser.parseEdgeList(Data("[\(list[0])]".utf8))
+    precondition(unrelated == nil)
+    precondition((try? GitHubReleaseParser.parseEdgeList(Data("{}".utf8))) == nil)
     let sidecar = GitHubReleasePayload.Asset(name: parsed.assetName + ".sha256",
         browserDownloadURL: parsed.assetURL + ".sha256", size: 65, digest: nil, contentType: nil)
     precondition(GitHubReleaseParser.selectChecksumAsset(from: [sidecar], forZip: full.name) == nil)

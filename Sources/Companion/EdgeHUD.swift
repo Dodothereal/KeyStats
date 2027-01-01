@@ -2,179 +2,232 @@
 import AppKit
 import QuartzCore
 
-/// A nonactivating, short-lived overlay. It owns neither a display link nor
-/// an audio observer. The compositor animates the meter between level events.
+/// What the miniature trackpad is explaining. The driver supplies a title,
+/// and every title it can produce maps to one drawing.
+enum EdgeScene: Equatable {
+    case brightness, volume, keyLight, playback
+    case previous, playPause, next
+    case sound(muted: Bool), microphone(muted: Bool)
+    case window(EdgePane)
+    case message
+
+    init(_ title: String) {
+        switch title {
+        case "Brightness": self = .brightness
+        case "Volume": self = .volume
+        case "Key light": self = .keyLight
+        case "Playback": self = .playback
+        case "Previous track": self = .previous
+        case "Play or pause": self = .playPause
+        case "Next track": self = .next
+        case "Sound muted": self = .sound(muted: true)
+        case "Sound on": self = .sound(muted: false)
+        case "Mic muted": self = .microphone(muted: true)
+        case "Mic on": self = .microphone(muted: false)
+        default: self = EdgePane(rawValue: title).map(EdgeScene.window) ?? .message
+        }
+    }
+    var hasLevel: Bool { [.brightness, .volume, .keyLight, .playback].contains(self) }
+}
+
+/// Window and Dock results, drawn as panes on the glass. Fractions of the
+/// usable area, measured from its top left.
+enum EdgePane: String, CaseIterable {
+    case fill = "Fill screen", left = "Left half", right = "Right half"
+    case topLeft = "Top left", topRight = "Top right", bottomLeft = "Bottom left", bottomRight = "Bottom right"
+    case firstThird = "Left third", middleThird = "Center third", lastThird = "Right third"
+    case leftTwo = "Left two thirds", rightTwo = "Right two thirds", center = "Center"
+    case restore = "Restore or minimize"
+    case show = "Show windows", hide = "Hide app", next = "Next window", previous = "Previous window"
+
+    var panes: [CGRect] {
+        func r(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect { CGRect(x: x, y: y, width: w, height: h) }
+        let third: CGFloat = 1 / 3
+        switch self {
+        case .fill: return [r(0, 0, 1, 1)]
+        case .left: return [r(0, 0, 0.5, 1)]
+        case .right: return [r(0.5, 0, 0.5, 1)]
+        case .topLeft: return [r(0, 0, 0.5, 0.5)]
+        case .topRight: return [r(0.5, 0, 0.5, 0.5)]
+        case .bottomLeft: return [r(0, 0.5, 0.5, 0.5)]
+        case .bottomRight: return [r(0.5, 0.5, 0.5, 0.5)]
+        case .firstThird: return [r(0, 0, third, 1)]
+        case .middleThird: return [r(third, 0, third, 1)]
+        case .lastThird: return [r(2 * third, 0, third, 1)]
+        case .leftTwo: return [r(0, 0, 2 * third, 1)]
+        case .rightTwo: return [r(third, 0, 2 * third, 1)]
+        case .center, .restore: return [r(0.22, 0.17, 0.56, 0.66)]
+        case .show: return [r(0, 0, 0.5, 0.5), r(0.5, 0, 0.5, 0.5), r(0, 0.5, 0.5, 0.5), r(0.5, 0.5, 0.5, 0.5)]
+        case .hide: return [r(0.44, 0.9, 0.12, 0.1)]
+        case .next: return [r(0.02, 0.14, 0.3, 0.72), r(0.36, 0.06, 0.62, 0.88)]
+        case .previous: return [r(0.68, 0.14, 0.3, 0.72), r(0.02, 0.06, 0.62, 0.88)]
+        }
+    }
+}
+
+/// A nonactivating, short-lived overlay. It belongs to the one touch that
+/// raised it, and leaves as soon as that touch is over or does something else.
 final class EdgeHUD {
     private var panel: NSPanel?
-    private var view: Meter?
+    private var view: EdgePad?
     private var expiry: Timer?
     private let retire = MenuTimer()
     private var fading = false
+    private var side: EdgeSide?
+    private var message = false
+    private var shown = 0.0
+    private var contact = 0
+    /// Whether the finger that raised the overlay is still sliding.
+    private var held = false
+    private let connection: TrackpadConnection
+    private let reduced: () -> Bool
+
+    /// Time on screen after the finger lifts, after it wanders off the edge,
+    /// and while it rests without changing anything.
+    static let linger = 0.45, wander = 0.1, rest = 2.5
+    /// A message needs to be read even if the next touch follows at once.
+    static let readable = 0.6
+
+    init(connection: TrackpadConnection = .shared,
+         reduced: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }) {
+        self.connection = connection
+        self.reduced = reduced
+    }
+
+    var isVisible: Bool { panel?.isVisible == true && !fading }
+    var window: NSWindow? { panel }
 
     func show(title: String, value: String?, fraction: Double?, side: EdgeSide?) {
-        guard let screen = NSScreen.pointed else { return }
-        let wide = value?.contains("/") == true || (value == nil && title.count > 25)
-        let size = CGSize(width: wide ? 318 : 237, height: 46)
+        guard connection.overlay?() != false, let screen = NSScreen.pointed else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let recent = connection.last.flatMap { now - $0.time < 0.7 ? $0 : nil }
+        let kind = EdgePad.Surface(aspect: connection.status.aspect,
+                                   magic: (recent?.kind ?? (connection.status.builtIn > 0 ? 0 : 1)) != 0,
+                                   scale: screen.backingScaleFactor)
+        let size = EdgePad.canvas(kind)
+        // The housing stands 48 points above the Dock. The window leaves a
+        // transparent margin for its shadow.
         let frame = CGRect(x: (screen.visibleFrame.midX - size.width / 2).rounded(),
-                           y: (screen.visibleFrame.minY + 48).rounded(), width: size.width, height: size.height)
+                           y: (screen.visibleFrame.minY + 48 - EdgePad.margin).rounded(),
+                           width: size.width, height: size.height)
+        if panel != nil, view?.surface != kind { close() }
         let window: NSPanel
-        let meter: Meter
+        let pad: EdgePad
         if let panel, let view {
             window = panel
-            meter = view
+            pad = view
         } else {
-            window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-                             backing: .buffered, defer: true)
-            window.ignoresMouseEvents = true
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.level = .popUpMenu
-            window.hasShadow = true
-            window.hidesOnDeactivate = false
-            window.animationBehavior = .none
-            window.isReleasedWhenClosed = false
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-            meter = Meter(frame: CGRect(origin: .zero, size: size))
-            window.contentView = meter
+            window = Self.makePanel(frame)
+            pad = EdgePad(surface: kind)
+            window.contentView = pad
             panel = window
-            view = meter
+            view = pad
         }
-        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if window.frame != frame { window.setFrame(frame, display: false) }
-        meter.update(title, value: value, fraction: fraction, animated: animate && window.isVisible)
-        if !window.isVisible || fading {
+        let hidden = !window.isVisible
+        pad.calm = reduced()
+        held = connection.touching && recent != nil
+        contact = connection.contact
+        if held, let recent { pad.follow(recent) }
+        pad.update(EdgeScene(title), title: title, value: value, fraction: fraction, side: side,
+                   tap: held ? nil : recent, fresh: hidden)
+        self.side = side
+        message = value == nil
+        shown = now
+        connection.follow = { [weak self] in self?.follow($0) }
+        if hidden || fading {
             retire.cancel()
             fading = false
-            if !window.isVisible { window.orderFrontRegardless() }
-            meter.reveal(true, animated: animate)
+            if hidden { window.orderFrontRegardless() }
+            pad.reveal(true)
         }
-        let end = Date(timeIntervalSinceNow: value == nil ? 1.3 : 0.9)
+        leave(at: now + (held ? Self.rest : message ? 1.1 : 0.7))
+    }
+
+    private static func makePanel(_ frame: CGRect) -> NSPanel {
+        let window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: true)
+        window.ignoresMouseEvents = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.level = .popUpMenu
+        window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.animationBehavior = .none
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        return window
+    }
+
+    private func follow(_ frame: SensorFrame) {
+        guard let view, !fading else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = frame.count == 1 || frame.count == 2
+        guard held else {
+            // Another touch has begun. On the strip it may be the next slide,
+            // which renews the overlay itself. Anywhere else, get out of the way.
+            if down, connection.contact != contact, !onStrip(frame) {
+                leave(at: message ? max(now, shown + Self.readable) : now)
+            }
+            return
+        }
+        guard down, connection.contact == contact else {
+            held = false
+            view.lift()
+            leave(at: max(now + Self.linger, message ? shown + Self.readable : 0))
+            return
+        }
+        guard side == nil || onStrip(frame) else {
+            held = false
+            view.lift()
+            leave(at: max(now + Self.wander, message ? shown + Self.readable : 0))
+            return
+        }
+        view.follow(frame)
+    }
+
+    private func onStrip(_ frame: SensorFrame) -> Bool {
+        guard let side, frame.count == 1 else { return false }
+        let inset = [frame.x, 1 - frame.x, 1 - frame.y, frame.y][side.rawValue]
+        return Double(inset) <= (connection.strip?() ?? 0.115) + 0.005
+    }
+
+    private func leave(at uptime: Double) {
+        let wait = uptime - ProcessInfo.processInfo.systemUptime
+        if wait <= 0 { expire(); return }
+        let end = Date(timeIntervalSinceNow: wait)
         if let expiry { expiry.fireDate = end; return }
-        let timer = Timer(fire: end, interval: 0, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.expiry = nil
-            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { self.close(); return }
-            self.fading = true
-            self.view?.reveal(false, animated: true)
-            self.retire.schedule(after: .milliseconds(170), leeway: .milliseconds(35)) { [weak self] in self?.close() }
-        }
-        timer.tolerance = 0.08
+        let timer = Timer(fire: end, interval: 0, repeats: false) { [weak self] _ in self?.expire() }
+        timer.tolerance = 0.02
         expiry = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func expire() {
+        expiry?.invalidate()
+        expiry = nil
+        guard !fading, let view else { return }
+        fading = true
+        held = false
+        view.lift()
+        view.reveal(false)
+        retire.schedule(after: .milliseconds(Int(EdgePad.leaving * 1000) + 30), leeway: .milliseconds(20)) { [weak self] in
+            self?.close()
+        }
+    }
+
     func close() {
+        connection.follow = nil
         expiry?.invalidate()
         expiry = nil
         retire.cancel()
         fading = false
+        held = false
+        side = nil
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
         view = nil
-    }
-
-    private final class Meter: NSView {
-        private var title = ""
-        private var value: String?
-        private var fraction: Double?
-        private let track = CALayer()
-        private let fill = CALayer()
-        override var isFlipped: Bool { true }
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layer?.backgroundColor = CGColor(gray: 0.093, alpha: 0.975)
-            layer?.borderColor = CGColor(gray: 1, alpha: 0.14)
-            layer?.borderWidth = 0.75
-            layer?.cornerRadius = 15
-            layer?.cornerCurve = .continuous
-            track.backgroundColor = CGColor(gray: 0.25, alpha: 1)
-            track.cornerRadius = 2.5
-            track.masksToBounds = true
-            fill.backgroundColor = CGColor(gray: 0.95, alpha: 1)
-            fill.anchorPoint = .zero
-            fill.cornerRadius = 2.5
-            layer?.addSublayer(track)
-            track.addSublayer(fill)
-        }
-        required init?(coder: NSCoder) { fatalError() }
-
-        func update(_ text: String, value: String?, fraction: Double?, animated: Bool) {
-            let from = fill.presentation()?.bounds.width ?? fill.bounds.width
-            let same = title == text && self.fraction != nil
-            title = text
-            self.value = value
-            self.fraction = fraction
-            let width = bounds.width - (value?.contains("/") == true ? 178 : 104)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            track.isHidden = fraction == nil
-            track.frame = CGRect(x: 45, y: 20.5, width: width, height: 5)
-            let end = width * min(1, max(0, fraction ?? 0))
-            fill.frame = CGRect(x: 0, y: 0, width: end, height: 5)
-            if animated && same {
-                let move = CABasicAnimation(keyPath: "bounds.size.width")
-                move.fromValue = from
-                move.toValue = end
-                move.duration = 0.095
-                move.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                fill.add(move, forKey: "level")
-            } else { fill.removeAllAnimations() }
-            CATransaction.commit()
-            needsDisplay = true
-        }
-
-        func reveal(_ visible: Bool, animated: Bool) {
-            guard let layer else { return }
-            let previous = layer.presentation()
-            let end: Float = visible ? 1 : 0
-            layer.opacity = end
-            guard animated else { layer.removeAllAnimations(); return }
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = previous?.opacity ?? (visible ? 0 : 1)
-            fade.toValue = end
-            let shift = CABasicAnimation(keyPath: "transform.translation.y")
-            shift.fromValue = visible ? 5 : 0
-            shift.toValue = visible ? 0 : 4
-            let group = CAAnimationGroup()
-            group.animations = [fade, shift]
-            group.duration = visible ? 0.19 : 0.15
-            fade.duration = group.duration
-            shift.duration = group.duration
-            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.75, 0.25, 1)
-            layer.add(group, forKey: "reveal")
-        }
-
-        override func draw(_ dirtyRect: NSRect) {
-            let name: String
-            switch title {
-            case "Brightness": name = "sun.max"
-            case "Volume": name = (fraction ?? 0) <= 0 ? "speaker.slash" : "speaker.wave.2"
-            case "Key light": name = "light.max"
-            case "Playback": name = "playpause"
-            case "Sound muted": name = "speaker.slash"
-            case "Sound on": name = "speaker.wave.2"
-            default: name = "rectangle.inset.filled"
-            }
-            if let icon = NSImage(systemSymbolName: name, accessibilityDescription: title)?
-                .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))?
-                .withSymbolConfiguration(.init(paletteColors: [.white])) {
-                let s = min(19 / icon.size.width, 19 / icon.size.height)
-                let size = CGSize(width: s * icon.size.width, height: s * icon.size.height)
-                icon.draw(in: CGRect(x: 24 - size.width / 2, y: 23 - size.height / 2,
-                                     width: size.width, height: size.height))
-            }
-            let text = (value ?? title) as NSString
-            let font: NSFont = value == nil ? .systemFont(ofSize: 13, weight: .medium) :
-                .monospacedDigitSystemFont(ofSize: value!.count > 12 ? 11 : 13, weight: .medium)
-            let style = NSMutableParagraphStyle()
-            style.lineBreakMode = .byTruncatingTail
-            style.alignment = value == nil ? .left : .right
-            let attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: font, .paragraphStyle: style]
-            let height = ceil(text.size(withAttributes: attrs).height)
-            text.draw(in: CGRect(x: 44, y: (46 - height) / 2, width: bounds.width - 58, height: height), withAttributes: attrs)
-        }
     }
 }
 #endif
