@@ -1,6 +1,6 @@
 # Key Stats
 
-A native macOS menu bar app for seeing how you use your keyboard and trackpad. One MacBook view puts both heatmaps, the date range and a session control in the same window. The integrated build also lets you adjust brightness, volume and other controls from the edges of the glass.
+A native macOS menu bar app for seeing how you use your keyboard and trackpad. One MacBook view puts both heatmaps, the date range and a session control in the same window. It also lets you adjust brightness, volume and other controls from the edges of the glass.
 
 ![MacBook overview with both heatmaps, the keyboard ranking and hand balance](docs/macbook.png)
 
@@ -8,7 +8,12 @@ A native macOS menu bar app for seeing how you use your keyboard and trackpad. O
 
 ## Get started
 
-Key Stats runs on Apple silicon with macOS 15 or later. To build the statistics app, install Xcode Command Line Tools, then run the following.
+1. Download the latest version from [Releases](https://github.com/Dodothereal/KeyStats/releases/latest) and unzip it.
+2. Move **Key Stats** to the Applications folder in your home folder, then open it. The first time, choose **Open Anyway** under **System Settings → Privacy & Security**.
+
+It includes Edge Controls, runs on Apple silicon with macOS 15 or later, and keeps itself up to date.
+
+To build it yourself, install Xcode Command Line Tools and run the following.
 
 ```sh
 git clone https://github.com/Dodothereal/KeyStats.git
@@ -17,9 +22,7 @@ cd KeyStats
 ./install.sh
 ```
 
-For an existing installation, use `./update.sh`. The app lives in `~/Applications/Key Stats.app`. Its per-user login agent starts the menu process in the background.
-
-**Edge Controls** uses a private Swift driver. With access to the driver, use `./build.sh --edges` and either `./install.sh --edges` or `./update.sh --edges`. [The build guide](docs/Building.md) explains the two configurations and how to verify the signed bundle. The integrated version needs no other running utility.
+A build from source has all statistics. Edge Controls use a driver whose source is private, so they are part of the download only. [The build guide](docs/Building.md) has the details.
 
 On first use, choose **Enable tracking** and allow Key Stats under **System Settings → Privacy & Security → Input Monitoring**. Reopen the app if macOS asks. The menu process owns the permission. Select **Sample data** to explore the interface independently of your history.
 
@@ -29,7 +32,7 @@ The left sidebar switches views. The three graphs show the same period for key p
 
 ## Moving from Brink or Ply Edge
 
-1. Install the integrated build. It keeps existing Key Stats history and reads saved edge preferences once. It uses Key Stats settings first, then Ply Edge, then supported Brink settings. The original files stay in place.
+1. Install Key Stats. It keeps existing Key Stats history and reads saved edge preferences once. It uses Key Stats settings first, then Ply Edge, then supported Brink settings. The original files stay in place.
 2. Quit the old utility. While Brink or Ply Edge is running, Key Stats continues counting and puts live controls on standby to prevent double adjustments.
 3. Open **Edge Controls** with **⌘4**. Check the sides, sensitivity and four corner assignments in **Practice**, then switch to **Live**. For pointer hold, window gestures, Dock controls and system shortcuts, choose **Allow Accessibility** and enable **Key Stats** in System Settings.
 4. Once the controls work on your hardware, leave only Key Stats enabled at login. **⌘W** closes the dashboard and keeps statistics and gestures running.
@@ -43,7 +46,7 @@ The [gesture guide](docs/Trackpad.md#edge-controls) covers playback, external di
 | ⌘1 | MacBook | Select a key or a spot on the glass to change the sidebar. Keyboard and trackpad totals always use the same period. |
 | ⌘2 | Keyboard | Switch between Heatmap, Relief and Shortcuts. Inspect hold times, repeat counts, keyboard layouts and finger estimates. |
 | ⌘3 | Trackpad | Explore click clusters, swipe paths, time of day, touch balance and direction. Switch between MacBook and Magic Trackpad. |
-| ⌘4 | Edge Controls | Edit the four strips, assign corner double taps, adjust sensitivity and try the practice surface. Requires the integrated build. |
+| ⌘4 | Edge Controls | Edit the four strips, assign corner double taps, adjust sensitivity and try the practice surface. Included in the download. |
 | ⌘I | Statistics | Inspect daily activity, comparisons, pace, streaks and keyboard records. |
 | ⌘W | Close dashboard | Release the dashboard process and leave the menu app running. |
 | ⌘Q | Quit | Flush both stores and quit until the next login or launch. |
@@ -66,7 +69,7 @@ Screenshots use synthetic data. The interface follows [Ply Designs v2.0.7](https
 
 ![The dot overlay during six gestures](docs/overlay.png)
 
-The integrated build shows a small trackpad while you adjust something from the edge of the glass. Dots light under your finger and fill to the level. [See it in motion](docs/overlay.gif).
+Key Stats shows a small trackpad while you adjust something from the edge of the glass. Dots light under your finger and fill to the level. [See it in motion](docs/overlay.gif).
 
 ## What stays in the background
 

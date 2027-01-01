@@ -333,11 +333,11 @@ struct EdgeInspector: View {
                     model.apply(.haptic($0))
                 }
             }
-            if !model.trusted && options[.holdPointer] {
+            if !model.trusted {
                 line.padding(.top, model.compact ? 14 : 22)
                 if model.compact {
                     HStack {
-                        Text("Pointer hold").foregroundStyle(Color.plyTone(168)).font(.studio(12.5))
+                        Text("Windows and shortcuts").foregroundStyle(Color.plyTone(168)).font(.studio(12.5))
                         Spacer()
                         action("Allow Accessibility") { model.send(.requestAccess) }
                     }.padding(.top, 13)
@@ -428,7 +428,7 @@ struct EdgeInspector: View {
 
     private var permission: some View {
         VStack(alignment: .leading, spacing: 2) {
-            note("Pointer hold, window gestures and system shortcuts need Accessibility access.")
+            note("Window gestures and system shortcuts need Accessibility access.")
             action("Allow Accessibility") { model.send(.requestAccess) }
         }.padding(.top, 6)
     }

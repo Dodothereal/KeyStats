@@ -6,11 +6,11 @@ Both configurations produce a single native app for Apple silicon, targeting mac
 
 | Component | Source |
 | --- | --- |
-| App, startup, data, dashboard, editor and updater | This repository. The public and integrated builds share one app identity. |
+| App, startup, data, dashboard, editor and updater | This repository. Releases include the driver. A build from source works without it and leaves out Edge Controls. |
 | Visual and motion reference | [Ply Designs](https://github.com/Dodothereal/ply-designs). The native app uses the Swift implementation in this repository. |
 | Edge recognition and output adapters | The pinned private driver. Its standalone app has no role in a Key Stats installation. |
 
-When changing the driver, update the revision and the ordered source digest together, run both build profiles, and verify a clean fetch before distributing the integrated build. Never place driver source or a private package in a public release. Build-specific update checks reject incompatible packages.
+When changing the driver, update the revision and the ordered source digest together, run both build profiles, and verify a clean fetch before distributing the integrated build. Never place driver source in a release. An update that would remove Edge Controls is rejected.
 
 ## Statistics build
 
@@ -62,12 +62,14 @@ For a reproducible installation, set `KEY_STATS_SIGN_ID` to the intended Apple s
 
 ## Publish a release
 
+There is one release, in this repository, and it includes Edge Controls.
+
 1. Set the version and build number in `Info.plist`.
 2. Write `docs/releases/VERSION.md`. Show what changed with images from `docs/`, addressed through the new tag. `./test-hud.sh --movie DIR --release-art` renders the overlay still and loop. `./test-workspace.sh --snapshots` renders the dashboard.
 3. Run `Tools/release.sh --check`, then commit and push `main`.
-4. Run `Tools/release.sh` on the Mac with the signing identity. It publishes the statistics build here and the build with Edge Controls in the private driver repository.
+4. Run `Tools/release.sh` on the Mac with the release certificate. A workflow then checks the published download.
 
-Installed copies check every six hours. A build with Edge Controls reads the `key-stats-v*` tags in the private repository through the GitHub CLI's sign-in. The updater asks `gh` for a token per request, sends it only to `api.github.com` and never stores it. Without a sign-in the check explains what is missing and leaves the app alone.
+[signing.sh](../Tools/signing.sh) holds the fingerprint of the release certificate. The updater replaces a released app only with one signed by the same certificate, and macOS ties its permissions to it. Keep a backup of the keychain.
 
 ### History benchmark
 

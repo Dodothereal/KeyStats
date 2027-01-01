@@ -64,6 +64,8 @@ if [[ "${1:-}" == --edges ]]; then
 fi
 cp "$output/KeyStatsDaemon" "$out/Contents/MacOS/KeyStats"
 strip -x "$out/Contents/MacOS/KeyStats"
+keychain=()
+[[ -z "${KEY_STATS_KEYCHAIN:-}" ]] || keychain=(--keychain "$KEY_STATS_KEYCHAIN")
 identity="${KEY_STATS_SIGN_ID:-$((security find-identity -v -p codesigning 2>/dev/null || true) | awk '/Apple Development:/ && !/CSSMERR/ && !id {id=$2} END {print id}')}"
 helper="$out/Contents/Helpers/Key Stats Dashboard.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
@@ -80,8 +82,8 @@ plutil -replace CFBundleIdentifier -string app.devved.keystats.dashboard "$helpe
 plutil -replace LSUIElement -bool NO "$helper/Contents/Info.plist"
 cp .build/AppIcon.icns "$helper/Contents/Resources/"
 cp Resources/* "$helper/Contents/Resources/"
-codesign --force --timestamp=none --options runtime --sign "${identity:--}" "$out/Contents/Helpers/KeyStatsUpdater"
-codesign --force --timestamp=none --options runtime --sign "${identity:--}" "$helper"
-codesign --force --timestamp=none "${sign_flags[@]}" --sign "${identity:--}" "$out"
+codesign --force --timestamp=none --options runtime ${keychain[@]+"${keychain[@]}"} --sign "${identity:--}" "$out/Contents/Helpers/KeyStatsUpdater"
+codesign --force --timestamp=none --options runtime ${keychain[@]+"${keychain[@]}"} --sign "${identity:--}" "$helper"
+codesign --force --timestamp=none "${sign_flags[@]}" ${keychain[@]+"${keychain[@]}"} --sign "${identity:--}" "$out"
 codesign --verify --deep --strict --verbose=2 "$out"
 echo "Built $out"

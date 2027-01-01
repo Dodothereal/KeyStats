@@ -78,6 +78,7 @@ def make_variant_app(
     daemon_binary: Path | None = None,
     corrupt_after_sign: bool = False,
     edge_controls: bool = False,
+    sign_args: list[str] | None = None,
 ):
     if dest_app.exists():
         shutil.rmtree(dest_app)
@@ -108,7 +109,7 @@ def make_variant_app(
         os.chmod(dest_app / "Contents/MacOS/KeyStats", 0o755)
 
     for target in [updater_bin, helper_app, dest_app]:
-        run(["/usr/bin/codesign", "--force", "--timestamp=none", "--options", "runtime", "--sign", sign_id, str(target)])
+        run(["/usr/bin/codesign", "--force", "--timestamp=none", "--options", "runtime", *(sign_args or []), "--sign", sign_id, str(target)])
 
     if corrupt_after_sign:
         daemon_bin = dest_app / "Contents/MacOS/KeyStats"
@@ -176,9 +177,6 @@ class MockGitHubState:
         self.files: dict[str, bytes] = {}
         self.redirect_map: dict[str, str] = {}
         self.requests: list[tuple[str, str | None]] = []
-        self.authorized: list[tuple[str, str | None, str | None]] = []
-        self.edge_json = b"[]"
-        self.edge_token = ""
         self.blocked_path: str | None = None
         self.request_started = threading.Event()
         self.resume_request = threading.Event()
@@ -193,9 +191,6 @@ def start_mock_server(state: MockGitHubState):
             inm = self.headers.get("If-None-Match")
             with state.lock:
                 state.requests.append((self.path, inm))
-                auth = self.headers.get("Authorization")
-                state.authorized.append((self.path, auth, self.headers.get("Accept")))
-                edge_json, edge_token = state.edge_json, state.edge_token
                 mode = state.mode
                 etag = state.etag
                 release_json = state.release_json
@@ -207,21 +202,6 @@ def start_mock_server(state: MockGitHubState):
                 state.request_started.set()
                 if not state.resume_request.wait(timeout=15):
                     self.send_error(504)
-                    return
-
-            if self.path.startswith("/repos/private/"):
-                # GitHub hides a private repository behind a 404.
-                if auth != f"Bearer {edge_token}":
-                    self.send_response(404)
-                    self.end_headers()
-                    self.wfile.write(b'{"message":"Not Found"}')
-                    return
-                if self.path.startswith("/repos/private/releases?"):
-                    self.send_response(200)
-                    self.send_header("ETag", etag)
-                    self.send_header("Content-Length", str(len(edge_json)))
-                    self.end_headers()
-                    self.wfile.write(edge_json)
                     return
 
             if self.path == "/repos/Dodothereal/KeyStats/releases/latest":
@@ -615,8 +595,12 @@ def main():
         run(full_check + ["--force"], env=full_env)
         corrected = json.loads((full_updates / "state.json").read_text())
         assert corrected["stagedSHA256"] == full_sha and not corrected.get("incompatiblePackage")
-        # A filename cannot opt a statistics-only installation into a full build.
-        expect_bg_reject("Unexpected Edge Controls", "includes Edge Controls")
+        # There is one public release. A build from source without the driver
+        # gains Edge Controls from it. The opposite was refused above.
+        gained = work / "gained-updates"
+        run([str(updater_bin), "--background-check", "--dashboard-open", "--force", "--app", str(installed_app)],
+            env=make_env({"KEYSTATS_UPDATE_DIR": str(gained)}))
+        assert json.loads((gained / "state.json").read_text())["stagedSHA256"] == full_sha
 
         # Both packages published together, with the opposite build first.
         # Switching builds in the same data directory must invalidate a cached choice.
@@ -640,63 +624,16 @@ def main():
         assert base_state["stagedSHA256"] == v120_sha and base_state["latestRelease"]["assetName"] == v120_zip.name
         print("PASS. Feature mismatch cache, same-version replacement, and signed package selection for both builds.")
 
-        # Builds with Edge Controls read a private list with the GitHub CLI's
-        # sign-in. Storage is another host and must never receive it.
-        store = MockGitHubState()
-        store.files["/blob.zip"] = full_zip.read_bytes()
-        store_server, store_port = start_mock_server(store)
-        try:
-            token = "gho_" + uuid.uuid4().hex
-            stub = work / "gh-stub"
-            stub.write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'auth token' ] || exit 2\necho {token}\n")
-            stub.chmod(0o755)
-            api = f"http://127.0.0.1:{port}/repos/private/releases"
-            with mock.lock:
-                mock.etag = '"etag-edge"'
-                mock.edge_token = token
-                mock.redirect_map["/repos/private/releases/assets/7"] = f"http://127.0.0.1:{store_port}/blob.zip"
-                mock.edge_json = json.dumps([
-                    {"tag_name": "v9.0.0", "html_url": "https://github.com/x", "draft": False, "prerelease": False, "assets": []},
-                    {"tag_name": "key-stats-v1.2.0", "html_url": "https://github.com/x", "draft": False, "prerelease": False,
-                     "assets": [{"name": full_zip.name, "size": full_zip.stat().st_size, "digest": "sha256:" + full_sha,
-                                 "url": f"{api}/assets/7", "browser_download_url": "https://github.com/x/y.zip"}]},
-                ]).encode()
-                mock.authorized.clear()
-            edge_updates = work / "edge-updates"
-            edge_env = make_env({"KEYSTATS_UPDATE_DIR": str(edge_updates), "KEYSTATS_UPDATE_GH": str(stub),
-                                 "KEYSTATS_UPDATE_API_URL": api + "?per_page=30"})
-            for key in ("GH_TOKEN", "GITHUB_TOKEN"):
-                edge_env.pop(key, None)
-            run(full_check + ["--force"], env=edge_env)
-            edge_state = json.loads((edge_updates / "state.json").read_text())
-            assert edge_state["stagedSHA256"] == full_sha and edge_state["latestRelease"]["version"] == "1.2.0", edge_state
-            with mock.lock, store.lock:
-                assert [a for _, a, _ in mock.authorized] == [f"Bearer {token}"] * 2, mock.authorized
-                assert mock.authorized[1][2] == "application/octet-stream", mock.authorized
-                assert store.authorized and all(a is None for _, a, _ in store.authorized), store.authorized
-            written = b"".join(p.read_bytes() for p in edge_updates.rglob("*") if p.is_file() and p.suffix in {".json", ".log"})
-            assert token.encode() not in written, "The sign-in was written to disk"
-            # An installation that just checked the old channel must ask the new
-            # one on its next scheduled check, without --force.
-            moved = work / "moved-updates"
-            moved.mkdir()
-            stale = {k: v for k, v in edge_state.items() if not k.startswith("staged") and k not in ("source", "latestRelease")}
-            stale.update(etag='"etag-edge"', lastCheckedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-            (moved / "state.json").write_text(json.dumps(stale))
-            run(full_check, env=dict(edge_env, KEYSTATS_UPDATE_DIR=str(moved)))
-            assert json.loads((moved / "state.json").read_text())["stagedSHA256"] == full_sha
-            # Without a sign-in, explain what is missing and keep the app.
-            for gh in ("", "/usr/bin/false"):
-                missing = run(full_check[:1] + ["--check", "--force"] + full_check[full_check.index("--app"):],
-                              env=dict(edge_env, KEYSTATS_UPDATE_GH=gh), check=False)
-                assert missing.returncode == 1 and "gh auth login" in missing.stderr, missing.stderr
-            stub.write_text("#!/bin/sh\necho gho_expired_but_well_formed\n")
-            expired = run(full_check[:1] + ["--check", "--force"] + full_check[full_check.index("--app"):], env=edge_env, check=False)
-            assert expired.returncode == 1 and "gh auth login" in expired.stderr, expired.stderr
-        finally:
-            store_server.shutdown()
-            store_server.server_close()
-        print("PASS. Private Edge Controls channel, tag filtering, redirect without sign-in and missing access.")
+        # An installation that just checked another address must ask this one
+        # on its next scheduled check, without --force.
+        moved = work / "moved-updates"
+        moved.mkdir()
+        stale = {k: v for k, v in full_state.items() if not k.startswith("staged") and k not in ("source", "latestRelease")}
+        stale["lastCheckedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (moved / "state.json").write_text(json.dumps(stale))
+        run(full_check, env=dict(full_env, KEYSTATS_UPDATE_DIR=str(moved)))
+        assert json.loads((moved / "state.json").read_text())["stagedSHA256"] == full_sha
+        print("PASS. A changed release address is checked at once.")
         print("PASS [2/9]. Integrity, redirect, signature, OS, symlink and bidirectional feature rejections.")
 
         # ------------------------------------------------------------------
@@ -1043,6 +980,34 @@ def main():
                     dev_id = parts[1]
                     break
 
+        release_keychain = Path.home() / "Library/Keychains/keystats-signing.keychain-db"
+        if not isolated and release_keychain.exists():
+            signing = run(["bash", "-c", "source Tools/signing.sh && unlock_release_signing && echo $KEY_STATS_SIGN_ID"],
+                          env=dict(os.environ, PWD=str(ROOT)), check=False)
+            release_id = signing.stdout.strip()
+            assert release_id, signing.stderr
+            keyed = ["--keychain", str(release_keychain)]
+            rel_app, rel_new = work / "Released/Key Stats.app", releases_dir / "v1.2.0-release/Key Stats.app"
+            make_variant_app(base_app, rel_app, version="1.0.0", bundle_id=test_bid, sign_id=release_id, sign_args=keyed)
+            make_variant_app(base_app, rel_new, version="1.2.0", bundle_id=test_bid, sign_id=release_id, sign_args=keyed)
+            rel_zip = releases_dir / "KeyStats-1.2.0-release-arm64.zip"
+            rel_sha = zip_app(rel_new, rel_zip)
+            for label, blob, digest, accepted in [("release", rel_zip, rel_sha, True), ("ad hoc", v120_zip, v120_sha, False)]:
+                updates = work / f"release-signing-{accepted}"
+                with mock.lock:
+                    mock.etag = f'"etag-release-{accepted}"'
+                    mock.files["/cdn/release.zip"] = blob.read_bytes()
+                    mock.release_json = build_release_payload(port, tag="v1.2.0", asset_name=v120_zip.name,
+                        asset_size=blob.stat().st_size, download_path="/cdn/release.zip", api_digest=digest)
+                result = run([str(rel_app / "Contents/Helpers/KeyStatsUpdater"), "--background-check", "--force",
+                              "--dashboard-open", "--app", str(rel_app)], env=make_env({"KEYSTATS_UPDATE_DIR": str(updates)}), check=False)
+                state = json.loads((updates / "state.json").read_text())
+                if accepted:
+                    assert state.get("signingCompatibility") == "compatible", (label, state, result.stderr)
+                else:
+                    assert result.returncode == 1 and "release certificate" in result.stderr and not state.get("stagedVersion"), (label, result)
+            print("PASS. Release certificate accepted, ad hoc replacement of a released app refused.")
+
         if dev_id:
             dev_dir = work / "DevSignedApps"
             dev_app = dev_dir / "Key Stats.app"
@@ -1193,17 +1158,12 @@ def main():
         assert r_live.returncode == 0 and any(
             k in r_live.stdout for k in ("NO_RELEASES", "UP_TO_DATE", "UPDATE_AVAILABLE")
         ), f"Live GitHub API check failed: rc={r_live.returncode} out={r_live.stdout} err={r_live.stderr}"
-        # The same check from a build with Edge Controls must ask the private
-        # channel, and say so when this Mac has no sign-in for it.
         live_edge = work / "LiveEdge/Key Stats.app"
         make_variant_app(base_app, live_edge, version="0.0.1", bundle_id=test_bid, edge_controls=True)
         edge_live = work / "live-edge"
         r_edge = run([str(base_app / "Contents/Helpers/KeyStatsUpdater"), "--check", "--force", "--app", str(live_edge)],
-                     env=dict(live_env, KEYSTATS_UPDATE_DIR=str(edge_live)), check=False)
-        edge_source = json.loads((edge_live / "state.json").read_text())["source"]
-        assert "/ply-edge/releases?" in edge_source, edge_source
-        assert ("UPDATE_AVAILABLE" in r_edge.stdout and "tag=key-stats-v" in r_edge.stdout) or "gh auth login" in r_edge.stderr, r_edge
-        print(f"PASS. Live Edge Controls channel ({(r_edge.stdout or r_edge.stderr).strip()[:80]}).")
+                     env=dict(live_env, KEYSTATS_UPDATE_DIR=str(edge_live)))
+        assert "UPDATE_AVAILABLE" in r_edge.stdout and "tag=v" in r_edge.stdout, r_edge.stdout
         print(f"PASS [9/9]. Live GitHub API check succeeded ({r_live.stdout.strip()}).")
         print("PASS. All 9 updater scenarios." if dev_id else "PASS. 8 updater scenarios, signing comparison skipped.")
 

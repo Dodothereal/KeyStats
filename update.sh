@@ -41,8 +41,11 @@ for bundle in "$app" "$src"; do
     [[ "$(plutil -extract CFBundleIdentifier raw "$bundle/Contents/Info.plist")" == app.devved.keystats ]]
     [[ -x "$bundle/Contents/MacOS/KeyStats" && "$(build_number "$bundle")" =~ ^[0-9]+$ ]]
 done
-if [[ "$(team "$app")" != "$(team "$src")" || "$(build_number "$app")" -gt "$(build_number "$src")" ]]; then
-    echo "The signing team differs or the selected build is older. Existing app preserved." >&2
+# A published release carries its own certificate instead of an Apple team.
+source Tools/signing.sh
+released() { codesign --verify -R="$release_requirement" "$1" 2>/dev/null; }
+if { ! released "$src" && { released "$app" || [[ "$(team "$app")" != "$(team "$src")" ]]; }; } || [[ "$(build_number "$app")" -gt "$(build_number "$src")" ]]; then
+    echo "The signature differs or the selected build is older. Existing app preserved." >&2
     exit 1
 fi
 if { [[ -n "$profile" ]] || has_edges "$app"; } && ! has_edges "$src"; then

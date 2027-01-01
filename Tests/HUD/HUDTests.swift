@@ -30,6 +30,7 @@ enum HUDTests {
         titles()
         contacts()
         field()
+        pointer()
         lifetime(reduced: false)
         lifetime(reduced: true)
         resources()
@@ -60,6 +61,43 @@ enum HUDTests {
             check(pane.panes.allSatisfy { CGRect(x: -0.001, y: -0.001, width: 1.002, height: 1.002).contains($0) }, pane.rawValue)
         }
         check(EdgeScene("Player unavailable") == .message, "fallback")
+    }
+
+    /// A virtual cursor that hardware keeps pushing, as a real finger does.
+    static func pointer() {
+        let input = InputController()
+        var cursor = CGPoint(x: 400, y: 300), moves = 0, releases = 0
+        input.hold.cursor = .init(location: { cursor }, move: { cursor = $0; moves += 1 }, release: { releases += 1 })
+        var config = Preferences()
+        input.update(config)
+        var time = now
+        func slide(_ x: Double, from: Double, to: Double, frames: Int = 40, _ each: (Int) -> Void = { _ in }) {
+            for i in 0...frames {
+                time += 0.01
+                cursor.y += 3
+                input.process(ContactFrame(time, TouchPoint(x, from + (to - from) * Double(i) / Double(frames))), device: 7)
+                each(i)
+            }
+            time += 0.01
+            input.process(ContactFrame(time, nil), device: 7)
+        }
+        var began = false
+        let start = CGPoint(x: 400, y: 303)
+        slide(0.02, from: 0.3, to: 0.8) { i in
+            if moves > 0 { began = true }
+            if began { check(cursor == start, "held on frame \(i)") }
+        }
+        check(began && cursor == start && releases == 1, "a slide leaves the cursor where the finger came down")
+        moves = 0
+        slide(0.5, from: 0.3, to: 0.8)
+        check(moves == 0 && cursor.y > 400, "ordinary movement is untouched")
+        let before = cursor
+        slide(0.02, from: 0.5, to: 0.505)
+        check(moves == 0 && cursor != before, "a touch that never becomes a slide is untouched")
+        config.holdPointer = false
+        input.update(config)
+        slide(0.02, from: 0.3, to: 0.8)
+        check(moves == 0, "the setting turns it off")
     }
 
     static func contacts() {
