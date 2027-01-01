@@ -225,9 +225,16 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func icon(active: Bool) -> NSImage {
         let size = NSSize(width: 13, height: 13)
-        guard let ctx = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 26,
-                                  space: nil, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue))
-        else { return NSImage(size: size) }
+        // The newer Core Graphics overlay accepts an alpha-only bitmap.
+        // Xcode 16 exposes only the initializer requiring a color space.
+        #if compiler(>=6.4) && !KEY_STATS_LEGACY_BITMAP
+        let bitmap = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 26,
+                               space: nil, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue))
+        #else
+        let bitmap = CGContext(data: nil, width: 26, height: 26, bitsPerComponent: 8, bytesPerRow: 104,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        #endif
+        guard let ctx = bitmap else { return NSImage(size: size) }
         ctx.scaleBy(x: 2, y: 2)
         ctx.translateBy(x: 0, y: 13)
         ctx.scaleBy(x: 1, y: -1)

@@ -32,6 +32,19 @@ The example week ending 1 January 2027 contains 4,828 gestures, including 2,727 
 
 [Usage.swift](../Tools/Usage.swift) reads the kernel’s per-process counters at both ends of a measurement interval. Process start time must match. CPU is expressed as a percentage of one core. Physical footprint, peak footprint and resident memory have different definitions. Package idle wakeups count transitions out of a package idle state. These checks do not measure battery life in hours.
 
+### Installed menu on the MacBook Pro
+
+The integrated build was compiled on an M2 Mac mini, signed with the same Apple Development identity as the existing app and verified on the MacBook before replacement. The keyboard input tap and built-in trackpad opened successfully. Existing keyboard rows, hourly pace and past sessions were checked against an online SQLite backup. The login agent was byte-identical after the update. A signed dashboard launch and exit left the original menu PID running alone.
+
+| Measurement | CPU, one core | Physical footprint at end | Peak footprint | RSS at end | Package idle wakeups |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 120 seconds with real input | 0.2997% | 13.27 MiB | 13.78 MiB | 63.84 MiB | 1 |
+| 300 seconds with no activity | 0.0012% | 13.16 MiB | 13.78 MiB | 63.84 MiB | 0 |
+
+One menu process ran throughout the idle sample. Neither database changed during that interval. Peak is the kernel’s running lifetime maximum for the measured process. Launch diagnostics were complete before the five-minute sample. The live installation recorded all four input categories, including primary and secondary clicks. The menu recognized the competing utility, remained on standby until it exited, and then enabled live controls.
+
+Accessibility had not been granted to the integrated application at verification time. Pointer hold, window movement, Dock actions and global system shortcuts were tested using isolated fixtures. A user grant in System Settings is needed for those operations.
+
 The [history benchmark](../Tools/PadBenchmark.swift) generated 697,803 gestures over 1,095 synthetic days. After packing rows and sharing the original array between views, the combined SQLite read, report and heat-field benchmark peaked at 27.0 MB of physical memory. The database occupied 18.9 MB. This is a standalone stress test of the data path. These figures do not represent the menu app or a limit on dashboard memory.
 
 ## Reproduce
