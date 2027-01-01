@@ -75,7 +75,7 @@ Key Stats shows a small trackpad while you adjust something from the edge of the
 
 The resident Swift process owns the menu, a listen-only input tap, one shared trackpad connection and two local writers. A single delayed save batches dirty keyboard and trackpad data. Repeated proximity-only frames are dropped before the main queue wakes. There is no dashboard renderer, browser runtime, live chart or replay timer in the closed-window path.
 
-Opening the dashboard starts a separate native helper. Keyboard and trackpad updates travel over anonymous pipes. Closing it releases the view hierarchy, bitmaps, subscriptions and session data. The optional update helper runs outside the recorder. It checks GitHub Releases every six hours and installs a newer version while the dashboard is closed. Turn off checking or installing in **Check for Updates…**.
+Opening the dashboard starts a separate native helper. Keyboard and trackpad updates travel over anonymous pipes. Closing it releases the view hierarchy, bitmaps, subscriptions and session data. The optional update helper runs outside the recorder. It checks GitHub Releases every hour and installs a newer version while the dashboard is closed. Turn off checking or installing in **Check for Updates…**.
 
 ## Data and privacy
 

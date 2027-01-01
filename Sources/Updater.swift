@@ -211,8 +211,8 @@ struct UpdateConfig: Codable, Equatable {
     var autoCheck: Bool = true
     var autoInstall: Bool = true
     var skippedVersion: String? = nil
-    // Just under the menu's six-hour timer, so its leeway never skips a check.
-    var checkIntervalSeconds: Double = 20_000
+    // Just under the menu's hourly timer, so its leeway never skips a check.
+    var checkIntervalSeconds: Double = 3_000
 }
 
 /// A verified archive with the wrong feature set. This is separate from
@@ -1080,7 +1080,9 @@ final class UpdaterEngine {
         state.selectedForEdgeControls = includesEdgeControls
         state.source = apiURL.absoluteString
 
-        if !force, let last = state.lastCheckedAt, Date().timeIntervalSince(last) < config.checkIntervalSeconds {
+        // Saved preferences may still hold an older, longer default.
+        let wait = min(config.checkIntervalSeconds, UpdateConfig().checkIntervalSeconds)
+        if !force, let last = state.lastCheckedAt, Date().timeIntervalSince(last) < wait {
             if let avail = state.availableRelease(
                 currentVersion: currentVersion, includeSkipped: force, skippedVersion: config.skippedVersion) {
                 return .updateAvailable(avail)

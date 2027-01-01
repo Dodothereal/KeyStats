@@ -34,15 +34,15 @@ final class UpdateSheetViewController: NSViewController {
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private let progressBar = NSProgressIndicator()
     private let notesHeaderLabel = NSTextField(labelWithString: "Release notes")
-    private let githubButton = NSButton(title: "View on GitHub", target: nil, action: nil)
+    private let githubButton = HandButton(title: "View on GitHub", target: nil, action: nil)
     private let notesScroll = NSScrollView()
     private let notesTextView = NSTextView()
-    private let autoCheckBox = NSButton(checkboxWithTitle: "Automatically check for updates", target: nil, action: nil)
-    private let autoInstallBox = NSButton(checkboxWithTitle: "Automatically install updates in background", target: nil, action: nil)
-    private let checkButton = NSButton(title: "Check Now", target: nil, action: nil)
-    private let skipButton = NSButton(title: "Skip Version", target: nil, action: nil)
-    private let primaryButton = NSButton(title: "Install & Relaunch", target: nil, action: nil)
-    private let doneButton = NSButton(title: "Done", target: nil, action: nil)
+    private let autoCheckBox = HandButton(checkboxWithTitle: "Automatically check for updates", target: nil, action: nil)
+    private let autoInstallBox = HandButton(checkboxWithTitle: "Automatically install updates in background", target: nil, action: nil)
+    private let checkButton = HandButton(title: "Check Now", target: nil, action: nil)
+    private let skipButton = HandButton(title: "Skip Version", target: nil, action: nil)
+    private let primaryButton = HandButton(title: "Install & Relaunch", target: nil, action: nil)
+    private let doneButton = HandButton(title: "Done", target: nil, action: nil)
 
     init(
         engine: UpdaterEngine? = nil,

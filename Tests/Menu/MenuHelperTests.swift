@@ -209,7 +209,7 @@ func updateTests() throws {
     }
     let normal = MenuUpdates.Schedule(initial: nil, interval: nil)
     let invalid = MenuUpdates.Schedule(initial: "-1", interval: "604801")
-    expect(normal.initial == 60 && normal.interval == 21_600)
+    expect(normal.initial == 60 && normal.interval == 3_600)
     expect(invalid.initial == normal.initial && invalid.interval == normal.interval)
 
     let files = FileManager.default

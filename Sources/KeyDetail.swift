@@ -129,8 +129,10 @@ final class KeyDetailNSView: NSView {
     }
 }
 
-private final class SwitchReplayButton: NSView {
-    var isEnabled = true
+private final class SwitchReplayButton: NSView, HandCursor {
+    var handAreas: [CGRect] { isEnabled ? [bounds] : [] }
+    override func resetCursorRects() { addHandAreas() }
+    var isEnabled = true { didSet { if isEnabled != oldValue { refreshHand() } } }
     var onClick: (() -> Void)?
     private var pressed = false
 
@@ -221,7 +223,9 @@ private final class KeyDetailFactsView: MonochromeLayerView {
     }
 }
 
-private final class TopShortcutRowButton: MonochromeLayerView {
+private final class TopShortcutRowButton: MonochromeLayerView, HandCursor {
+    var handAreas: [CGRect] { [bounds] }
+    override func resetCursorRects() { addHandAreas() }
     var onClick: (() -> Void)?
     private var name = ""
     private var shortName = ""

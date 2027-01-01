@@ -57,7 +57,9 @@ final class ActivityPeakReadoutNSView: MonochromeLayerView {
     }
 }
 
-final class ActivityNSView: MonochromeLayerView {
+final class ActivityNSView: MonochromeLayerView, HandCursor {
+    var handAreas: [CGRect] { onBrush == nil ? [] : [plotBounds] }
+    override func resetCursorRects() { addHandAreas() }
     var onHover: ((Int?) -> Void)?
     var onBrush: ((ClosedRange<Int>?) -> Void)?
 
@@ -759,7 +761,9 @@ final class FingerOutlines {
 
 /// Complete Hand Balance pane (Left %, 10-finger contours, Right %, hover caption, split bar)
 /// rendered in a single grayscale layer subscribed to LiveFeed.
-final class HandBalanceNSView: MonochromeLayerView {
+final class HandBalanceNSView: MonochromeLayerView, HandCursor {
+    var handAreas: [CGRect] { onFilter == nil ? [] : [bounds] }
+    override func resetCursorRects() { addHandAreas() }
     var onFilter: ((String) -> Void)?
 
     private weak var feed: LiveFeed?
@@ -1145,7 +1149,9 @@ final class HandBalanceNSView: MonochromeLayerView {
     }
 }
 
-final class BreakdownBarsNSView: ReadoutCanvas {
+final class BreakdownBarsNSView: ReadoutCanvas, HandCursor {
+    var handAreas: [CGRect] { onFilter == nil ? [] : [bounds] }
+    override func resetCursorRects() { addHandAreas() }
     var onFilter: ((String) -> Void)?
 
     private weak var feed: LiveFeed?

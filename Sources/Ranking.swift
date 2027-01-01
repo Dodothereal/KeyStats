@@ -3,7 +3,9 @@ import CoreGraphics
 import QuartzCore
 
 /// Draw only the rows intersecting the viewport.
-final class RankingListNSView: ReadoutCanvas {
+final class RankingListNSView: ReadoutCanvas, HandCursor {
+    var handAreas: [CGRect] { onSelect == nil ? [] : [bounds] }
+    override func resetCursorRects() { addHandAreas() }
     var onHover: ((Int?) -> Void)?
     var onSelect: ((Int) -> Void)?
     var onEmptyChanged: ((Bool) -> Void)?

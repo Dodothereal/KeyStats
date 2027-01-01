@@ -17,7 +17,7 @@ final class MenuUpdates {
                 return range.contains(parsed) ? parsed : fallback
             }
             self.initial = seconds(initial, range: 0...86_400, fallback: 60)
-            self.interval = seconds(interval, range: 1...604_800, fallback: 6 * 3600)
+            self.interval = seconds(interval, range: 1...604_800, fallback: 3600)
         }
     }
 
@@ -102,6 +102,16 @@ final class MenuUpdates {
         schedule(Schedule(initial: Self.environment("KEYSTATS_UPDATE_INITIAL_DELAY"),
                           interval: Self.environment("KEYSTATS_UPDATE_POLL_INTERVAL")))
         #endif
+    }
+
+    /// An open dashboard postpones an update. Install it once the window has
+    /// been closed for a moment instead of at the next hourly check.
+    func resumePostponed() {
+        guard timer != nil, availableVersion() != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.timer != nil, !self.dashboardOpen() else { return }
+            self.run()
+        }
     }
 
     func schedule(_ delay: Schedule) {

@@ -42,8 +42,8 @@ final class PracticeViewController: NSViewController {
     private let accLabel = NSTextField(labelWithString: "")
     private let promptView = PracticePromptView()
     private let noteLabel = NSTextField(labelWithString: "")
-    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-    private let retryButton = NSButton(title: "Try again", target: nil, action: nil)
+    private let cancelButton = HandButton(title: "Cancel", target: nil, action: nil)
+    private let retryButton = HandButton(title: "Try again", target: nil, action: nil)
 
     init(seconds: Int, windowID: ObjectIdentifier, onDismiss: @escaping () -> Void) {
         self.seconds = seconds

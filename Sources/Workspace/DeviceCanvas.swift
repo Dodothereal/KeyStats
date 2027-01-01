@@ -300,7 +300,7 @@ final class DeviceCanvas: DashboardSurface {
     }
 
     override func resetCursorRects() {
-        if !geometry.glass.isEmpty { addCursorRect(geometry.glass, cursor: isControl ? .pointingHand : .crosshair) }
+        if !geometry.glass.isEmpty { addCursorRect(geometry.glass, cursor: .pointingHand) }
     }
 
     private func location(_ event: NSEvent, bounded: Bool = false) -> CGPoint? {

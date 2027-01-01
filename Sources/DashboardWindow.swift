@@ -30,7 +30,9 @@ private final class SolidView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-final class PlyClickButton: NSView {
+final class PlyClickButton: NSView, HandCursor {
+    var handAreas: [CGRect] { onClick != nil && isEnabled ? [bounds] : [] }
+    override func resetCursorRects() { addHandAreas() }
     var title: String = "" { didSet { if title != oldValue { markRender() } } }
     var glyph: PlyIcons.Glyph? { didSet { if glyph != oldValue { markRender() } } }
     var trailingGlyph: PlyIcons.Glyph? { didSet { if trailingGlyph != oldValue { markRender() } } }
@@ -58,9 +60,10 @@ final class PlyClickButton: NSView {
             guard isEnabled != oldValue else { return }
             if !isEnabled { resetInteraction() }
             markRender()
+            refreshHand()
         }
     }
-    var onClick: (() -> Void)?
+    var onClick: (() -> Void)? { didSet { if (onClick == nil) != (oldValue == nil) { refreshHand() } } }
 
     private let face = CALayer()
     private var hovered = false { didSet { if hovered != oldValue { markRender(fade: true) } } }
@@ -2729,7 +2732,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 
         let btnY = y + 8
         if needAccess {
-            let en = NSButton(title: "Enable tracking", target: nil, action: nil)
+            let en = HandButton(title: "Enable tracking", target: nil, action: nil)
             en.bezelStyle = .rounded
             let box = MenuActionBox { [weak self] in self?.tracker.enable() }
             en.target = box
@@ -2738,7 +2741,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
             en.frame = CGRect(x: 26, y: btnY, width: 132, height: 30)
             v.addSubview(en)
         }
-        let done = NSButton(title: "Done", target: nil, action: nil)
+        let done = HandButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
         let dbox = MenuActionBox(dismiss)
@@ -2819,7 +2822,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         title.frame = CGRect(x: 26, y: 24, width: 300, height: 24)
         v.addSubview(title)
 
-        let done = NSButton(title: "Done", target: nil, action: nil)
+        let done = HandButton(title: "Done", target: nil, action: nil)
         done.bezelStyle = .rounded
         done.keyEquivalent = "\r"
         let dbox = MenuActionBox(dismiss)
@@ -2926,7 +2929,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
 final class DateRangePopoverVC: NSViewController {
     private let fromPicker = NSDatePicker()
     private let toPicker = NSDatePicker()
-    private let applyBtn = NSButton(title: "Apply", target: nil, action: nil)
+    private let applyBtn = HandButton(title: "Apply", target: nil, action: nil)
     private let onApply: (Date, Date) -> Void
 
     init(from: Date, to: Date, onApply: @escaping (Date, Date) -> Void) {

@@ -89,6 +89,7 @@ private struct EdgeButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.63 : 1)
             .scaleEffect(configuration.isPressed && !reduce ? 0.975 : 1)
             .animation(reduce ? nil : .easeOut(duration: 0.115), value: configuration.isPressed)
+            .handCursor()
     }
 }
 
@@ -149,6 +150,7 @@ private struct EdgeSlider: View {
                 .animation(reduce ? nil : .easeOut(duration: 0.12), value: active || hover)
                 .contentShape(Rectangle())
                 .onHover { hover = $0 }
+                .handCursor()
                 .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                     active = true
                     let fraction = unit((drag.location.x - 7) / width)
@@ -370,7 +372,7 @@ struct EdgeInspector: View {
                         }
                     } label: {
                         Image(systemName: "chevron.down").frame(width: 34, height: 33)
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).handCursor().fixedSize()
                         .accessibilityLabel("Assign " + label.lowercased())
                 }
                 .frame(height: 64)
@@ -394,7 +396,7 @@ struct EdgeInspector: View {
                 }
                 .padding(.horizontal, 12).frame(height: 39)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.plyTone(34)))
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).handCursor()
             note("Double-tap a corner to use its action. A normal click still works anywhere on the glass.")
             if !model.trusted { permission }
         }

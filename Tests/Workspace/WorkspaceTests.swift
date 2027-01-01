@@ -107,6 +107,16 @@ enum WorkspaceTests {
         let demo = PadDemo.rows(from: Clock.day - 6, through: Clock.day)
         count(demo.count)
         settle()
+        // Everything that answers a click shows the hand, and plain labels don't.
+        func hands(_ place: String) {
+            let views = descendants(root).filter { !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
+            for case let button as PlyClickButton in views {
+                check(button.handAreas.isEmpty == (button.onClick == nil || !button.isEnabled), "Hand on \(button.title) in \(place)")
+            }
+            check(views.contains { ($0 as? HandCursor)?.handAreas.isEmpty == false }, "Hands in \(place)")
+        }
+        hands("overview")
+        check(glass.keyboard.handAreas.first.map { $0.width > 100 && $0.height > 50 } == true, "Hand on the keys")
         check(ws.combined && !glass.keyboard.isHidden && glass.geometry.combined, "One chassis")
         check(glass.geometry.keyboard.maxY < glass.geometry.pad.minY, "Keyboard is clear of the glass")
         check(glass.keyboard.layer?.contents != nil, "Combined keyboard has a live bitmap")

@@ -75,8 +75,8 @@ private struct AccessWelcome: View {
                     .font(Font(PlyArt.nsFont(size: 14, axis: 565)))
                     .foregroundStyle(.black).frame(width: 252, height: 36)
                     .background(.white, in: RoundedRectangle(cornerRadius: 9))
-            }.buttonStyle(.plain).keyboardShortcut(.defaultAction)
-            Button("Not now", action: later).buttonStyle(.plain).keyboardShortcut(.cancelAction)
+            }.buttonStyle(.plain).handCursor().keyboardShortcut(.defaultAction)
+            Button("Not now", action: later).buttonStyle(.plain).handCursor().keyboardShortcut(.cancelAction)
                 .foregroundStyle(.white.opacity(0.72)).padding(.top, 13)
         }
         .font(Font(PlyArt.nsFont(size: 13.5, axis: 440)))

@@ -22,7 +22,12 @@ final class WorkspaceReading: ReadoutCanvas {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-final class WorkspaceTotals: DashboardSurface {
+final class WorkspaceTotals: DashboardSurface, HandCursor {
+    var handAreas: [CGRect] {
+        guard onMetric != nil else { return [] }
+        return numbers.indices.flatMap { i in ([numbers[i], trends[i]] as [NSView]).filter { !$0.isHidden }.map(\.frame) }
+    }
+    override func resetCursorRects() { addHandAreas() }
     private let labels = (0..<3).map { _ in PlyClickButton.label("", gray: 185) }
     private let numbers = (0..<3).map { _ in WorkspaceReading() }
     private let trends = (0..<3).map { _ in OverviewTrend(frame: .zero) }

@@ -37,7 +37,9 @@ codesign --verify --deep --strict -R="$release_requirement" "$dist/verify/Key St
 echo "Packaged in $dist"
 [[ "${1:-}" != --check ]] || exit 0
 
-[[ -z "$(git status --porcelain)" && "$(git branch --show-current)" == main ]] || fail "Publish from a clean main branch."
+# Unrelated untracked folders are fine. Anything that could be built is not.
+changes="$(git status --porcelain --untracked-files=no; git ls-files --others --exclude-standard -- Sources Resources Tools Tests docs)"
+[[ -z "$changes" && "$(git branch --show-current)" == main ]] || fail "Publish from a clean main branch."
 git fetch -q origin main
 commit="$(git rev-parse HEAD)"
 [[ "$commit" == "$(git rev-parse origin/main)" ]] || fail "Push main before publishing."

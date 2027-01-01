@@ -483,7 +483,11 @@ private enum KeyboardGradients {
     static let sensorEdgeBase: [Double] = [163.0, 55, 1, 0, 56, 128]
 }
 
-final class KeyboardNSView: MonochromeLayerView {
+final class KeyboardNSView: MonochromeLayerView, HandCursor {
+    var handAreas: [CGRect] {
+        onChoose == nil ? [] : [boardFrame(presentation: false).offsetBy(dx: -frame.minX, dy: -frame.minY)]
+    }
+    override func resetCursorRects() { addHandAreas() }
     var onHover: ((Int?) -> Void)?
     var onChoose: ((Int) -> Void)?
 

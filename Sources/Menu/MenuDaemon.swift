@@ -222,6 +222,7 @@ final class MenuDaemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         companion.dashboardChanged(open: false)
         flush()
         updates.start() // Apply a changed auto-check preference without polling.
+        if !dashboard.reopenOnExit { updates.resumePostponed() }
         malloc_zone_pressure_relief(nil, 0)
         if dashboard.reopenOnExit { openDashboard() }
     }
