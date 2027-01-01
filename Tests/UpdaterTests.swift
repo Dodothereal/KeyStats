@@ -58,20 +58,21 @@ private func runningPIDTests(in directory: URL) throws {
     let subpath = "Contents/MacOS/KeyStats"
     let executable = app.appendingPathComponent(subpath)
     try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
-    // macOS may kill a relocated platform binary before it reaches main.
-    let signed = try UpdaterTools.run("/usr/bin/codesign",
-        arguments: ["--force", "--timestamp=none", "--sign", "-", executable.path])
-    precondition(signed.status == 0, signed.stderr)
+    let testBinary = URL(fileURLWithPath: CommandLine.arguments[0])
+    try FileManager.default.copyItem(at: testBinary, to: executable)
     let child = Process()
     child.executableURL = executable
-    child.arguments = ["60"]
+    child.arguments = ["--pid-fixture"]
+    let ready = Pipe(), finish = Pipe()
+    child.standardOutput = ready
+    child.standardInput = finish
     try child.run()
     defer {
-        if child.isRunning { child.terminate() }
+        finish.fileHandleForWriting.closeFile()
         child.waitUntilExit()
     }
     let pid = child.processIdentifier
+    precondition(ready.fileHandleForReading.readData(ofLength: 1) == Data([1]), "PID test helper did not start")
     let real = try UpdaterTools.runningPIDs(insideApp: app)
     precondition(real == [pid])
     let wrong = try UpdaterTools.runningPIDs(insideApp: app, executableSubpath: "Contents/Helpers/Other")

@@ -2,6 +2,14 @@ import Foundation
 
 @main enum Tests {
     static func main() throws {
+        setbuf(stdout, nil)
+        if CommandLine.arguments.dropFirst().first == "--pid-fixture" {
+            // Complete exec and signal readiness before the parent scans
+            // processes. Do not copy or re-sign a macOS platform executable.
+            FileHandle.standardOutput.write(Data([1]))
+            _ = FileHandle.standardInput.readData(ofLength: 1)
+            return
+        }
         precondition(settle(-1) == 0 && settle(1.5) == 1)
         precondition(settle(0.25) == 0.26171875 && settle(0.5) == 0.6875 && settle(0.75) == 0.94921875)
         for t in 0..<520 { precondition(settle(Double(t) / 520) <= settle(Double(t+1) / 520)) }
