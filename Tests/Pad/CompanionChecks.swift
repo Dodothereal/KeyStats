@@ -213,6 +213,7 @@ enum CompanionChecks {
     #if KEY_STATS_EDGES
     @MainActor static func engineChecks() throws {
         let driver = EdgeRuntime(testOptions: EdgeOptions())
+        precondition(driver.state.options.width == 4 && driver.state.options.preferences.edgeWidth == 0.04)
         defer { driver.stop() }
         driver.perform(.showControls)
         for raw in 128...227 {
@@ -228,6 +229,7 @@ enum CompanionChecks {
         precondition(migrated[.modifier] && !migrated[.seek])
         precondition(!EdgeMigration.fromBrink(Data("invalid".utf8))[.enabled])
         driver.perform(.resetControls)
+        precondition(driver.state.options.width == 4)
         driver.perform(.practice)
         driver.practice(.level(.volume, steps: 2, fine: false))
         precondition(driver.state.volume == 0.5625)

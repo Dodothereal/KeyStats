@@ -23,6 +23,12 @@ For an existing installation, use `./update.sh`. The app lives in `~/Application
 
 On first use, choose **Enable tracking** and allow Key Stats under **System Settings → Privacy & Security → Input Monitoring**. Reopen the app if macOS asks. The menu process owns the permission. Select **Sample data** to explore the interface independently of your history.
 
+## MacBook overview
+
+The opening screen shows key presses, clicks and swipes across the same timeline. Select a key or zone for details, then use **Overview** to go back. Choose **Settings** or press **⌘,** for tracking and display preferences. The integrated version puts four edge switches directly beside the MacBook. **Customize** edits the assignments in place. The default width is 4%.
+
+If Accessibility is missing, choose **Allow Accessibility** in the opening sheet and enable Key Stats in System Settings. The dashboard rechecks the grant automatically. **Not now** leaves statistics and basic level controls available.
+
 ## Moving from Brink or Ply Edge
 
 1. Install the integrated build. It keeps existing Key Stats history and reads saved edge preferences once. It uses Key Stats settings first, then Ply Edge, then supported Brink settings. The original files stay in place.
@@ -39,12 +45,12 @@ The [gesture guide](docs/Trackpad.md#edge-controls) covers playback, external di
 | ⌘1 | MacBook | Select a key or a spot on the glass to change the sidebar. Keyboard and trackpad totals always use the same period. |
 | ⌘2 | Keyboard | Switch between Heatmap, Relief and Shortcuts. Inspect hold times, repeat counts, keyboard layouts and finger estimates. |
 | ⌘3 | Trackpad | Explore click clusters, swipe paths, time of day, touch balance and direction. Switch between MacBook and Magic Trackpad. |
-| ⌘4 | Edge Controls | Edit the four strips, assign corner double taps, adjust sensitivity and try the practice surface. Requires the integrated build. |
+| ⌘4 | Edge Controls | Edit the four strips, assign corner double taps and adjust sensitivity. Choose Practice for the full editor. Requires the integrated build. |
 | ⌘I | Statistics | Inspect daily activity, comparisons, pace, streaks and keyboard records. |
 | ⌘W | Close dashboard | Release the dashboard process and leave the menu app running. |
 | ⌘Q | Quit | Flush both stores and quit until the next login or launch. |
 
-The title menu and left rail switch views. **Start session** creates a temporary joint recording. Pause and resume both devices together, then choose **End** to inspect the result. Regular history continues according to the separate tracking preference. Export any session you want to keep before closing the dashboard.
+Use the labeled links on the overview or the left rail on detail screens to switch views. **Start session** creates a temporary joint recording. Pause and resume both devices together, then choose **End** to inspect the result. Regular history continues according to the separate tracking preference. Export any session you want to keep before closing the dashboard.
 
 | Trackpad heatmap | Swipe direction |
 | --- | --- |

@@ -936,7 +936,7 @@ enum PlyArt {
 enum PlyIcons {
     enum Glyph: String {
         case keyboard, chartBar, command, timer, repeatIcon, clock, grid3x3, hand, textCursor, info
-        case laptop, trackpad, magicPad, edges, adjust, padClick, padSwipe, zones, stop
+        case laptop, trackpad, magicPad, edges, adjust, padClick, padSwipe, zones, stop, settings
         case chevronDown, chevronUp, chevronLeft, chevronRight
         case exportArrow, importArrow, pause, play, lockOpen, xmark, xmarkCircle
         case number, numpad, expand, collapse, heatGrid, reliefLayers, search, statsXAxis, updateArrow
@@ -1017,6 +1017,20 @@ enum PlyIcons {
             ctx.move(to: pt(6.3, 4.9)); ctx.addLine(to: pt(9.7, 4.9))
             ctx.move(to: pt(12.65, 6.2)); ctx.addLine(to: pt(12.65, 9.8))
             ctx.move(to: pt(6.3, 11.1)); ctx.addLine(to: pt(9.7, 11.1))
+            ctx.strokePath()
+        case .settings:
+            // A rounded eight-tooth outline, on the same grid as the device icons.
+            ctx.setLineWidth(1.16 * u)
+            for i in 0..<8 {
+                let center = CGFloat(i) * .pi / 4
+                for (offset, radius): (CGFloat, CGFloat) in [(-0.39, 5.38), (-0.24, 5.44),
+                        (-0.135, 6.96), (0.135, 6.96), (0.24, 5.44)] {
+                    let p = pt(8 + cos(center + offset) * radius, 8 + sin(center + offset) * radius)
+                    if ctx.isPathEmpty { ctx.move(to: p) } else { ctx.addLine(to: p) }
+                }
+            }
+            ctx.closePath()
+            ctx.addEllipse(in: CGRect(x: ox + 5.6 * u, y: oy + 5.6 * u, width: 4.8 * u, height: 4.8 * u))
             ctx.strokePath()
         case .adjust:
             for (x, y): (CGFloat, CGFloat) in [(6, 4.7), (10, 11.3)] {

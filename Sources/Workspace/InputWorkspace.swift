@@ -53,6 +53,7 @@ final class InputWorkspace: DashboardSurface {
     var onShortcut: ((Int) -> Void)?
     var onChange: (() -> Void)?
     var onUpdates: (() -> Void)?
+    var onOverviewTool: ((OverviewAction, NSView) -> Void)?
     var send: (UInt8) -> Void = { Channel.shared.sendByte($0) }
     var edgeBuild: Bool {
         library.snapshot.controls != nil ||
@@ -94,11 +95,13 @@ final class InputWorkspace: DashboardSurface {
     }
     private var displayedDevice: PadDevice { combined ? .macBook : device }
     private let totals = WorkspaceTotals()
+    private var activity = OverviewActivity()
     private let chooseMode = WorkspaceSegments([("Heatmap", .heatGrid), ("Clicks", .padClick), ("Swipes", .padSwipe)])
     private let chooseModel = WorkspaceSegments([("MacBook", .laptop), ("Magic Trackpad", .magicPad)], compact: true)
     private let modelScale = PadScale()
-    private let keyboardLink = PlyClickButton.action("Keyboard", .keyboard)
-    private let trackpadLink = PlyClickButton.action("Trackpad", .trackpad)
+    private let statisticsLink = PlyClickButton.action("Statistics", .chartBar)
+    private let shortcutsLink = PlyClickButton.action("Shortcuts", .command)
+    private let typingLink = PlyClickButton.action("Typing tests", .textCursor)
     private let tune = PlyClickButton.tool(.adjust, "Trackpad display options", size: 17)
     private let play = PlyClickButton.tool(.play, "Replay gestures")
     private let zones = PlyClickButton.tool(.zones, "Show zones", size: 17)
@@ -111,10 +114,10 @@ final class InputWorkspace: DashboardSurface {
     private let chartClear = PlyClickButton.action("", .xmark)
     private let chartPeak = ActivityPeakReadoutNSView()
     private let chart = ActivityNSView()
-    private let sideTop = DashboardSurface(21)
-    private let sideLine = DashboardSurface(41)
-    private let pair = WorkspaceSegments([("Keyboard", .keyboard), ("Trackpad", .trackpad)],
-                                         uniform: true, background: 17, selected: 42)
+    private(set) var overview: OverviewSidebar?
+    private var overviewSection: OverviewSection { overview?.section ?? .summary }
+    private let edgeLight = OverviewGlass()
+    private var showingEdgeFeedback = false
     private let padPanel = PadSidebar()
     private let keyPanel = BookKeySidebar()
     private var controls: EdgeWorkspace?
@@ -131,11 +134,10 @@ final class InputWorkspace: DashboardSurface {
         self.library = library
         super.init(17)
         layer?.masksToBounds = true
-        install(totals, chooseMode, canvas, chooseModel, modelScale, keyboardLink, trackpadLink,
+        install(totals, chooseMode, canvas, chooseModel, modelScale, statisticsLink, shortcutsLink, typingLink,
                 tune, play, zones, expand, number, filter, divider, chartName, chartPeak, chartClear, chart,
-                sideTop, padPanel, keyPanel)
+                padPanel, keyPanel)
         chartChips.forEach { addSubview($0) }
-        sideTop.install(sideLine, pair)
         filter.fontSize = 12
         filter.iconSize = 12
         filter.setAccessibilityLabel("Clear selection")
@@ -152,7 +154,11 @@ final class InputWorkspace: DashboardSurface {
         canvas.keyboard.onHover = { [weak self] in self?.hoverKey($0) }
         canvas.keyboard.onChoose = { [weak self] in self?.chooseKey($0) }
         canvas.onGlassFocus = { [weak self] in self?.focusKeys(false) }
-        canvas.onHoverZone = { [weak self] zone in self?.padPanel.highlight(zone: zone) }
+        canvas.onHoverZone = { [weak self] zone in
+            guard let self else { return }
+            if self.combined, self.overviewSection == .summary { self.overview?.values.probe = zone }
+            else { self.padPanel.highlight(zone: zone) }
+        }
         canvas.onChoose = { [weak self] in self?.select($0) }
         canvas.onPlay = { [weak self] value in
             self?.play.glyph = value ? .stop : .play
@@ -165,9 +171,11 @@ final class InputWorkspace: DashboardSurface {
         keyPanel.onSelect = { [weak self] in self?.chooseKey($0) }
         keyPanel.onHover = { [weak self] in self?.hoverKey($0) }
         keyPanel.onShortcut = { [weak self] in self?.onShortcut?($0) }
-        pair.choose = { [weak self] in self?.focusKeys($0 == 0) }
-        keyboardLink.onClick = { [weak self] in self?.onNavigate?(.keyboard) }
-        trackpadLink.onClick = { [weak self] in self?.onNavigate?(.trackpad) }
+        for (link, tool) in [(statisticsLink, OverviewAction.statistics), (shortcutsLink, .shortcuts), (typingLink, .typing)] {
+            link.onClick = { [weak self, weak link] in
+                if let link { self?.onOverviewTool?(tool, link) }
+            }
+        }
         totals.onMetric = { [weak self] index in self?.chooseMetric(index) }
         totals.onClear = { [weak self] in self?.select(nil) }
         filter.onClick = { [weak self] in self?.clearSelection() }
@@ -193,6 +201,7 @@ final class InputWorkspace: DashboardSurface {
         guard destination != .keyboard else { return }
         let old = page
         let wasActive = active
+        if old == .macBook && destination != old { leaveOverview() }
         active = true
         if old != destination { stopTransientWork() }
         page = destination
@@ -215,6 +224,7 @@ final class InputWorkspace: DashboardSurface {
         let editing = page == .controls
         if old == .controls && !editing { closeControls() }
         for view in subviews { view.isHidden = editing }
+        overview?.isHidden = !combined
         if editing {
             if library.sessionActive { pause(true) }
             send(PadCommand.unsubscribe.rawValue)
@@ -230,6 +240,7 @@ final class InputWorkspace: DashboardSurface {
             send(PadCommand.showControls.rawValue)
             refreshBar()
         } else {
+            if combined { prepareOverview() }
             if combined && source == .imported { source = .mine; days = 1; last = nil }
             let legend = Legend(rawValue: UserDefaults.standard.string(forKey: "legend") ?? "") ?? .system
             board = Board.cached(legend)
@@ -238,7 +249,9 @@ final class InputWorkspace: DashboardSurface {
             arrange(animated: wasActive && animated && old != .controls)
             initial = false
         }
-        if animated && (editing || old == .controls || !wasActive) { WorkspaceMotion.arrive(self) }
+        if animated && (editing || old == .controls || !wasActive) {
+            if combined { animateOpening() } else { WorkspaceMotion.arrive(self) }
+        }
         onChange?()
     }
 
@@ -262,6 +275,7 @@ final class InputWorkspace: DashboardSurface {
 
     func hide(closing: Bool = false) {
         guard active else { return }
+        if combined { leaveOverview() }
         if library.sessionActive { pause(true) }
         active = false
         stopTransientWork()
@@ -286,6 +300,7 @@ final class InputWorkspace: DashboardSurface {
         guard active else { return }
         if value {
             if library.sessionActive { pause(true) }
+            if combined { endEdgeFeedback(); edgeLight.hide() }
             stopTransientWork()
             if page == .controls { controls?.suspend(); send(PadCommand.hideControls.rawValue) }
             send(PadCommand.unsubscribe.rawValue)
@@ -293,6 +308,7 @@ final class InputWorkspace: DashboardSurface {
             send(PadCommand.showControls.rawValue)
         } else {
             send(PadCommand.subscribe.rawValue)
+            if combined && overviewSection == .edges { beginEdgeFeedback(); syncEdgePreview() }
             reload(animated: false)
         }
     }
@@ -308,6 +324,14 @@ final class InputWorkspace: DashboardSurface {
             if old.controls?.options[.enabled] != state.controls?.options[.enabled] ||
                 state.device != old.device { refreshBar() }
             return
+        }
+        if combined && (old.controls != state.controls || state.device != old.device || state.connected != old.connected) {
+            if old.controls?.options != state.controls?.options || old.controls?.standby != state.controls?.standby ||
+                old.controls?.trusted != state.controls?.trusted || old.controls?.conflicts != state.controls?.conflicts ||
+                old.connected != state.connected || old.device != state.device {
+                syncOverview()
+            }
+            if overviewSection == .edges { syncEdgePreview() }
         }
         if state.generation != old.generation {
             if source == .session { source = .mine; days = 1; last = nil }
@@ -380,6 +404,7 @@ final class InputWorkspace: DashboardSurface {
                           graph: .activity, key: nil, brush: nil)
         next.revision = keyRevision
         feed.pushReport(next, liveTick: live)
+        activity.keyboard(next.byHour, start: start, end: end)
         if !live || initial { configureKeyboard() }
         if keysVisible && !expanded { syncKeyPanel() }
         updateTotals()
@@ -409,6 +434,10 @@ final class InputWorkspace: DashboardSurface {
     private func recalculate(animated: Bool, refreshField: Bool = true) {
         pad = PadReport(rows: loadedRows, start: start, end: end, mode: mode, graph: graph,
                         selection: selectedRegion, brush: brush, compare: days > 0 && source != .session)
+        if combined {
+            if refreshField { activity.glass(pad.mapRows, start: start, end: end) }
+            if let overview, overview.values.zones != pad.map.zones { overview.values.zones = pad.map.zones }
+        }
         canvas.selection = selectedRegion
         if refreshField {
             compute.submit(pad.mapRows, device: displayedDevice, mode: mode) { [weak self] field in
@@ -425,6 +454,7 @@ final class InputWorkspace: DashboardSurface {
     }
 
     private func updateTotals() {
+        if combined { totals.updateHistory(activity) }
         totals.update(combined: combined, report: pad, keyCount: feed.currentReport.total.presses,
                       mode: mode, selection: selectedRegion)
     }
@@ -453,10 +483,20 @@ final class InputWorkspace: DashboardSurface {
                       paused: tracker.paused, canExport: hasLoaded && !library.finishing && errorText == nil && library.snapshot.problem == nil,
                       driver: edgeBuild)
         if page != .controls { updateEmptyLabel() }
+        if combined { syncOverview() }
     }
 }
 
 extension InputWorkspace {
+    /// Move the origin between the full-width overview and the detail
+    /// screens' icon rail without laying the old page out at the new size.
+    func prepareFrame(_ rect: CGRect, originDelta: CGFloat) {
+        super.setFrameSize(rect.size)
+        if active, originDelta != 0 {
+            canvas.setFrameOrigin(CGPoint(x: canvas.frame.minX + originDelta, y: canvas.frame.minY))
+        }
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         guard newSize != bounds.size else { return }
         super.setFrameSize(newSize)
@@ -471,13 +511,13 @@ extension InputWorkspace {
             controls?.layoutEditor()
             return
         }
-        let side = combined ? min(475, max(315, 0.28 * w)) : max(314, min(500, w * 0.28))
+        let side = combined ? min(474, max(330, (0.286 * w).rounded())) : max(314, min(500, w * 0.28))
         let left = expanded ? w : w - side
         let margin = min(64, max(22, (w + 66) * 0.03))
-        let gutter = left < 820 ? 26 : margin
+        let gutter = combined ? max(25, min(58, (left * 0.054).rounded())) : left < 820 ? 26 : margin
         let top = expanded ? h : max(425, min(h * 0.682, h - 216))
-        let pairedHeight: CGFloat = expanded ? 86 : 103
-        let toolY = combined ? h - (expanded ? 48 : 52) : top - 49
+        let pairedHeight: CGFloat = expanded ? 86 : min(114, max(91, (h * 0.135).rounded()))
+        let toolY = combined ? h - (expanded ? 48 : 54) : top - 49
         let deviceY = combined ? pairedHeight : (expanded ? 105 : 119)
         let inner = left - 2 * gutter
         let oldTools = expand.layer?.presentation()?.frame ?? expand.frame
@@ -489,12 +529,16 @@ extension InputWorkspace {
         let modeW = chooseMode.naturalWidth
         chooseMode.isHidden = combined
         chooseMode.frame = CGRect(x: left - gutter - modeW, y: 44, width: modeW, height: 39)
+        let deviceWidth = min(inner, frame.height * 1000 / 722)
+        let homeWidth = min(inner, max(deviceWidth, min(685, inner)))
+        let homeX = ((left - homeWidth) / 2).rounded()
         totals.frame = combined
-            ? CGRect(x: gutter, y: expanded ? 10 : 18, width: inner, height: 68)
+            ? CGRect(x: homeX, y: round((pairedHeight - 68) / 2), width: homeWidth, height: 68)
             : CGRect(x: gutter, y: 28, width: max(1, inner - modeW - 19), height: 73)
         canvas.layoutDevice(frame, device: displayedDevice, combined: combined, expanded: expanded, animated: animated)
+        if combined { edgeLight.layout(in: canvas) }
         let footerButtons: [PlyClickButton] = combined ? [expand, play, number] : [expand, zones, play, tune]
-        var right = left - gutter
+        var right = left - (combined ? homeX : gutter)
         for button in footerButtons {
             right -= 29
             button.frame = CGRect(x: right, y: toolY, width: 29, height: 29)
@@ -504,8 +548,8 @@ extension InputWorkspace {
         tune.isHidden = combined
         zones.isHidden = combined
         number.isHidden = !combined
-        var x = gutter
-        for button in [keyboardLink, trackpadLink] {
+        var x = combined ? homeX : gutter
+        for button in [statisticsLink, shortcutsLink, typingLink] {
             button.isHidden = !combined
             if !button.isHidden {
                 let width = button.preferredWidth()
@@ -519,16 +563,13 @@ extension InputWorkspace {
         filter.isHidden = !combined || selectedRegion == nil || !keysVisible && !expanded ||
             x + filter.preferredWidth() > right
         filter.frame = CGRect(x: x, y: toolY + 2, width: min(max(1, right-x), filter.preferredWidth()), height: 27)
-        sideTop.isHidden = !combined || expanded
-        sideTop.frame = CGRect(x: left, y: 0, width: side, height: 63)
-        sideLine.frame = CGRect(x: 0, y: 0, width: 1, height: 63)
-        let sideMargin = min(32, max(17, side * 0.062))
-        pair.frame = CGRect(x: sideMargin, y: 15, width: side - 2 * sideMargin, height: 37)
-        let sideStart: CGFloat = combined ? 63 : 0
+        overview?.isHidden = !combined || expanded
+        if combined { overview?.frame = CGRect(x: left, y: 0, width: side, height: h) }
+        let sideStart: CGFloat = combined ? 60 : 0
         let panelFrame = CGRect(x: left, y: sideStart, width: side, height: h - sideStart)
         let split = combined ? panelFrame.height - min(268, max(176, (h + 64) * 0.227)) : top
-        keyPanel.isHidden = expanded || !keysVisible
-        padPanel.isHidden = expanded || keysVisible
+        keyPanel.isHidden = expanded || !combined || overviewSection != .keys
+        padPanel.isHidden = expanded || (combined && overviewSection != .zones)
         if !keyPanel.isHidden {
             keyPanel.frame = panelFrame
             keyPanel.layoutSections(split: split)
@@ -562,8 +603,7 @@ extension InputWorkspace {
             let fromX = oldTools.minX - expand.frame.minX
             // Follow the moving device. The incoming legend and chart should
             // never cut across the glass half way through a change in height.
-            let fixed: [NSView] = [chooseModel, filter, keyboardLink, trackpadLink, modelScale,
-                                   divider, chartName, chartPeak, chartClear, chart] + chartChips
+            let fixed: [NSView] = [chooseModel, filter, modelScale, divider, chartName, chartPeak, chartClear, chart] + chartChips
             func shift(_ item: NSView, _ dx: CGFloat) {
                 guard !item.isHidden else { return }
                 let move = CABasicAnimation(keyPath: "position")
@@ -575,6 +615,7 @@ extension InputWorkspace {
                 item.layer?.add(move, forKey: "followGlass")
             }
             for item in fixed { shift(item, item === modelScale ? fromX / 2 : 0) }
+            for item in [statisticsLink, shortcutsLink, typingLink] { shift(item, 0) }
             for item in footerButtons { shift(item, fromX) }
         }
     }
@@ -582,7 +623,6 @@ extension InputWorkspace {
     private func syncButtons() {
         chooseMode.selected = PadMode.allCases.firstIndex(of: mode) ?? 0
         chooseModel.selected = displayedDevice == .macBook ? 0 : 1
-        pair.selected = keysVisible ? 0 : 1
         play.isEnabled = !library.sessionActive && pad.detail.total > 0
         play.toolTip = source == .mine ? "Animate representative gestures in this period" : "Replay recent gestures"
         zones.isActive = canvas.grid
@@ -593,7 +633,7 @@ extension InputWorkspace {
         expand.glyph = expanded ? .collapse : .expand
         expand.setAccessibilityLabel(expanded ? "Collapse view" : "Expand view")
         filter.title = selectedRegion?.title ?? ""
-        for b in [keyboardLink, trackpadLink] { b.isEnabled = !library.sessionActive }
+        for b in [statisticsLink, shortcutsLink, typingLink] { b.isEnabled = !library.sessionActive }
         for (i, b) in chartChips.enumerated() { b.isActive = graph == Graph.allCases[i] }
         chartName.title = ["Activity", "By hour", "By weekday"][Graph.allCases.firstIndex(of: graph) ?? 0]
         if let brush {
@@ -610,6 +650,11 @@ extension InputWorkspace {
             reduced: dashboardReduceMotion, initial: initial)
     }
     private func syncKeyPanel() {
+        if combined && overviewSection == .summary {
+            overview?.syncKeys(feed: feed, board: board, hover: keyHover)
+            return
+        }
+        guard !combined || overviewSection == .keys else { return }
         keyPanel.update(feed: feed, board: board, hover: keyHover, selection: keySelection)
     }
     private func syncPadPanel(animated: Bool) {
@@ -625,18 +670,8 @@ extension InputWorkspace {
     }
 
     func focusKeys(_ keys: Bool) {
-        guard combined && keysVisible != keys else { return }
-        let outgoing = keysVisible ? keyPanel.frame : padPanel.frame
-        if !expanded {
-            WorkspaceMotion.retire(outgoing, from: self, by: CGPoint(x: keys ? 9 : -9, y: -3), key: "panelFocus")
-        }
-        keysVisible = keys
-        canvas.highlight = nil
-        pair.selected = keys ? 0 : 1
-        if keys { syncKeyPanel() } else { syncPadPanel(animated: false) }
-        arrange(animated: false)
-        let target: NSView = keys ? keyPanel : padPanel
-        WorkspaceMotion.arrive(target, y: 3, x: keys ? -9 : 9, duration: 0.27)
+        guard combined else { return }
+        showOverview(keys ? .keys : .zones)
     }
 
     private func hoverKey(_ key: Int?) {
@@ -719,13 +754,20 @@ extension InputWorkspace {
         digits.toggle()
         configureKeyboard()
         syncButtons()
+        if combined { syncOverview() }
     }
     func replay() { canvas.play(pad.replayRows) }
 
     func toggleExpanded() {
         guard page != .controls else { return }
+        let oldTotals = totals.layer?.presentation()?.frame ?? totals.frame
+        let oldLinks = statisticsLink.layer?.presentation()?.frame ?? statisticsLink.frame
+        if combined && !expanded {
+            edgeLight.hide()
+            endEdgeFeedback()
+        }
         if !expanded {
-            let frame = keysVisible ? keyPanel.frame : padPanel.frame
+            let frame = combined ? overview?.frame ?? .zero : padPanel.frame
             let side = CGRect(x: frame.minX, y: 0, width: frame.width, height: bounds.height)
             WorkspaceMotion.retire(side, from: self, by: CGPoint(x: frame.width * 0.56, y: 0), key: "panelExit")
             if !combined {
@@ -740,11 +782,28 @@ extension InputWorkspace {
             if !combined { syncChart() }
         }
         arrange(animated: true)
+        if combined && !dashboardReduceMotion {
+            func move(_ view: NSView, offset: CGPoint) {
+                let motion = CABasicAnimation(keyPath: "position")
+                motion.isAdditive = true
+                motion.fromValue = offset
+                motion.toValue = CGPoint.zero
+                motion.duration = 0.405
+                motion.timingFunction = dashboardTiming
+                view.layer?.add(motion, forKey: "followGlass")
+            }
+            move(totals, offset: CGPoint(x: oldTotals.minX - totals.frame.minX, y: oldTotals.minY - totals.frame.minY))
+            let delta = CGPoint(x: oldLinks.minX - statisticsLink.frame.minX, y: oldLinks.minY - statisticsLink.frame.minY)
+            for link in [statisticsLink, shortcutsLink, typingLink] { move(link, offset: delta) }
+        }
         if !expanded {
+            if combined && overviewSection == .edges { beginEdgeFeedback(); syncEdgePreview() }
             for item in layer?.sublayers ?? [] where item.name == "panelExit" || item.name == "chartExit" {
                 item.removeFromSuperlayer()
             }
-            WorkspaceMotion.arrive(keysVisible ? keyPanel : padPanel, y: 0, x: 32)
+            if combined, let overview { WorkspaceMotion.arrive(overview, y: 0, x: 32) }
+            if !keyPanel.isHidden { WorkspaceMotion.arrive(keyPanel, y: 0, x: 32) }
+            if !padPanel.isHidden { WorkspaceMotion.arrive(padPanel, y: 0, x: 32) }
             if !combined && !dashboardReduceMotion {
                 let fade = CABasicAnimation(keyPath: "opacity")
                 fade.fromValue = 0
@@ -815,9 +874,15 @@ extension InputWorkspace {
         case .navigation:
             let m = NSMenu()
             for item in WorkspacePage.allCases where item != .controls || edgeBuild {
-                m.addItem(makeMenuItem(item.rawValue, checked: page == item) { [weak self] in self?.onNavigate?(item) })
+                m.addItem(makeMenuItem(item.rawValue, checked: page == item) { [weak self] in
+                    guard let self else { return }
+                    if self.combined && item == .controls { self.showOverview(.edges) }
+                    else if self.combined && item == .macBook { self.showOverview(.summary) }
+                    else { self.onNavigate?(item) }
+                })
             }
             popMenu(m, below: sender)
+        case .settings: toggleOverviewSettings()
         case .navigate(let area): onNavigate?(area)
         case .range(let n): setPeriod(n)
         case .earlier: setPeriod(days, ending: max(10_957, end-days))
@@ -899,6 +964,7 @@ extension InputWorkspace {
         guard !library.sessionActive, page != .controls else { return }
         guard !library.finishing else { return }
         if let message = library.snapshot.problem { alert(message); return }
+        if combined { showOverview(.summary) }
         stopTransientWork()
         library.begin()
         elapsed = 0
@@ -961,6 +1027,8 @@ extension InputWorkspace {
     func escape() {
         if page == .controls { controls?.escape(); return }
         if canvas.playing { canvas.stopReplay() }
+        else if combined && expanded { toggleExpanded() }
+        else if combined && overviewSection != .summary { showOverview(.summary) }
         else if library.sessionActive && !library.sessionPaused { pause(true) }
         else if expanded { toggleExpanded() }
         else if selectedRegion != nil || keySelection != nil { clearSelection() }
@@ -1079,5 +1147,204 @@ extension InputWorkspace {
         guard let output, let png = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
         else { throw StatsError("Could not render the device image.") }
         return png
+    }
+}
+
+// MARK: - MacBook overview
+
+extension InputWorkspace {
+    private func prepareOverview() {
+        let sidebar = overview ?? OverviewSidebar()
+        if overview == nil {
+            overview = sidebar
+            addSubview(sidebar, positioned: .below, relativeTo: padPanel)
+            sidebar.ranking.onHover = { [weak self] key in self?.hoverKey(key) }
+            sidebar.ranking.onSelect = { [weak self] key in self?.chooseKey(key) }
+            sidebar.values.action = { [weak self] in self?.overviewAction($0) }
+            sidebar.values.select = { [weak self] in self?.select($0) }
+            sidebar.values.highlight = { [weak self] region in
+                guard let self, self.combined, self.overviewSection == .summary else { return }
+                self.canvas.highlight = region
+            }
+            sidebar.values.previewEdge = { [weak self] side in
+                guard let self, self.active, self.combined, !self.expanded, !self.suspended,
+                      self.overviewSection == .summary else { return }
+                if let side, let state = self.library.snapshot.controls {
+                    self.edgeLight.show(side, options: state.options)
+                } else { self.edgeLight.hide() }
+            }
+            sidebar.edgeModel.emit = { [weak self] byte in
+                guard let self, self.showingEdgeFeedback, self.overviewSection == .edges else { return }
+                self.send(byte)
+            }
+            sidebar.edgeModel.changed = { [weak self] in self?.syncEdgePreview() }
+        }
+        sidebar.isHidden = false
+        sidebar.show(.summary)
+        bar.showSettingsSelection(false)
+        syncOverview()
+    }
+
+    private func leaveOverview() {
+        endEdgeFeedback()
+        edgeLight.hide(immediate: true)
+        canvas.onEdgeEvent = nil
+        for item in [canvas, totals, statisticsLink, typingLink, shortcutsLink] as [NSView] {
+            item.layer?.removeAnimation(forKey: "overviewEntrance")
+        }
+        for item in layer?.sublayers ?? [] where item.name == "panelFocus" { item.removeFromSuperlayer() }
+        overview?.removeFromSuperview()
+        overview = nil
+        activity = OverviewActivity()
+    }
+
+    private func syncOverview() {
+        guard combined, let overview else { return }
+        let state = library.snapshot
+        let config = OverviewPreferences(listening: tracker.listening, paused: tracker.paused, numbers: digits,
+            marks: canvas.marks, contours: canvas.contours, grid: canvas.grid, device: state.device,
+            connected: state.connected, sessionActive: library.sessionActive, personal: source == .mine,
+            today: source == .mine && last == nil && days == 1, edgeBuild: edgeBuild, controls: state.controls?.options,
+            standby: state.controls?.standby, trusted: state.controls?.trusted ?? false)
+        overview.update(config)
+        if let status = state.controls { overview.edgeModel.reconcile(status) }
+    }
+
+    func animateOpening() {
+        guard active && combined && !suspended, let overview, !dashboardReduceMotion else { return }
+        totals.revealHistory()
+        OverviewMotion.enter(canvas, delay: 0.012, dy: 13, zoom: true)
+        OverviewMotion.enter(overview, delay: 0.065, dy: 0, dx: 14)
+        for (i, view) in [statisticsLink, shortcutsLink, typingLink, number, play, expand].enumerated() {
+            OverviewMotion.enter(view, delay: 0.09 + 0.014 * Double(i), dy: 6)
+        }
+    }
+
+    func toggleOverviewSettings() {
+        guard active && combined else { return }
+        showOverview(overviewSection == .settings ? .summary : .settings)
+    }
+
+    /// The feedback subscription is for the inline editor only. The opening
+    /// screen displays saved assignments without subscribing to touch frames.
+    private func beginEdgeFeedback() {
+        guard !showingEdgeFeedback, !suspended, active, combined, edgeBuild else { return }
+        showingEdgeFeedback = true
+        send(PadCommand.showControls.rawValue)
+    }
+
+    private func endEdgeFeedback() {
+        guard showingEdgeFeedback else { return }
+        showingEdgeFeedback = false
+        send(PadCommand.hideControls.rawValue)
+    }
+
+    private func sendOverviewEdit(_ byte: UInt8) {
+        guard active, !suspended, combined, library.snapshot.controls != nil else { return }
+        let temporary = !showingEdgeFeedback
+        if temporary { beginEdgeFeedback() }
+        send(byte)
+        if temporary { endEdgeFeedback() }
+    }
+
+    private func syncEdgePreview() {
+        guard let overview, overviewSection == .edges, !suspended, !expanded, active,
+              let state = library.snapshot.controls else { return }
+        let model = overview.edgeModel
+        let side = state.activeSide ?? model.selected
+        edgeLight.show(side, options: model.options, page: model.page, corner: model.corner,
+                       level: state.level(side), dock: model.dockDemo)
+    }
+
+    func showOverview(_ next: OverviewSection) {
+        guard active, combined, let overview, next != .edges || edgeBuild else { return }
+        if expanded && (next == .settings || next == .edges) { toggleExpanded() }
+        let prior = overview.section
+        guard prior != next else { return }
+        let back = next == .summary
+        if !expanded {
+            WorkspaceMotion.retire(overview.frame, from: self, by: CGPoint(x: back ? 25 : -19, y: 0), key: "panelFocus")
+        }
+        if prior == .edges { endEdgeFeedback() }
+        canvas.onEdgeEvent = nil
+        canvas.highlight = nil
+        canvas.inspect(nil)
+        edgeLight.hide()
+        overview.values.probe = nil
+        overview.show(next)
+        bar.showSettingsSelection(next == .settings)
+        keysVisible = next != .zones
+        if next != .keys && keySelection != nil {
+            keySelection = nil
+            configureKeyboard()
+        }
+        if next != .zones && selectedRegion != nil {
+            selectedRegion = nil
+            recalculate(animated: false, refreshField: false)
+        }
+        if next == .edges {
+            canvas.stopReplay()
+            beginEdgeFeedback()
+            syncOverview()
+            syncEdgePreview()
+            canvas.onEdgeEvent = { [weak self] event, p in
+                guard let self, event == .press, let model = self.overview?.edgeModel else { return }
+                if model.page == .corners {
+                    model.chooseCorner((p.y < 0.5 ? 0 : 2) + (p.x < 0.5 ? 0 : 1))
+                } else if model.page == .edges {
+                    let distance = [p.x, 1 - p.x, p.y, 1 - p.y]
+                    if let d = distance.min(), d < 0.25, let index = distance.firstIndex(of: d) {
+                        model.choose(EdgeSide.allCases[index])
+                    }
+                }
+            }
+        }
+        if keysVisible { syncKeyPanel() } else { syncPadPanel(animated: false) }
+        arrange(animated: false)
+        guard !expanded else { return }
+        let dx: CGFloat = back ? -15 : 23
+        for panel in [overview, keyPanel, padPanel] as [NSView] where !panel.isHidden {
+            OverviewMotion.enter(panel, delay: 0, dy: 0, dx: dx)
+        }
+    }
+
+    func overviewAction(_ action: OverviewAction) {
+        guard active && combined, let overview else { return }
+        switch action {
+        case .overview: showOverview(.summary)
+        case .settings: toggleOverviewSettings()
+        case .keyboard: onNavigate?(.keyboard)
+        case .trackpad: onNavigate?(.trackpad)
+        case .practice: onNavigate?(.controls)
+        case .statistics, .shortcuts, .typing, .about: onOverviewTool?(action, bar)
+        case .updates: onUpdates?()
+        case .sample: changeSource(.sample)
+        case .today: setPeriod(1)
+        case .inspectEdge(let side):
+            overview.edgeModel.page = .edges
+            overview.edgeModel.selected = side
+            showOverview(.edges)
+        case .toggleEdge(let edge):
+            sendOverviewEdit(EdgeSetting.toggle(edge.toggle).byte)
+        case .pauseEdges:
+            sendOverviewEdit(EdgeSetting.toggle(.enabled).byte)
+        case .tracking:
+            if tracker.listening || tracker.paused { tracker.toggleTracking() }
+            else { tracker.enable() }
+        case .numbers: toggleNumbers()
+        case .marks, .contours:
+            if case .marks = action {
+                canvas.marks.toggle()
+                UserDefaults.standard.set(!canvas.marks, forKey: "hideTrackpadMarks")
+            } else {
+                canvas.contours.toggle()
+                UserDefaults.standard.set(canvas.contours, forKey: "showTrackpadContours")
+            }
+            canvas.repaint(animated: true)
+            syncOverview()
+        case .grid: toggleGrid(); syncOverview()
+        case .rescan: send(PadCommand.rescan.rawValue)
+        case .access: sendOverviewEdit(PadCommand.requestAccess.rawValue)
+        }
     }
 }

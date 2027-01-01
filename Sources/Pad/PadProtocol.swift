@@ -6,7 +6,7 @@ import Foundation
 enum PadCommand: UInt8, CaseIterable {
     case subscribe = 0x60, unsubscribe, clear, beginSession, pauseSession, resumeSession, endSession
     case showControls, hideControls, practice, live, rescan, requestAccess, connectMusic, connectSpotify
-    case resetControls, practiceWindows, practiceDock
+    case resetControls, practiceWindows, practiceDock, checkAccess
 }
 
 enum EdgeSide: Int, Codable, CaseIterable {

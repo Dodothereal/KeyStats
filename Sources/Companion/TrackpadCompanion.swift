@@ -9,6 +9,7 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
     private var edges: EdgeProviding?
     private let saveTimer = MenuSaveTimer()
     private let rescanTimer = MenuTimer()
+    private let accessRetry = MenuTimer()
     private var paused = false
     private var sleeping = false
     private var connected = false
@@ -242,6 +243,19 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
     private func pauseSession() {
         if recordingSession { sessionPaused = true }
     }
+
+    // Only while the user is granting permission. Stop immediately on
+    // success or dashboard exit. Ordinary menu use has no polling timer.
+    private func checkGrant(_ remaining: Int) {
+        accessRetry.cancel()
+        guard connected, active, !sleeping, let edges else { return }
+        let actual = AXIsProcessTrusted()
+        if actual != edges.state.trusted { edges.scan(); notify() }
+        guard !actual, remaining > 0 else { return }
+        accessRetry.schedule(after: .milliseconds(750), leeway: .milliseconds(100)) { [weak self] in
+            self?.checkGrant(remaining - 1)
+        }
+    }
     private func endSession() {
         recordingSession = false
         sessionPaused = false
@@ -295,6 +309,10 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
                 problem = nil
             } catch { problem = error.localizedDescription }
         case .rescan: recheckPermissions(); scan()
+        case .checkAccess:
+            // TCC authorizes this process, while the separate dashboard is
+            // the app that becomes active again after System Settings.
+            if let edges, !sleeping, AXIsProcessTrusted() != edges.state.trusted { edges.scan() }
         case .showControls:
             controlsVisible = true
             edges?.perform(command)
@@ -309,6 +327,7 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
                 connection.classifier.reset()
             }
             edges.perform(command)
+            if command == .requestAccess { checkGrant(120) }
         }
         notify()
         return true
@@ -320,6 +339,7 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
         else {
             subscribed = false
             controlsVisible = false
+            accessRetry.cancel()
             trailingRefresh.cancel()
             // The requested page may be for a replacement helper. Only a
             // successfully serialized frame consumes the pending destination.
@@ -389,6 +409,7 @@ final class TrackpadCompanion: NSObject, MenuCompanion {
 
     func stop() {
         guard active else { return }
+        accessRetry.cancel()
         active = false
         connected = false
         _ = flush()

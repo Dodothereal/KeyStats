@@ -410,6 +410,7 @@ func popMenu(_ menu: NSMenu, below view: NSView) {
 
 private final class DashboardNSWindow: NSWindow {
     var onEscape: (() -> Void)?
+    var onOverviewSettings: (() -> Bool)?
     private(set) var navigatingByKeyboard = false
 
     override func sendEvent(_ event: NSEvent) {
@@ -426,6 +427,13 @@ private final class DashboardNSWindow: NSWindow {
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           event.charactersIgnoringModifiers == ",", attachedSheet == nil, onOverviewSettings?() == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, let onEscape {
@@ -451,6 +459,7 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
             wc.openWorkspace(.macBook, animated: false)
         }
         wc.showWindow(nil)
+        wc.workspace?.animateOpening()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -459,6 +468,7 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     func applicationDidHide(_ notification: Notification) { controller?.setApplicationHidden(true) }
+    func applicationDidBecomeActive(_ notification: Notification) { controller?.refreshAccessibility() }
     func applicationWillUnhide(_ notification: Notification) { controller?.setApplicationHidden(false) }
 
     func setupMainMenu() {
@@ -513,7 +523,10 @@ final class DashboardAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         for (i, page) in WorkspacePage.allCases.enumerated() {
             if page == .controls && Bundle.main.object(forInfoDictionaryKey: "KSIncludesEdgeControls") as? Bool != true { continue }
             let item = makeMenuItem(page.rawValue, key: String(i + 1)) { [weak self] in
-                self?.controller?.openWorkspace(page)
+                guard let controller = self?.controller else { return }
+                if page == .controls && controller.inputPage == .macBook {
+                    controller.workspace?.showOverview(.edges)
+                } else { controller.openWorkspace(page) }
             }
             viewMenu.addItem(item)
         }
@@ -694,6 +707,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     private(set) var inputPage = WorkspacePage.keyboard
     private(set) var workspace: InputWorkspace?
     private let padLibrary = PadLibrary()
+    private let accessPrompt = OverviewAccessPrompt()
     private var hasDriver: Bool {
         padLibrary.snapshot.controls != nil ||
             Bundle.main.object(forInfoDictionaryKey: "KSIncludesEdgeControls") as? Bool == true
@@ -765,6 +779,11 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         super.init(window: win)
         win.delegate = self
         win.onEscape = { [weak self] in self?.handleEscape() }
+        win.onOverviewSettings = { [weak self] in
+            guard let self, self.inputPage == .macBook else { return false }
+            self.workspace?.toggleOverviewSettings()
+            return true
+        }
 
         win.contentView = rootView
         win.autorecalculatesKeyViewLoop = true
@@ -840,6 +859,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func windowDidResize(_ notification: Notification) {
+        if isWindowLoaded { OverviewDeparture.cancel(in: rootView) }
         layoutAll()
     }
 
@@ -882,6 +902,8 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func windowWillClose(_ notification: Notification) {
+        accessPrompt.dismiss()
+        OverviewDeparture.cancel(in: rootView)
         workspace?.hide(closing: true)
         Channel.shared.onPad = nil
         Channel.shared.send(.closing)
@@ -1576,7 +1598,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         layoutRail(height: bodyH)
 
         // Content container (right of rail)
-        let cx: CGFloat = 66
+        let cx: CGFloat = inputPage == .macBook ? 0 : 66
         let cw = W - cx
         viewport.frame = CGRect(x: cx, y: bodyY, width: cw, height: bodyH)
         contentContainer.frame = viewport.bounds
@@ -1865,10 +1887,13 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     private func layoutRail(height H: CGFloat) {
+        railBg.isHidden = inputPage == .macBook
+        railRule.isHidden = inputPage == .macBook
+        guard inputPage != .macBook else { return }
         let bx: CGFloat = 11.5
         var y: CGFloat = 18
         let step = max(42, min(49, (H - 141) / CGFloat(hasDriver ? 11 : 10)))
-        bookButton.isActive = inputPage == .macBook
+        bookButton.isActive = false
         padButton.isActive = inputPage == .trackpad
         edgesButton.isActive = inputPage == .controls
         edgesButton.isHidden = !hasDriver
@@ -1885,7 +1910,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         railSep.isHidden = inputPage == .controls
         for i in 1...7 {
             let b = railBtns[i]
-            b.isHidden = !keyboard && !(inputPage == .macBook && i <= 2)
+            b.isHidden = !keyboard
             if !keyboard { b.isActive = false }
             if !b.isHidden { place(b) }
         }
@@ -2640,12 +2665,12 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate, NST
         popMenu(m, below: breakdownTitleBtn)
     }
 
-    private func showTypingMenu() {
+    private func showTypingMenu(from anchor: NSView? = nil) {
         let m = NSMenu()
         m.addItem(makeMenuItem("30-second typing test") { [weak self] in self?.showPracticeSheet(seconds: 30) })
         m.addItem(makeMenuItem("60-second typing test") { [weak self] in self?.showPracticeSheet(seconds: 60) })
         m.addItem(makeMenuItem("Test history") { [weak self] in self?.showHistorySheet() })
-        popMenu(m, below: railBtns[8])
+        popMenu(m, below: anchor ?? railBtns[8])
     }
 
     func showDatePopover() {
@@ -3001,21 +3026,41 @@ extension DashboardWindowController {
             if let destination = frame.destination { openWorkspace(destination == .trackpad ? .trackpad : .controls) }
         }
         if hadDriver != hasDriver { layoutRail(height: railBg.bounds.height) }
+        if let controls = frame.controls, let window {
+            accessPrompt.update(trusted: controls.trusted, in: window,
+                                opening: inputPage == .macBook && Channel.isDashboard && frame.destination == nil)
+        }
+    }
+
+    func refreshAccessibility() {
+        if hasDriver && Channel.isDashboard { Channel.shared.sendByte(PadCommand.checkAccess.rawValue) }
     }
 
     func openWorkspace(_ page: WorkspacePage, animated: Bool = true) {
         if let window, window.isMiniaturized { window.deminiaturize(nil) }
+        if page == .macBook && inputPage == page { workspace?.showOverview(.summary); return }
         guard inputPage != page && (page != .controls || hasDriver) else { return }
         let prior = inputPage
         let moving = animated && !reduced && window?.isVisible == true
+        let throughHome = prior == .macBook || page == .macBook
+        let keyboardRoute = prior == .keyboard || page == .keyboard
+        let departure = moving && throughHome && keyboardRoute
+            ? OverviewDeparture(root: rootView, keyboard: prior == .macBook ? workspace?.canvas.keyboard : keyboardView)
+            : nil
+        OverviewDeparture.cancel(in: rootView)
         activePopover?.close()
         window?.makeFirstResponder(nil)
         viewport.cancelTransition()
-        if moving && (prior == .keyboard || page == .keyboard || prior == .controls || page == .controls) {
+        if moving && departure == nil && (keyboardRoute || prior == .controls || page == .controls) {
             WorkspaceMotion.fade(viewport.layer, duration: 0.275, key: "switchWorkspace")
             WorkspaceMotion.fade(rootView.layer, duration: 0.17, key: "switchChrome")
         }
         inputPage = page
+        let oldX = viewport.frame.minX
+        if throughHome {
+            let x: CGFloat = page == .macBook ? 0 : 66
+            viewport.frame = CGRect(x: x, y: 64, width: rootView.bounds.width - x, height: rootView.bounds.height - 64)
+        }
         let keyboard = page == .keyboard
         toolbarBg.isHidden = !keyboard
         contentContainer.isHidden = !keyboard
@@ -3024,6 +3069,7 @@ extension DashboardWindowController {
         if keyboard {
             guard let workspace else { return }
             workspace.hide()
+            if prior == .macBook && stats { closeStatistics(transition: false) }
             workspace.isHidden = true
             workspace.bar.isHidden = true
             if workspace.source == .sample || workspace.source == .mine {
@@ -3041,7 +3087,7 @@ extension DashboardWindowController {
             reload()
             syncChrome()
             layoutAll()
-            if moving { WorkspaceMotion.arrive(contentContainer, y: -7) }
+            if moving && departure == nil { WorkspaceMotion.arrive(contentContainer, y: -7) }
         } else {
             let surface: InputWorkspace
             if let workspace { surface = workspace }
@@ -3050,6 +3096,16 @@ extension DashboardWindowController {
                 workspace = surface
                 surface.onNavigate = { [weak self] in self?.openWorkspace($0) }
                 surface.onUpdates = { [weak self] in self?.presentUpdates() }
+                surface.onOverviewTool = { [weak self] tool, sender in
+                    guard let self, self.inputPage == .macBook else { return }
+                    switch tool {
+                    case .statistics: self.toggleStatistics()
+                    case .shortcuts: self.openWorkspace(.keyboard); self.showMetric(.shortcuts)
+                    case .typing: self.showTypingMenu(from: sender)
+                    case .about: self.showAboutSheet()
+                    default: break
+                    }
+                }
                 surface.onShortcut = { [weak self] id in
                     guard let self else { return }
                     self.openWorkspace(.keyboard)
@@ -3063,15 +3119,19 @@ extension DashboardWindowController {
                 viewport.addSubview(surface)
                 rootView.addSubview(surface.bar)
             }
-            surface.frame = viewport.bounds
+            surface.prepareFrame(viewport.bounds, originDelta: oldX - viewport.frame.minX)
             surface.bar.frame = toolbarBg.frame
             surface.isHidden = false
             surface.bar.isHidden = false
             surface.suspend(appHidden || minimized)
             let inherit = prior == .keyboard && source != .imported
-            surface.show(page, animated: moving, initialSource: inherit ? (source == .sample ? .sample : .mine) : nil,
+            surface.show(page, animated: moving && departure == nil, initialSource: inherit ? (source == .sample ? .sample : .mine) : nil,
                          range: inherit ? (days, last) : nil)
             layoutRail(height: railBg.bounds.height)
+        }
+        if let departure {
+            prepareForTransition(rootView)
+            departure.reveal(keyboard ? keyboardView : workspace?.canvas.keyboard, in: rootView)
         }
     }
 }

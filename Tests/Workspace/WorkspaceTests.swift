@@ -105,18 +105,99 @@ enum WorkspaceTests {
             }
         }
         let demo = PadDemo.rows(from: Clock.day - 6, through: Clock.day)
+        ws.animateOpening()
+        check((glass.layer?.animation(forKey: "overviewEntrance") != nil) != dashboardReduceMotion,
+              "Overview entrance follows Reduce Motion")
         count(demo.count)
-        settle()
+        settle(0.7)
         check(ws.combined && !glass.keyboard.isHidden && glass.geometry.combined, "One chassis")
         check(glass.geometry.keyboard.maxY < glass.geometry.pad.minY, "Keyboard is clear of the glass")
         check(glass.keyboard.layer?.contents != nil, "Combined keyboard has a live bitmap")
         save("macbook", root)
-        if CommandLine.arguments.contains("--movie") {
+        if CommandLine.arguments.contains("--movie") || CommandLine.arguments.contains("--overview-movie") {
             try Walkthrough.record(wc, to: output)
             ws.hide(closing: true)
             w.orderOut(nil)
             return
         }
+        func verifyOverview() {
+            guard let sidebar = ws.overview else { check(false, "Overview installed"); return }
+            let originalFrame = glass.frame
+            let originalCount = glass.field.count
+            check(ws.bounds.width == root.bounds.width && sidebar.section == .summary,
+                  "MacBook has a full-width overview with a single inspector")
+            check(sidebar.values.zones.reduce(0, +) == originalCount, "Nine zones use active dates")
+            check(!sent.contains(PadCommand.showControls.rawValue), "Home does not turn on the live editor")
+            check(!descendants(root).contains { ($0 as? PlyClickButton)?.toolTip == "MacBook" &&
+                !$0.isHiddenOrHasHiddenAncestor && ($0 as? PlyClickButton)?.title == "" },
+                "No unlabeled navigation rail")
+            action("Settings")
+            settle()
+            check(sidebar.section == .settings && wc.inputPage == .macBook && glass.frame == originalFrame,
+                  "Visible settings open in place")
+            save("home-settings", root)
+            let first = sent.count
+            sidebar.values.action?(.numbers)
+            check(sidebar.values.preferences.numbers, "Display setting applied")
+            sidebar.values.action?(.numbers)
+            check(!sidebar.values.preferences.numbers && sent.count == first, "Display preferences stay local")
+            ws.escape()
+            check(sidebar.section == .summary, "Escape returns to the overview")
+            settle()
+            sidebar.values.previewEdge?(.right)
+            settle(0.28)
+            save("home-hover", root)
+            sidebar.values.previewEdge?(nil)
+            check(sent.count == first, "Hovering an assignment never talks to the edge driver")
+            sidebar.values.action?(.toggleEdge(.right))
+            check(Array(sent.suffix(3)) == [PadCommand.showControls.rawValue, EdgeSetting.toggle(.right).byte,
+                                          PadCommand.hideControls.rawValue], "One quick switch and no lingering feedback")
+            status.controls?.options[.right] = false
+            wc.receivePad(status)
+            check(sidebar.values.preferences.controls?[.right] == false, "Quick switch follows the saved state")
+            status.controls?.options[.right] = true
+            wc.receivePad(status)
+            action("Customize")
+            settle(0.6)
+            check(sidebar.section == .edges && glass.frame == originalFrame && sent.last == PadCommand.showControls.rawValue,
+                  "The edge editor stays beside the original MacBook")
+            save("home-edges", root)
+            let entered = sent.count
+            glass.onEdgeEvent?(.press, CGPoint(x: 0.97, y: 0.6))
+            check(sidebar.edgeModel.selected == .right && sent.count == entered, "The glass selects the matching setting safely")
+            sidebar.edgeModel.apply(.width(6))
+            check(sent.last == EdgeSetting.width(6).byte, "Inline response uses the existing command channel")
+            action("Corners")
+            settle()
+            save("home-corners", root)
+            glass.onEdgeEvent?(.press, CGPoint(x: 0.01, y: 0.8))
+            check(sidebar.edgeModel.corner == 2, "Corner selection uses the drawing")
+            action("Overview")
+            check(glass.onEdgeEvent == nil && sent.last == PadCommand.hideControls.rawValue,
+                  "Back restores the gesture heatmap and ends feedback")
+            check(!sent.contains(PadCommand.unsubscribe.rawValue) && glass.field.count == originalCount,
+                  "Inline controls preserve the statistics subscription")
+            settle()
+            ws.changeSource(.mine)
+            settle()
+            save("home-empty", root)
+            ws.changeSource(.sample)
+            count(demo.count)
+            settle()
+            check(!ws.layer!.sublayers!.contains { $0.name == "panelFocus" }, "No stale panel snapshots")
+            action("Keyboard Stats")
+            check(wc.inputPage == .keyboard, "Open the keyboard from the summary")
+            check((root.layer?.sublayers?.contains { $0.name == "overviewDeparture" } ?? false)
+                  != dashboardReduceMotion, "Keyboard travels from its visible position")
+            settle(0.12)
+            wc.openWorkspace(.macBook)
+            settle(0.58)
+            check(!root.layer!.sublayers!.contains { $0.name == "overviewDeparture" },
+                  "Interrupted return releases the old keyboard artwork")
+            check(ws.overview?.section == .summary, "Keyboard returns to a fresh overview")
+            count(demo.count)
+        }
+        verifyOverview()
         if CommandLine.arguments.contains("--snapshots") {
             try ws.devicePNG(glassOnly: false).write(to: output.appendingPathComponent("export.png"))
         }
@@ -153,6 +234,8 @@ enum WorkspaceTests {
         settle()
         save("book-expanded", root)
         ws.toggleExpanded()
+        settle()
+        action("Overview")
         settle()
         action("Trackpad Stats")
         settle()
@@ -206,6 +289,14 @@ enum WorkspaceTests {
         wc.openWorkspace(.macBook)
         settle()
         save("book-small", root)
+        action("Settings")
+        settle()
+        save("home-settings-small", root)
+        ws.overviewAction(.inspectEdge(.top))
+        settle()
+        save("home-edges-small", root)
+        ws.escape()
+        settle()
         wc.openWorkspace(.controls)
         settle(0.7)
         check(wc.inputPage == .controls, "Controls page")

@@ -25,6 +25,8 @@ final class WorkspaceReading: ReadoutCanvas {
 final class WorkspaceTotals: DashboardSurface {
     private let labels = (0..<3).map { _ in PlyClickButton.label("", gray: 185) }
     private let numbers = (0..<3).map { _ in WorkspaceReading() }
+    private let trends = (0..<3).map { _ in OverviewTrend(frame: .zero) }
+    private let rules = [DashboardSurface(43), DashboardSurface(43)]
     let clear = PlyClickButton.action("", .xmark)
     private var values = [0, 0, 0]
     private var combined = false
@@ -40,8 +42,9 @@ final class WorkspaceTotals: DashboardSurface {
             b.spacing = 7
             b.iconSize = 15
             b.onClick = { [weak self] in self?.onMetric?(i) }
-            install(b, numbers[i])
+            install(b, numbers[i], trends[i])
         }
+        for rule in rules { addSubview(rule) }
         clear.iconSize = 11
         clear.fontSize = 11.5
         clear.horizontalPadding = 7
@@ -75,6 +78,7 @@ final class WorkspaceTotals: DashboardSurface {
         }
         comparison = combined ? nil : report.comparison
         for i in labels.indices {
+            trends[i].isHidden = !combined
             labels[i].title = names[i]
             labels[i].glyph = combined ? [PlyIcons.Glyph.keyboard, .padClick, .padSwipe][i] : nil
             labels[i].fontSize = !combined && i == 0 ? 14 : 13
@@ -82,9 +86,25 @@ final class WorkspaceTotals: DashboardSurface {
             labels[i].setAccessibilityLabel(names[i] + ", " + formatGroupedInt(values[i]))
             numbers[i].setAccessibilityLabel(names[i])
         }
+        for rule in rules { rule.isHidden = !combined }
         clear.isHidden = selection == nil || combined
         clear.title = selection?.title ?? ""
         arrange()
+    }
+
+    func updateHistory(_ activity: OverviewActivity) {
+        trends[0].display(activity.keys)
+        trends[1].display(activity.clicks)
+        trends[2].display(activity.swipes)
+    }
+
+    func revealHistory() {
+        for i in labels.indices {
+            let delay = 0.035 * Double(i)
+            OverviewMotion.enter(labels[i], delay: delay, dy: 5)
+            OverviewMotion.enter(numbers[i], delay: delay + 0.025, dy: 9)
+            trends[i].reveal(delay: delay + 0.02)
+        }
     }
 
     override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); arrange() }
@@ -93,14 +113,21 @@ final class WorkspaceTotals: DashboardSurface {
         let w = bounds.width, h = bounds.height
         guard w > 0 else { return }
         if combined {
-            let cell = min(228, w / 3), size = max(28, min(43, w * 0.041))
-            let start = (w - cell * 3) / 2
+            let gap = max(14, min(33, w * 0.032))
+            let cell = (w + 2 * gap) / 3
+            let size = max(27, min(40, w * 0.042))
+            // Reserve the same span for all three timelines, even while a
+            // live number gains a digit. Long values fit within the label.
+            let graphW = min(115, ((cell - 2 * gap) * 0.345).rounded())
             for i in labels.indices {
-                let x = start + cell * CGFloat(i) + max(0, (cell - 126) / 2)
-                let space = cell - 8
+                let x = cell * CGFloat(i)
+                let space = cell - 2 * gap
+                if i < 2 { rules[i].frame = CGRect(x: (x + cell - gap).rounded(), y: 8, width: 1, height: h - 15) }
                 labels[i].frame = CGRect(x: x, y: 1, width: space, height: 22)
-                numbers[i].frame = CGRect(x: x, y: 20, width: space, height: max(1, h - 22))
+                numbers[i].frame = CGRect(x: x, y: 20, width: space - graphW - 9, height: max(1, h - 22))
                 numbers[i].update(values[i], size: size)
+                trends[i].isHidden = false
+                trends[i].frame = CGRect(x: x + space - graphW, y: 15, width: graphW, height: h - 23)
                 labels[i].isHidden = false
                 numbers[i].isHidden = false
             }
@@ -127,7 +154,9 @@ final class WorkspaceTotals: DashboardSurface {
     override func mouseDown(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if let index = numbers.indices.first(where: { numbers[$0].frame.contains(p) }) { onMetric?(index) }
+        if let index = numbers.indices.first(where: {
+            numbers[$0].frame.contains(p) || (combined && trends[$0].frame.contains(p))
+        }) { onMetric?(index) }
     }
 }
 
