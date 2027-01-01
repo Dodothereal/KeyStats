@@ -38,7 +38,7 @@ Open a JSON recording from the toolbar or drop it on the drawing. An imported fi
 
 ## Edge Controls
 
-The integrated build opens the editor on the MacBook overview with **Customize** or **⌘4**. Each edge defaults to 4% width. An existing width is preserved. Choose **Practice** to open the full editor. Its drawing is always safe to drag. **Practice** also routes physical edge gestures to simulated values. A finger held while leaving Practice must lift before it can perform a live action.
+The integrated build includes the editor under **⌘4**. Its drawing is always safe to drag. **Practice** also routes physical edge gestures to simulated values. A finger held while leaving Practice must lift before it can perform a live action.
 
 | Location | Gesture | Result |
 | --- | --- | --- |

@@ -2,7 +2,7 @@ import AppKit
 
 enum WorkspaceAction {
     case navigation, sources, date, earlier, later, range(Int), download, upload
-    case session, finish, navigate(WorkspacePage), controlsMenu, settings
+    case session, finish, navigate(WorkspacePage), controlsMenu
 }
 
 /// Both instruments and their combined view share the same source, date
@@ -65,7 +65,7 @@ final class WorkspaceBar: DashboardSurface {
         bind(finish, .finish)
         related.onClick = { [weak self] in
             guard let self else { return }
-            self.action?(self.page == .macBook ? .settings : .navigate(self.alternate), self.related)
+            self.action?(.navigate(self.alternate), self.related)
         }
         ranges.choose = { [weak self] index in
             guard let self else { return }
@@ -84,7 +84,7 @@ final class WorkspaceBar: DashboardSurface {
         self.page = page
         let editing = page == .controls
         recording = library.sessionActive && !editing
-        title.title = page == .macBook ? "Key Stats" : page == .trackpad ? "Trackpad Stats" : page.rawValue
+        title.title = page == .trackpad ? "Trackpad Stats" : page.rawValue
         source.title = editing ? library.snapshot.device :
             (recording ? (library.sessionPaused ? "Paused" : "Recording") : current.rawValue)
         source.isEnabled = true
@@ -124,23 +124,14 @@ final class WorkspaceBar: DashboardSurface {
                 paused ? "Resume keyboard and trackpad statistics" : "Start a temporary keyboard and trackpad session"
         }
         session.isEnabled = editing || !library.finishing
-        alternate = .macBook
-        let home = page == .macBook
-        related.title = home ? "Settings" : alternate.rawValue
-        related.glyph = home ? .settings : alternate.glyph
-        related.toolTip = home ? "Settings (⌘,)" : "Open " + alternate.rawValue
-        if !home { related.isActive = false }
-        related.activeBgGray = home ? 40 : nil
-        related.horizontalPadding = home ? 9 : 0
-        related.hoverBgGray = home ? 32 : nil
-        related.cornerRadius = 8
+        alternate = editing ? .macBook : (page == .macBook && driver ? .controls : .macBook)
+        if page == .macBook && !driver { alternate = .keyboard }
+        related.title = alternate.rawValue
+        related.glyph = alternate.glyph
+        related.toolTip = "Open " + alternate.rawValue
         showsTime = recording
         time.isHidden = !showsTime
         position()
-    }
-
-    func showSettingsSelection(_ selected: Bool) {
-        related.isActive = page == .macBook && selected
     }
 
     override func setFrameSize(_ size: NSSize) {
@@ -150,7 +141,6 @@ final class WorkspaceBar: DashboardSurface {
     private func position() {
         let w = bounds.width
         guard w > 500 else { return }
-        let home = page == .macBook
         let gap = max(8, min(18, (w - 1020) / 12))
         let top = bounds.midY
         var x: CGFloat = 92
@@ -164,18 +154,12 @@ final class WorkspaceBar: DashboardSurface {
         put(source, width: page == .controls ? max(176, source.preferredWidth() + 4) :
                 max(source.preferredWidth(), source.preferredWidth(reserving: "Imported data")) + 3,
             height: 30, after: 12)
-        if home && !recording {
-            let controls = date.preferredWidth(reserving: "May 28 – May 28") + 6 + 3 + 29 + 2 + 29 + 12 + ranges.naturalWidth
-            x = max(x, round((w - controls) * 0.5) - 12)
-        }
         put(date, width: date.preferredWidth(reserving: "May 28 – May 28") + 6, height: 29, after: 3)
         put(back, width: 29, height: 29, after: 2)
         put(forward, width: 29, height: 29, after: 12)
         put(ranges, width: ranges.naturalWidth, height: 33, after: gap)
-        if !home {
-            put(divider, width: 1, height: 17, after: gap)
-            put(download, width: 29, height: 29, after: 6)
-        }
+        put(divider, width: 1, height: 17, after: gap)
+        put(download, width: 29, height: 29, after: 6)
         put(upload, width: 29, height: 29, after: 7)
         var right = w - 25
         let otherW = related.preferredWidth() + 5
@@ -190,7 +174,7 @@ final class WorkspaceBar: DashboardSurface {
         }
         let available = right - x - 5
         let natural = session.preferredWidth() + 4
-        if !home && available < natural && !recording {
+        if available < natural && !recording {
             related.isHidden = true
             lastRule.isHidden = true
             right = w - 22
@@ -199,10 +183,6 @@ final class WorkspaceBar: DashboardSurface {
             lastRule.isHidden = false
         }
         session.frame = CGRect(x: right - natural, y: top - 16.5, width: natural, height: 33)
-        if home && !recording {
-            download.frame = CGRect(x: session.frame.minX - gap - 29, y: top - 14.5, width: 29, height: 29)
-            divider.isHidden = true
-        }
         if showsTime { time.frame = CGRect(x: right - natural - 86, y: top - 12, width: 72, height: 24) }
     }
 }

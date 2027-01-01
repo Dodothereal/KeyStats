@@ -5,15 +5,18 @@ extension PadArtwork {
     // Quartz's ellipse primitive avoids tessellating thousands of tiny
     // circular subpaths every time the window changes size.
     private static let grilles = holes(rows: 39)
-    private static let fullGrilles = holes(rows: 188)
+    private static let fullGrilles = holes(rows: 181)
     private static func holes(rows: Int) -> [CGRect] {
         var holes = [CGRect]()
-        holes.reserveCapacity(2 * rows * 24)
-        for offset: CGFloat in [26, 925] {
+        holes.reserveCapacity(2 * rows * 16)
+        // The 14-inch Pro has narrower perforated strips centered in each
+        // speaker land. Mirror the stagger so both margins stay identical.
+        for mirrored in [false, true] {
             for j in 0..<rows {
-                for i in 0..<24 {
-                    let x = offset + CGFloat(i) * 2.08 + CGFloat(j % 2) * 1.04
-                    let y = 81 - CGFloat(j) * 1.83
+                for i in 0..<16 {
+                    let column = 30.38 + CGFloat(i) * 2.08 + CGFloat(j % 2) * 1.04
+                    let x = mirrored ? 1000 - column : column
+                    let y = 74 - CGFloat(j) * 1.83
                     holes.append(CGRect(x: x - 0.61, y: y - 0.61, width: 1.22, height: 1.22))
                 }
             }

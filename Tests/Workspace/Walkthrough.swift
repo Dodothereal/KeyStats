@@ -10,17 +10,16 @@ enum Walkthrough {
         guard let ws = wc.workspace, let w = wc.window, let root = w.contentView, let layer = root.layer else {
             throw StatsError("The test dashboard is missing.")
         }
-        let home = CommandLine.arguments.contains("--overview-movie")
-        let url = dir.appendingPathComponent(home ? "Key-Stats-Overview.mp4" : "Key-Stats-Walkthrough.mp4")
+        let url = dir.appendingPathComponent("Key-Stats-Walkthrough.mp4")
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
         let output = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let width = Int(root.bounds.width), height = Int(root.bounds.height)
-        let fps: Int32 = home ? 60 : 30
+        let fps: Int32 = 30
         let config: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: home ? 8_000_000 : 3_800_000,
+                AVVideoAverageBitRateKey: 3_800_000,
                 AVVideoExpectedSourceFrameRateKey: fps,
                 AVVideoMaxKeyFrameIntervalKey: 60,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
@@ -75,27 +74,7 @@ enum Walkthrough {
             }),
             (21.5, { wc.openWorkspace(.macBook) }),
         ]
-        if home {
-            events = [
-                (0, { ws.animateOpening() }),
-                (1.0, { ws.canvas.keyboard.onHover?(49) }),
-                (1.4, { ws.canvas.keyboard.onChoose?(49) }),
-                (2.18, { ws.canvas.keyboard.onHover?(nil); ws.showOverview(.summary) }),
-                (2.78, { ws.overview?.values.highlight?(.zone(6)); ws.overview?.values.probe = 6 }),
-                (3.4, { ws.overview?.values.highlight?(nil); ws.overview?.values.probe = nil }),
-                (3.73, { ws.overview?.values.previewEdge?(.left) }),
-                (4.45, { ws.overviewAction(.inspectEdge(.left)) }),
-                (5.42, { ws.canvas.onEdgeEvent?(.press, CGPoint(x: 0.96, y: 0.5)) }),
-                (6.2, { ws.canvas.onEdgeEvent?(.press, CGPoint(x: 0.5, y: 0.03)) }),
-                (6.97, { ws.toggleOverviewSettings() }),
-                (8.0, { ws.toggleOverviewSettings() }),
-                (8.75, { wc.openWorkspace(.keyboard) }),
-                (9.94, { wc.openWorkspace(.macBook) }),
-                (10.95, { wc.openWorkspace(.trackpad) }),
-                (12.27, { wc.openWorkspace(.macBook) })
-            ]
-        }
-        let frameCount = Int(fps) * (home ? 14 : 23)
+        let frameCount = Int(fps) * 23
         for index in 0..<frameCount {
             let time = Double(index) / Double(fps)
             let deadline = start + time
@@ -103,15 +82,15 @@ enum Walkthrough {
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: min(0.005, max(0.0001, deadline - CACurrentMediaTime()))))
             } while deadline > CACurrentMediaTime()
             while let event = events.first, event.0 <= time { events.removeFirst().1() }
-            if !home && (4.38...5.53).contains(time) {
+            if (4.38...5.53).contains(time) {
                 let u = progress(time, 4.38, 5.53)
                 canvas.inspect(.init(x: 0.27 + 0.36 * u, y: 0.73 - 0.36 * u))
             }
-            if !home && (12.95...14.19).contains(time) {
+            if (12.95...14.19).contains(time) {
                 let y = 0.62 - 0.18 * progress(time, 12.95, 13.58) + 0.1 * progress(time, 13.62, 14.19)
                 edges()?.interact(.drag, at: .init(x: 0.016, y: y))
             }
-            if !home && (16.6...18.19).contains(time) {
+            if (16.6...18.19).contains(time) {
                 let x = 0.55 - 0.3 * progress(time, 16.6, 17.25)
                 let y = 0.52 - 0.33 * progress(time, 17.25, 17.8)
                 edges()?.interact(.drag, at: .init(x: x, y: y))

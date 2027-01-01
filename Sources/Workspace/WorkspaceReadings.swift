@@ -98,15 +98,6 @@ final class WorkspaceTotals: DashboardSurface {
         trends[2].display(activity.swipes)
     }
 
-    func revealHistory() {
-        for i in labels.indices {
-            let delay = 0.035 * Double(i)
-            OverviewMotion.enter(labels[i], delay: delay, dy: 5)
-            OverviewMotion.enter(numbers[i], delay: delay + 0.025, dy: 9)
-            trends[i].reveal(delay: delay + 0.02)
-        }
-    }
-
     override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); arrange() }
 
     private func arrange() {
