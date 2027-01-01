@@ -23,6 +23,15 @@ For an existing installation, use `./update.sh`. The app lives in `~/Application
 
 On first use, choose **Enable tracking** and allow Key Stats under **System Settings → Privacy & Security → Input Monitoring**. Reopen the app if macOS asks. The menu process owns the permission. Select **Sample data** to explore the interface independently of your history.
 
+## Moving from Brink or Ply Edge
+
+1. Install the integrated build. It keeps existing Key Stats history and reads saved edge preferences once. It uses Key Stats settings first, then Ply Edge, then supported Brink settings. The original files stay in place.
+2. Quit the old utility. While Brink or Ply Edge is running, Key Stats continues counting and puts live controls on standby to prevent double adjustments.
+3. Open **Edge Controls** with **⌘4**. Check the sides, sensitivity and four corner assignments in **Practice**, then switch to **Live**. For pointer hold, window gestures, Dock controls and system shortcuts, choose **Allow Accessibility** and enable **Key Stats** in System Settings.
+4. Once the controls work on your hardware, leave only Key Stats enabled at login. **⌘W** closes the dashboard and keeps statistics and gestures running.
+
+The [gesture guide](docs/Trackpad.md#edge-controls) covers playback, external displays, window placement and individual permission prompts.
+
 ## Finding your way around
 
 | Shortcut | View | What you can do |

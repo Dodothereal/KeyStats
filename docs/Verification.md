@@ -34,17 +34,23 @@ The example week ending 1 January 2027 contains 4,828 gestures, including 2,727 
 
 ### Installed menu on the MacBook Pro
 
-The integrated build was compiled on an M2 Mac mini, signed with the same Apple Development identity as the existing app and verified on the MacBook before replacement. The keyboard input tap and built-in trackpad opened successfully. Existing keyboard rows, hourly pace and past sessions were checked against an online SQLite backup. The login agent was byte-identical after the update. A signed dashboard launch and exit left the original menu PID running alone.
+An M2 Mac mini compiled the integrated app and signed it with an Apple Development certificate from the original team. On the MacBook, the new bundle passed the previous installation’s designated signing requirement before replacement. The keyboard input tap and built-in trackpad opened successfully. Existing keyboard rows, hourly pace and past sessions matched a local snapshot made with SQLite’s backup API. The login agent was byte-identical after the update. Opening and closing the dashboard left the original menu process running alone.
 
-| Measurement | CPU, one core | Physical footprint at end | Peak footprint | RSS at end | Package idle wakeups |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 120 seconds with real input | 0.2997% | 13.27 MiB | 13.78 MiB | 63.84 MiB | 1 |
-| 300 seconds with no activity | 0.0012% | 13.16 MiB | 13.78 MiB | 63.84 MiB | 0 |
-| 300 seconds after opening and closing the dashboard | 0.0032% | 13.61 MiB | 16.13 MiB | 64.27 MiB | 0 |
+| Build | Measurement with the dashboard closed | CPU, one core | Physical footprint at end | Peak footprint | RSS at end | Package idle wakeups |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 120 seconds with real input | 0.2997% | 13.27 MiB | 13.78 MiB | 63.84 MiB | 1 |
+| 4 | 300 seconds with no activity | 0.0012% | 13.16 MiB | 13.78 MiB | 63.84 MiB | 0 |
+| 4 | 300 seconds after opening and closing the dashboard | 0.0032% | 13.61 MiB | 16.13 MiB | 64.27 MiB | 0 |
+| 5 | 175 seconds with real input and startup diagnostics | 0.5152% | 14.94 MiB | 18.08 MiB | 77.61 MiB | 1 |
+| 5 | 300 seconds with real input after startup checks ended | 0.5272% | 14.94 MiB | 18.08 MiB | 73.27 MiB | 0 |
 
-These measurements were taken on the signed build 4. Build 5 uses the same explicit 2× menu icon representation across SDKs and display scales. This also takes care of moving between 1× and Retina displays. The [macOS 15 validation run](https://github.com/Dodothereal/KeyStats/actions/runs/53146200067) passed with both fixes.
+The [source used for build 5](https://github.com/Dodothereal/KeyStats/commit/b5bfb406df4d6ceb342bef8e5bb26456654461b4) retains the full 26 × 26 menu artwork when the app launches on a 1× display. The menu tests passed on a 1× Mac mini and a Retina MacBook Pro. The [macOS 15 build and test run](https://github.com/Dodothereal/KeyStats/actions/runs/53147647691) passed on the same revision.
 
-One menu process ran throughout both idle samples. Neither database changed during either interval. Peak is the kernel’s running lifetime maximum for the measured process. Launch diagnostics were complete before the five-minute sample. The live installation recorded all four input categories, including primary and secondary clicks. The menu recognized the competing utility, remained on standby until it exited, and then enabled live controls.
+Both idle samples used one menu process and left the database files unchanged. Peak is the kernel’s running lifetime maximum for the measured process. Each active sample reflects the input that happened during that interval. Differences in activity make those samples unsuitable for measuring a change in performance between releases.
+
+The live installation recorded all four input categories, including primary and secondary clicks. The menu recognized the competing utility, remained on standby until it exited, and then enabled live controls. After installing build 5, both databases passed SQLite integrity checks. All saved key and gesture counts were at least as large as their pre-update values. The control settings, edge width, sensitivity, feedback and four corner actions matched the original Brink preferences.
+
+Both signed archives passed strict signature checks on the receiving Mac. The updater rejected a repeat of the same version. With an earlier version supplied to the test harness, it accepted the matching Apple Development team and required confirmation for an ad hoc copy. The test never replaced the live app.
 
 Accessibility had not been granted to the integrated application at verification time. Pointer hold, window movement, Dock actions and global system shortcuts were tested using isolated fixtures. A user grant in System Settings is needed for those operations.
 
