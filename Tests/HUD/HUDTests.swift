@@ -44,6 +44,8 @@ enum HUDTests {
             check(EdgeScene(Feedback.level(channel, 0.5).title).hasLevel, channel.name)
         }
         check(EdgeScene(Feedback.seek(1, 2).title) == .playback, "playback")
+        check(EdgeScene(Feedback.seekRelative(-15, 0.35).title) == .playback, "relative playback")
+        check(Feedback.seekRelative(-15, 0.35).value == "-15s" && Feedback.seekRelative(20, 0.65).value == "+20s", "relative readout")
         for action in [Transport.previous, .toggle, .next] { check(EdgeScene(action.name) != .message, action.name) }
         for placement in Placement.allCases {
             guard case .window(let pane) = EdgeScene(placement.name) else { fatalError(placement.name) }

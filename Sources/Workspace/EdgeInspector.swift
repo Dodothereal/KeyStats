@@ -305,7 +305,12 @@ struct EdgeInspector: View {
                         .frame(maxWidth: .infinity, minHeight: model.compact ? 46 : 56, alignment: .leading).contentShape(Rectangle())
                     }.buttonStyle(EdgeButtonStyle())
                         .accessibilityAddTraits(model.selected == edge ? [.isSelected] : [])
-                    Toggle("", isOn: binding(edge.toggle)).labelsHidden().frame(width: 36)
+                    Toggle("", isOn: Binding(get: { model.options[edge.toggle] }, set: { value in
+                        if model.options[edge.toggle] != value {
+                            model.apply(.toggle(edge.toggle))
+                            if value { model.choose(edge) }
+                        }
+                    })).labelsHidden().frame(width: 36)
                         .accessibilityLabel("Enable " + options.name(for: edge))
                 }
                 .frame(height: model.compact ? 49 : 59)
@@ -324,6 +329,7 @@ struct EdgeInspector: View {
                     action("Connect Music") { model.send(.connectMusic) }
                     action("Connect Spotify") { model.send(.connectSpotify) }
                 }.padding(.top, 7)
+                note("Connect Music or Spotify for direct seeking, or allow Accessibility for browser video.")
             } else {
                 heading("Response")
                 EdgeSlider(title: "Edge width", label: "\(options.width)%", range: 3...15,

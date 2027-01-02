@@ -332,8 +332,9 @@ extension EdgeWorkspace {
                     ctx.setFillColor(PlyArt.grayCG(255, alpha: active ? 0.055 : 0.027))
                     ctx.fill(rect)
                 }
-                let fraction = active ? (previewLevel ?? report.level(side)) : report.level(side)
-                let level = side == .bottom ? previewLevel ?? 0 : fraction ?? 0
+                let liveLevel = report.activeSide == side ? report.indicator : nil
+                let fraction = active ? (previewLevel ?? liveLevel ?? report.level(side)) : report.level(side)
+                let level = side == .bottom ? (previewLevel ?? liveLevel ?? 0) : fraction ?? 0
                 let length = upper - lower
                 let start = side.vertical ? upper : lower
                 let end = side.vertical ? lower : upper

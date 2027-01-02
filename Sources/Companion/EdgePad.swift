@@ -176,7 +176,7 @@ final class EdgePad: NSView {
                 side nextSide: EdgeSide?, tap: SensorFrame?, fresh: Bool) {
         let level = level.map { min(1, max(0, $0)) }
         let changed = scene != next, previous = changed ? nil : fraction
-        let rising = level.flatMap { new in previous.map { new >= $0 } } ?? true
+        let rising = level.flatMap { new in previous.map { new >= $0 } } ?? !(value?.hasPrefix("-") ?? false)
         scene = next
         side = nextSide
         fraction = level
